@@ -1,72 +1,116 @@
 //! The cache stage: complete answers, shared by all clients.
 //!
+//! [`CachingResolver`] is what the pipeline calls. It answers from memory when it
+//! can. When it cannot, it asks the [`Resolver`](crate::resolve::Resolver),
+//! and this is where the work that causes is limited: one resolution per
+//! question however many clients ask, [`MAX_RESOLUTIONS`] at once, each for at
+//! most [`RESOLVE_DEADLINE`].
+//!
+//! Entries are keyed by [`Question`](crate::dns::Question) alone. The DO and CD
+//! bits are not part of the key because a [`Reply`](crate::dns::Reply) always
+//! holds its DNSSEC records and its validation status. **This module never hides
+//! a bogus reply**: it hands the status back with the data, for cached and fresh
+//! replies alike, and the pipeline decides who may see it.
+//!
 //! # How this relates to Hickory's own caches
 //!
-//! This is a starting position for whoever implements the resolver. It comes
-//! from reading the 0.26.4 source, and may be revised with evidence.
-//!
-//! A validating `Recursor` holds five caches: name server pools per zone
-//! (`ns_cache_size`), connections per address (also `ns_cache_size`), raw
-//! responses (`response_cache_size`), validated responses (also
-//! `response_cache_size`), and RRset validation results
-//! (`validation_cache_size`). They hold the pieces of a resolution, such as
-//! delegations and DNSKEYs. This stage holds finished answers.
+//! A validating `Recursor` holds five caches: name server pools per zone,
+//! connections per address, raw responses, validated responses, and RRset
+//! validation results. They hold the pieces of a resolution, such as delegations
+//! and DNSKEYs. This stage holds finished answers.
 //!
 //! - **Keep both.** Ours is what makes a repeated query cheap, supplies the
 //!   `cached` outcome and the hit rate, and also serves forwarding mode, which
 //!   has no recursor.
-//! - **Size Hickory's down.** `response_cache_size` defaults to 1,048,576
-//!   entries for each of two caches, which is not a Raspberry Pi's number.
-//! - **Do not rely on the validated-response cache.** It is consulted only for
-//!   messages marked authoritative, and the messages stored in it appear never to
-//!   carry that mark, so a repeated query seems to assemble its answer again.
-//! - **TTLs already count down.** Records served from a Hickory cache have their
-//!   TTL reduced, so storing them here for that TTL never extends their life.
+//! - **Size Hickory's down.** Its defaults allow a million entries in each of
+//!   three caches.
+//! - **Its validated-response cache does not answer repeats.** It is consulted
+//!   only for messages marked authoritative, and the ones stored never are.
+//! - **Positive TTLs already count down.** Records served from a Hickory cache
+//!   have their TTL reduced, so storing them here does not extend their life.
+//! - **Negative ones can be extended.** If a zone's SOA has a TTL above its
+//!   MINIMUM field, against RFC 2308 section 3, Hickory counts down only the TTL.
+//!   We then see the full MINIMUM again and start a new period. The negative cap
+//!   here, and the one given to Hickory, bound how long that can go on.
 
-use std::{sync::Arc, time::Instant};
+mod resolver;
+mod store;
+#[cfg(test)]
+mod testing;
+mod weight;
 
-use crate::dns::{Question, Reply};
+use std::time::Duration;
 
-/// Stores replies until their TTL runs out.
+pub use self::resolver::{Answer, CachingResolver};
+
+/// Memory for stored replies.
+pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// Resolutions in progress before new questions are refused. Clients waiting
+/// for the same resolution count once; cached answers do not count at all.
+pub const MAX_RESOLUTIONS: usize = 256;
+/// The longest a resolution may run, and the longest a client waits for one.
+pub const RESOLVE_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The choices an operator may one day be given. Until then only tests change
+/// them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachePolicy {
+    /// Memory budget for stored replies.
+    max_bytes: u64,
+    /// Raises shorter positive TTLs to this. Zero honours the zone owner.
+    min_ttl: Duration,
+    /// Lowers longer positive TTLs to this.
+    max_ttl: Duration,
+    /// Lowers longer negative TTLs to this.
+    max_negative_ttl: Duration,
+    /// How long after expiry a reply may still be used when resolution fails.
+    /// Zero turns stale answers off.
+    serve_stale_for: Duration,
+    /// Refresh replies that are asked for in the last tenth of their life.
+    prefetch: bool,
+}
+
+impl Default for CachePolicy {
+    fn default() -> Self {
+        Self {
+            max_bytes: MAX_BYTES,
+            min_ttl: Duration::ZERO,
+            max_ttl: Duration::from_secs(86_400),
+            max_negative_ttl: Duration::from_secs(900),
+            serve_stale_for: Duration::ZERO,
+            prefetch: false,
+        }
+    }
+}
+
+/// Counters since start, and current sizes. For `/metrics`.
 ///
-/// Methods are synchronous: a lookup must never wait for I/O. Time is passed in
-/// so that expiry can be tested without sleeping.
-pub trait Cache: Send + Sync + 'static {
-    /// Returns the stored reply with every TTL reduced by its age, or `None` if
-    /// there is none or it has expired.
-    fn get(&self, question: &Question, now: Instant) -> Option<Reply>;
-
-    /// Offers a reply for storage. The cache decides whether and for how long:
-    ///
-    /// - positive answers live for their smallest answer TTL;
-    /// - NXDOMAIN and NODATA live for the smaller of the SOA's TTL and its
-    ///   MINIMUM field (RFC 2308), and are not stored without an SOA;
-    /// - bogus replies may be stored, but only briefly (RFC 4035 section 4.7).
-    ///   The pipeline checks the status of cached replies as it does fresh ones;
-    /// - other response codes are not stored.
-    fn insert(&self, question: &Question, reply: &Reply, now: Instant);
-
-    /// How many replies are stored, for the size metric. May be approximate.
-    fn entries(&self) -> u64;
-}
-
-/// Builds the cache. This is the only place that chooses an implementation.
-pub fn build() -> Arc<dyn Cache> {
-    Arc::new(NoCache)
-}
-
-/// Placeholder that stores nothing.
-#[derive(Debug)]
-pub struct NoCache;
-
-impl Cache for NoCache {
-    fn get(&self, _question: &Question, _now: Instant) -> Option<Reply> {
-        None
-    }
-
-    fn insert(&self, _question: &Question, _reply: &Reply, _now: Instant) {}
-
-    fn entries(&self) -> u64 {
-        0
-    }
+/// `hits + stale + misses` is the number of finished
+/// [`answer`](CachingResolver::answer) calls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    /// Replies stored now.
+    pub entries: u64,
+    /// Estimated bytes those replies use.
+    pub bytes: u64,
+    /// Resolutions running now, at most [`MAX_RESOLUTIONS`].
+    pub in_flight: u64,
+    /// Questions answered with an unexpired reply.
+    pub hits: u64,
+    /// Questions answered with an expired reply.
+    pub stale: u64,
+    /// All other questions, including those that failed.
+    pub misses: u64,
+    /// Misses failed at once because the question failed moments ago.
+    pub remembered_failures: u64,
+    /// Misses that joined a resolution already in progress.
+    pub coalesced: u64,
+    /// Misses refused because too many resolutions were in progress.
+    pub shed: u64,
+    /// Resolutions abandoned at [`RESOLVE_DEADLINE`].
+    pub deadline_timeouts: u64,
+    /// Early refreshes started.
+    pub prefetches: u64,
+    /// Replies removed, or refused, for lack of space.
+    pub evictions: u64,
 }

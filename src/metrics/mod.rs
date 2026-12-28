@@ -5,10 +5,10 @@
 //! | `binnacle_queries_total` | counter | `type`, `rcode`, `outcome` |
 //! | `binnacle_query_duration_seconds` | histogram | `outcome` |
 //! | `binnacle_upstream_duration_seconds` | histogram | |
-//! | `binnacle_cache_lookups_total` | counter | `result` (`hit`, `miss`) |
+//! | `binnacle_cache_lookups_total` | counter | `result` (`hit`, `stale`, `miss`) |
 //! | `binnacle_cache_entries` | gauge | |
 //!
-//! The hit rate is `cache_lookups_total{result="hit"}` over the sum of both
+//! The hit rate is `cache_lookups_total{result="hit"}` over the sum of all
 //! results; Prometheus computes rates better than we can.
 //!
 //! Label values must come from a fixed set. A client chooses the record type, so
@@ -33,7 +33,7 @@ use prometheus_client::{
 
 use crate::{
     PROJECT_NAME,
-    cache::Cache,
+    cache::CachingResolver,
     pipeline::{CacheLookup, Outcome, QueryRecord},
 };
 
@@ -68,12 +68,12 @@ pub struct Metrics {
     upstream_duration: Histogram,
     cache_lookups: Family<ResultLabel, Counter>,
     cache_entries: Gauge,
-    cache: Arc<dyn Cache>,
+    cache: CachingResolver,
 }
 
 impl Metrics {
     /// Registers every metric. The cache is asked for its size on each scrape.
-    pub fn new(cache: Arc<dyn Cache>) -> Self {
+    pub fn new(cache: CachingResolver) -> Self {
         let mut registry = Registry::with_prefix(PROJECT_NAME.to_ascii_lowercase());
         let queries = Family::default();
         let query_duration = Family::new_with_constructor(new_histogram as fn() -> Histogram);
@@ -136,6 +136,7 @@ impl Metrics {
         }
         let result = match record.cache {
             CacheLookup::Hit => "hit",
+            CacheLookup::Stale => "stale",
             CacheLookup::Miss => "miss",
             CacheLookup::NotConsulted => return,
         };
@@ -147,7 +148,7 @@ impl Metrics {
     /// Renders all metrics in the OpenMetrics text format.
     pub fn render(&self) -> Result<String, std::fmt::Error> {
         self.cache_entries
-            .set(i64::try_from(self.cache.entries()).unwrap_or(i64::MAX));
+            .set(i64::try_from(self.cache.stats().entries).unwrap_or(i64::MAX));
         let mut text = String::new();
         encode(&mut text, &self.registry)?;
         Ok(text)
@@ -239,6 +240,10 @@ mod tests {
         pipeline::{Stage, Transport},
     };
 
+    fn empty_cache() -> CachingResolver {
+        CachingResolver::new(Arc::new(crate::resolve::Unimplemented))
+    }
+
     fn record(record_type: RecordType) -> QueryRecord {
         QueryRecord {
             client: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -262,7 +267,7 @@ mod tests {
 
     #[test]
     fn a_query_reaches_every_metric() {
-        let metrics = Metrics::new(crate::cache::build());
+        let metrics = Metrics::new(empty_cache());
         metrics.observe(&record(RecordType::A));
         let text = metrics.render().unwrap();
         for line in [
@@ -278,7 +283,7 @@ mod tests {
 
     #[test]
     fn client_chosen_record_types_cannot_multiply_series() {
-        let metrics = Metrics::new(crate::cache::build());
+        let metrics = Metrics::new(empty_cache());
         for code in 60_000..60_100 {
             metrics.observe(&record(RecordType::Unknown(code)));
         }

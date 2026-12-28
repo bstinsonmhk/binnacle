@@ -5,7 +5,7 @@ use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::oneshot, time::timeout};
 
 use crate::{
-    cache,
+    cache::CachingResolver,
     config::Config,
     metrics::{self, Metrics},
     pipeline::Pipeline,
@@ -53,10 +53,9 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
             "recursion overrides are active; they are meant for testing"
         );
     }
-    let cache = cache::build();
-    let resolver = resolve::build(&config.recursion)?;
-    let metrics = Arc::new(Metrics::new(cache.clone()));
-    let pipeline = Arc::new(Pipeline::new(cache, resolver));
+    let answers = CachingResolver::new(resolve::build(&config.recursion)?);
+    let metrics = Arc::new(Metrics::new(answers.clone()));
+    let pipeline = Arc::new(Pipeline::new(answers));
 
     // Bind everything before serving anything, so that a taken port is a clean
     // startup failure.

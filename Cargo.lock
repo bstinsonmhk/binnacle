@@ -96,6 +96,7 @@ dependencies = [
  "hickory-resolver",
  "hickory-server",
  "ipnet",
+ "moka",
  "once_cell",
  "prometheus-client",
  "thiserror",
