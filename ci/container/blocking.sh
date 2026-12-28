@@ -6,7 +6,8 @@
 #
 # The list comes from a web server on this machine. The container has a read-only
 # root, an unprivileged user and one volume. Three runs:
-#   1. blocks, allows and logs
+#   1. blocks, allows and logs, and a list server on a public address cannot
+#      redirect it to a private one
 #   2. a volume without space: DNS works, and the lost log rows are counted
 #   3. the first volume with the list server gone: the saved copy blocks at once
 #
@@ -18,12 +19,15 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 image=$1 address=$2 port=$3 http=$4
 name=blocking
 network=binnacle-blocking
+# Gives this machine an address that Binnacle takes for a public one. The network
+# hides whoever has these addresses on the internet while this runs.
+public_network=binnacle-blocking-public
+public=11.66.0.1
 volume=binnacle-blocking
 work=$(mktemp -d)
 failed=0
 
 # The flags and metrics this relies on. tests/hermetic/interface.rs has the same.
-allow_test_server=(--blocklist-allow-http --blocklist-allow-private)
 dropped_metric=binnacle_query_log_dropped_total
 
 cleanup() {
@@ -34,7 +38,7 @@ cleanup() {
     docker rm --force "$name" >/dev/null 2>&1 || true
     docker volume rm "$volume" >/dev/null 2>&1 || true
     [ -z "${web:-}" ] || kill "$web" 2>/dev/null || true
-    docker network rm "$network" >/dev/null 2>&1 || true
+    docker network rm "$network" "$public_network" >/dev/null 2>&1 || true
     rm -rf "$work"
 }
 trap cleanup EXIT
@@ -104,21 +108,30 @@ cat >"$work/ads.txt" <<'LIST'
 0.0.0.0 ads.example.com
 0.0.0.0 dns.google
 LIST
+echo '0.0.0.0 public.invalid' >"$work/public.txt"
+echo '0.0.0.0 secret.invalid' >"$work/secret.txt"
 docker network create "$network" >/dev/null
+docker network create --subnet 11.66.0.0/24 --gateway "$public" "$public_network" >/dev/null
 gateway=$(docker network inspect --format '{{(index .IPAM.Config 0).Gateway}}' "$network")
-/usr/bin/python3 -u -m http.server --bind "$gateway" --directory "$work" 0 >"$work/web.log" 2>&1 &
+/usr/bin/python3 "$here/list_server.py" "$work" "$gateway" "$public" >"$work/web.log" 2>&1 &
 web=$!
+web_port='' public_port=''
 for _ in $(seq 50); do
-    web_port=$(sed -nE 's/^Serving HTTP on .* port ([0-9]+) .*/\1/p' "$work/web.log")
-    [ -z "$web_port" ] || break
+    read -r web_port public_port <"$work/web.log" || true
+    [ -z "$public_port" ] || break
     sleep 0.1
 done
-if [ -z "$web_port" ]; then
+if ! [[ "$web_port $public_port" =~ ^[0-9]+\ [0-9]+$ ]]; then
     cat "$work/web.log" >&2
     annotate error "Blocking in the container" "the list server did not start"
     exit 1
 fi
-flags=("${allow_test_server[@]}" "--blocklist=http://$gateway:$web_port/ads.txt" --allow=dns.google)
+# The private server is allowed, and must still be out of reach for a redirect.
+flags=(--allow-http-blocklists "--allow-blocklist-net=$gateway/32"
+    "--blocklist=http://$gateway:$web_port/ads.txt"
+    "--blocklist=http://$public:$public_port/public.txt"
+    "--blocklist=http://$public:$public_port/to-private"
+    --allow=dns.google)
 
 echo "== a listed name is blocked, an allowed one is not"
 # A named volume starts as a copy of the image's directory, with its owner.
@@ -131,6 +144,16 @@ check "also for IPv6" '^ads\.example\.com\.[[:space:]]+2[[:space:]]+IN[[:space:]
 check "also over TCP" '^0\.0\.0\.0$' +short +tcp ads.example.com A
 check "the reason is given: Extended DNS Error 15" 'EDE: 15\b' ads.example.com A
 check "another type has no data" 'status: NOERROR' ads.example.com TXT
+check "which clients may remember for 2 s" '^ads\.example\.com\.[[:space:]]+2[[:space:]]+IN[[:space:]]+SOA[[:space:]].* 2$' ads.example.com TXT
+# The control: the public address can be reached.
+check "a list from a public address works" '^0\.0\.0\.0$' +short public.invalid A
+check "a redirect to a private address brings nothing" 'status: NXDOMAIN' secret.invalid A
+if grep -q 'GET /to-private' "$work/web.log" && ! grep -q 'secret' "$work/web.log"; then
+    echo "ok    the redirect was offered and not followed"
+else
+    bad "a public list server could send Binnacle to a private address, or was never asked"
+    cat "$work/web.log"
+fi
 # Public name servers may need a second try. Failures are remembered for 5 s.
 for _ in 1 2; do
     ! grep -qx '8\.8\.8\.8' <<<"$(ask +short dns.google A)" || break

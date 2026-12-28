@@ -125,6 +125,8 @@ jobs:
       # in the log.
       - name: Check blocking and the query log
         run: ci/container/blocking.sh binnacle-dns:ci 127.0.53.1 53 127.0.0.1:8080
+      - name: Fetch a real blocklist over HTTPS
+        run: ci/container/real_list.sh binnacle-dns:ci 127.0.53.1 53 127.0.0.1:8080
       # Reuses the amd64 layers from above. Built, never pushed. Most of the time
       # goes into uploading the cache when dependencies change.
       - name: Build for amd64 and arm64

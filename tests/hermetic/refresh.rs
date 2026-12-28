@@ -169,13 +169,15 @@ fn r04_the_last_good_copy_survives_a_restart() {
     wait_blocked(&lab.server, "v1.invalid.");
     wait_blocked(&lab.server, "v2.invalid.");
     web.stop();
+    // So that the age of the copy is more than a second.
+    sleep(SECOND * 2);
     lab.restart(settings.launch());
     check_blocked(&lab.server, "ent.plain.test.", A);
     check_blocked(&lab.server, "www.plain.lab.", A);
     // Each copy still matches in the way of its format.
     check_resolves(&lab.server, "a.b.ent.plain.test.", "192.0.2.7");
     let age = read_metric(&lab.server, metric::AGE, "").expect("no age for a loaded copy");
-    assert!(age > 0.0, "{age}");
+    assert!((1.0..60.0).contains(&age), "{age}");
 }
 
 /// Somebody else's bytes in the state directory: no crash, and the next download
@@ -273,6 +275,25 @@ fn r06_a_web_page_does_not_replace_a_list() {
 #[test]
 fn r06_an_empty_page_does_not_replace_a_list() {
     check_survives("nothing", |_| Page::text(""));
+}
+
+/// A page without a single name is a mistake even if lists may shrink at will.
+#[test]
+fn r06_an_empty_page_is_refused_whatever_the_size_rule() {
+    let web = ListServer::with("/ads", hosts(&["v1.invalid"]));
+    let settings = Settings::new()
+        .list(&web.url("/ads"))
+        .refresh(SECOND)
+        .min_percent(0);
+    let Some(lab) = start(settings.launch()) else {
+        return;
+    };
+    wait_blocked(&lab.server, "v1.invalid.");
+    for page in ["", "# only a comment\n"] {
+        web.publish("/ads", Page::text(page));
+        web.wait_for_more("/ads", 2, A_WHILE);
+        check_blocked(&lab.server, "v1.invalid.", A);
+    }
 }
 
 /// Most of a list whose first name is `bad.invalid`, so that only the missing end
@@ -391,12 +412,10 @@ fn r11_no_copy_and_no_server() {
 /// does not hold up another.
 #[test]
 fn r12_a_slow_server_delays_nothing() {
-    let web = ListServer::with("/silent", Page::Silent);
-    web.publish("/good", hosts(&["v1.invalid"]));
+    let web = ListServer::with("/good", hosts(&["v1.invalid"]));
     let late = hosts(&["late.invalid"]);
     web.publish("/late", Page::After(Duration::from_secs(5), Box::new(late)));
     let settings = Settings::new()
-        .list(&web.url("/silent"))
         .list(&web.url("/late"))
         .list(&web.url("/missing"))
         .list(&web.url("/good"));
@@ -406,7 +425,7 @@ fn r12_a_slow_server_delays_nothing() {
     };
     check_resolves(&lab.server, "www.plain.test.", "192.0.2.6");
     wait_blocked(&lab.server, "v1.invalid.");
-    // Before the late list, so neither waited for it.
+    // Before the late list, so nothing waited for it.
     let ready = begin.elapsed();
     assert!(ready < Duration::from_secs(5), "{ready:?}");
     check_not_blocked(&lab.server, "late.invalid.");
@@ -415,6 +434,34 @@ fn r12_a_slow_server_delays_nothing() {
         sleep(Duration::from_millis(10));
     }
     wait_blocked(&lab.server, "late.invalid.");
+}
+
+/// The same for servers that accept a connection and never answer. There are
+/// several, because one more or less may be what a limit on downloads allows.
+#[test]
+fn r12_silent_servers_do_not_hold_up_other_lists() {
+    const SILENT: [&str; 4] = ["/s1", "/s2", "/s3", "/s4"];
+    let web = ListServer::with("/good", hosts(&["v1.invalid"]));
+    let mut settings = Settings::new().refresh(SECOND).list(&web.url("/good"));
+    for path in SILENT {
+        web.publish(path, hosts(&[&format!("{}.invalid", &path[1..])]));
+        settings = settings.list(&web.url(path));
+    }
+    let Some(lab) = start(settings.launch()) else {
+        return;
+    };
+    // All work at first, so that the order in which they start does not matter.
+    wait_blocked(&lab.server, "v1.invalid.");
+    for path in SILENT {
+        wait_blocked(&lab.server, &format!("{}.invalid.", &path[1..]));
+        web.publish(path, Page::Silent);
+    }
+    sleep(SECOND * 3);
+    web.publish("/good", hosts(&["v2.invalid"]));
+    let begin = Instant::now();
+    wait_blocked(&lab.server, "v2.invalid.");
+    let ready = begin.elapsed();
+    assert!(ready < SECOND * 5, "{ready:?}");
 }
 
 #[test]
@@ -489,7 +536,13 @@ fn r15_a_list_cannot_block_its_own_source() {
     web.publish("/zone", whole_zone("z2.invalid"));
     wait_blocked(&lab.server, "v2.invalid.");
     wait_blocked(&lab.server, "z2.invalid.");
-    assert!(lab.net.count("web.plain.test.", A) > 1, "{}", lab.net.log());
+    // A refresh that had to look the host up again, while it was blocked.
+    eventually("the list server is looked up again", || {
+        let asked = lab.net.count("web.plain.test.", A);
+        (asked > 1).then_some(()).ok_or(lab.net.log().to_string())
+    });
+    web.publish("/own", own("v2b.invalid"));
+    wait_blocked(&lab.server, "v2b.invalid.");
 
     // From a saved copy the name is blocked before the first download.
     lab.restart(settings.launch());

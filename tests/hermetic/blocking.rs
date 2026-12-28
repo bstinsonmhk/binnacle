@@ -257,7 +257,8 @@ fn b07_letter_case_and_final_dots() {
             let reply = lab.server.send_udp(&request);
             judge(&request, &reply, DEFAULT).unwrap_or_else(|error| panic!("{name}: {error}"));
             assert_eq!(reply.queries[0].name().to_ascii(), name);
-            assert_eq!(reply.answers[0].name.to_ascii(), name);
+            // The letter case of the records is free, as for resolved names.
+            assert_eq!(reply.answers[0].name, reply.queries[0].name().clone());
         }
     }
 }
