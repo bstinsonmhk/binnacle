@@ -14,7 +14,6 @@ use hickory_proto::{
         Nsec3HashAlgorithm,
         rdata::{DNSSECRData, NSEC, NSEC3, sig::SigInput},
     },
-    op::ResponseCode,
     rr::{Name, RData, Record, RecordType},
 };
 
@@ -89,17 +88,7 @@ impl Expansion<'_> {
     /// is that the next name towards ours does not.
     fn nsec3_allows(&self, owner: &Name, nsec3: &NSEC3) -> bool {
         let next_closer = self.name.trim_to(self.labels + 1);
-        let (Some(hash), Some(start)) = (hash(nsec3, &next_closer), hashed_owner(owner, self.zone))
-        else {
-            return false;
-        };
-        let end = nsec3.next_hashed_owner_name();
-        if start.as_slice() < end {
-            start < hash && hash.as_slice() < end
-        } else {
-            // The last record of the chain wraps around.
-            start < hash || hash.as_slice() < end
-        }
+        hash(nsec3, &next_closer).is_some_and(|hash| covers(owner, nsec3, self.zone, &hash))
     }
 }
 
@@ -132,24 +121,61 @@ fn closest_encloser(name: &Name, before: &Name, after: &Name) -> usize {
 /// Whether a proven denial still leaves room for an unsigned delegation at
 /// `name`, because the zone does not list those (RFC 5155 section 9.2).
 ///
-/// Only "the name exists without that type" is free of doubt in such a zone.
-pub(super) fn opt_out_leaves_doubt(
-    name: &Name,
-    code: ResponseCode,
-    authorities: &[Record],
-) -> bool {
+/// That is so if the record that covers the name below the closest encloser says
+/// so. What other records say does not matter, nor is there doubt about a name
+/// that has a record of its own.
+pub(super) fn opt_out_leaves_doubt(name: &Name, authorities: &[Record]) -> bool {
     let nsec3s = || {
         authorities.iter().filter_map(|record| match &record.data {
             RData::DNSSEC(DNSSECRData::NSEC3(nsec3)) => Some((&record.name, nsec3)),
             _ => None,
         })
     };
-    let matches_name = |(owner, nsec3): (&Name, &NSEC3)| {
-        let hash = hash(nsec3, name);
-        hash.is_some() && hash == hashed_owner(owner, &owner.base_name())
+    let Some((_, opt_out)) = nsec3s().find(|(_, nsec3)| nsec3.opt_out()) else {
+        return false;
     };
-    nsec3s().any(|(_, nsec3)| nsec3.opt_out())
-        && (code == ResponseCode::NXDomain || !nsec3s().any(matches_name))
+    // A zone uses the same parameters throughout, so each name is hashed only once,
+    // however many records there are.
+    let comparable = || {
+        nsec3s().filter(|(_, nsec3)| {
+            nsec3.salt() == opt_out.salt() && nsec3.iterations() == opt_out.iterations()
+        })
+    };
+    let mut next_closer: Option<Vec<u8>> = None;
+    for labels in (0..=name.iter().count()).rev() {
+        let Some(hash) = hash(opt_out, &name.trim_to(labels)) else {
+            return true;
+        };
+        let exists = comparable()
+            .any(|(owner, _)| hashed_owner(owner, &owner.base_name()).as_ref() == Some(&hash));
+        if !exists {
+            next_closer = Some(hash);
+            continue;
+        }
+        // Without a next closer name, the match is `name` itself.
+        return next_closer.is_some_and(|next_closer| {
+            let mut covering = comparable()
+                .filter(|(owner, nsec3)| covers(owner, nsec3, &owner.base_name(), &next_closer))
+                .peekable();
+            covering.peek().is_none() || covering.any(|(_, nsec3)| nsec3.opt_out())
+        });
+    }
+    true
+}
+
+/// Whether `hash` is strictly between the two in an NSEC3 record of the zone
+/// `zone`.
+fn covers(owner: &Name, nsec3: &NSEC3, zone: &Name, hash: &[u8]) -> bool {
+    let Some(start) = hashed_owner(owner, zone) else {
+        return false;
+    };
+    let (start, end) = (start.as_slice(), nsec3.next_hashed_owner_name());
+    if start < end {
+        start < hash && hash < end
+    } else {
+        // The last record of the chain wraps around.
+        start < hash || hash < end
+    }
 }
 
 fn hash(nsec3: &NSEC3, name: &Name) -> Option<Vec<u8>> {
@@ -389,20 +415,33 @@ mod tests {
         hash.unwrap().as_ref().to_vec()
     }
 
+    /// An NSEC3 record at the hash of `at` itself.
+    fn nsec3_at(at: &str, opt_out: bool) -> [Record; 2] {
+        let [mut record, signature] = nsec3(at, at, 0, opt_out);
+        let label = data_encoding::BASE32HEX_NOPAD.encode(&hash_of(at));
+        record.name = name(&format!("{label}.z."));
+        [record, signature]
+    }
+
     #[test]
     fn opt_out_makes_missing_names_uncertain() {
-        let doubt =
-            |code, authorities: &[Record]| opt_out_leaves_doubt(&name("x.z."), code, authorities);
-        let (nx, ok) = (ResponseCode::NXDomain, ResponseCode::NoError);
-        assert!(!doubt(nx, &nsec3("x.z.", "x.z.", 0, false)));
-        assert!(doubt(nx, &nsec3("x.z.", "x.z.", 0, true)));
-        assert!(doubt(ok, &nsec3("x.z.", "x.z.", 0, true)));
-        // A record at the very name: it exists, so there is no doubt.
-        let mut exact = nsec3("x.z.", "x.z.", 0, true);
-        let label = data_encoding::BASE32HEX_NOPAD.encode(&hash_of("x.z."));
-        exact[0].name = name(&format!("{label}.z."));
-        assert!(!doubt(ok, &exact));
-        assert!(doubt(nx, &exact));
+        let doubt = |sets: &[[Record; 2]]| opt_out_leaves_doubt(&name("a.x.z."), &sets.concat());
+        for others in [true, false] {
+            let encloser = nsec3_at("z.", others);
+            let wildcard = nsec3("*.z.", "*.z.", 0, others);
+            // `x` is the name that would be delegated. Only its record matters.
+            for covering in [true, false] {
+                let covering_x = nsec3("x.z.", "x.z.", 0, covering);
+                let sets = [covering_x, encloser.clone(), wildcard.clone()];
+                assert_eq!(doubt(&sets), covering, "{others}");
+            }
+        }
+        // Without a record that covers it, or an encloser, nothing is certain.
+        assert!(doubt(&[nsec3_at("z.", true)]));
+        assert!(doubt(&[nsec3("x.z.", "x.z.", 0, true)]));
+        // The name exists, so there is no doubt.
+        assert!(!doubt(&[nsec3_at("a.x.z.", true)]));
+        assert!(!doubt(&[]));
     }
 
     #[test]

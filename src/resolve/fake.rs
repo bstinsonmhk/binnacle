@@ -69,6 +69,8 @@ pub(super) enum Mood {
     Closed,
     /// Refers back to the root, as servers do for zones they do not have.
     Lost,
+    /// Does not have the zone, but its parent, and so refers to the zone.
+    Lame,
 }
 
 type Tamper = Arc<dyn Fn(&Query, &Zone, &mut Message) + Send + Sync>;
@@ -180,15 +182,15 @@ impl Zone {
     }
 
     /// A record set with its signature, optionally renamed as a wildcard is.
-    pub(super) fn sign(&self, records: Vec<Record>, shown_as: Option<&Name>) -> Vec<Record> {
-        let mut signed = records.clone();
+    pub(super) fn sign(&self, mut records: Vec<Record>, shown_as: Option<&Name>) -> Vec<Record> {
         if let (Some(signer), Some(first)) = (&self.signer, records.first()) {
-            signed.push(signature(signer, first, &records));
+            let signature = signature(signer, first, &records);
+            records.push(signature);
         }
-        for record in &mut signed {
+        for record in &mut records {
             record.name = shown_as.unwrap_or(&record.name).clone();
         }
-        signed
+        records
     }
 
     fn exists(&self, owner: &Name) -> bool {
@@ -233,9 +235,10 @@ impl Zone {
             }
             reply.add_authorities(servers);
             let ds = self.get(&cut, RecordType::DS);
-            reply.add_authorities(match ds.is_empty() {
-                true => self.nsec(&cut),
-                false => self.sign(ds, None),
+            reply.add_authorities(if ds.is_empty() {
+                self.nsec(&cut)
+            } else {
+                self.sign(ds, None)
             });
             return;
         }
@@ -482,16 +485,18 @@ impl Server {
             }
         }
         match &self.mood {
-            Mood::Closed => return None,
+            Mood::Closed | Mood::Silent => return None,
             Mood::Old if has_edns => {
                 reply.metadata.response_code = ResponseCode::FormErr;
                 reply.edns = None;
             }
-            Mood::Silent => return None,
             Mood::Moody(silent) if silent.load(Relaxed) => return None,
             Mood::Fails(code) => reply.metadata.response_code = *code,
             Mood::Lost => {
                 reply.add_authority(ns(&Name::root(), &name("ns0.")));
+            }
+            Mood::Lame => {
+                reply.add_authorities(self.zone.get(&self.zone.origin, RecordType::NS));
             }
             Mood::Healthy | Mood::Old | Mood::Moody(_) => {
                 let mut lower = query.clone();

@@ -439,7 +439,7 @@ impl Usage {
         if count(&response) > MAX_REPLY_RECORDS {
             return Err(self.exceed("records per reply").await);
         }
-        if let Some(objection) = self.objection(&response) {
+        if let Some(objection) = self.objection(question, &response) {
             if let Some(referral) = memory.referral(question) {
                 return Ok(referral);
             }
@@ -467,14 +467,14 @@ impl Usage {
     }
 
     /// What is wrong with a reply that a better server might not send.
-    fn objection(&self, response: &DnsResponse) -> Option<Objection> {
+    fn objection(&self, question: &Query, response: &DnsResponse) -> Option<Objection> {
         let code = response.response_code;
         if !matches!(code, ResponseCode::NoError | ResponseCode::NXDomain) {
             self.failure_code.store(code.into(), Relaxed);
             count_one(&self.stats.refusals);
             return Some(Objection::Fails(code));
         }
-        if code == ResponseCode::NXDomain || !response.answers.is_empty() {
+        if code == ResponseCode::NXDomain || !response.answers.is_empty() || response.truncation {
             return None;
         }
         // A server that does not serve the zone may refer us back to the root, or
@@ -483,8 +483,21 @@ impl Usage {
         if response.authorities.iter().any(refers_to_root) {
             return Some(Objection::RefersToRoot);
         }
-        let is_empty = response.authorities.is_empty() && !response.authoritative;
-        (is_empty && !response.truncation).then_some(Objection::SaysNothing)
+        if response.authoritative {
+            return None;
+        }
+        if response.authorities.is_empty() {
+            return Some(Objection::SaysNothing);
+        }
+        // Some servers do not have a zone that they are listed for, and refer to it
+        // when asked for something in it. Hickory asks for data only when it knows
+        // no closer servers, so this takes it nowhere.
+        let kinds = || response.authorities.iter().map(Record::record_type);
+        let is_referral = kinds().any(|kind| kind == RecordType::NS)
+            && !kinds().any(|kind| kind == RecordType::SOA);
+        let leads_on = is_about_cuts(question.query_type())
+            && (response.authorities.iter()).any(|record| is_ns_of(record, question.name()));
+        (is_referral && !leads_on).then_some(Objection::RefersToItself)
     }
 }
 
@@ -522,6 +535,8 @@ enum Objection {
     Fails(ResponseCode),
     /// A referral to where we came from.
     RefersToRoot,
+    /// A referral to the servers that we are already asking.
+    RefersToItself,
     /// Neither records nor a claim to know that there are none.
     SaysNothing,
 }
@@ -531,6 +546,7 @@ impl fmt::Display for Objection {
         match self {
             Self::Fails(code) => write!(formatter, "name server returned {code}"),
             Self::RefersToRoot => formatter.write_str("name server refers back to the root"),
+            Self::RefersToItself => formatter.write_str("name server does not have the zone"),
             Self::SaysNothing => formatter.write_str("name server says nothing"),
         }
     }
