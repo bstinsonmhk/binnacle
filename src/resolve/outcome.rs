@@ -161,6 +161,70 @@ fn root_has_no_ds(message: &Message) -> bool {
 }
 
 impl Finding {
+    fn records(&self) -> impl Iterator<Item = &Record> {
+        let (answers, authorities): (&[_], &[_]) = match self {
+            Self::Answer { records, .. } => (records, &[]),
+            Self::Denial { authorities, .. } => (&[], authorities),
+            Self::Unproven {
+                answers, denial, ..
+            } => (answers, denial.as_ref().map_or(&[], |(_, records)| records)),
+        };
+        answers.iter().chain(authorities)
+    }
+
+    /// Where the zone of `name` begins, according to unproven records.
+    pub(super) fn apex(&self, name: &Name) -> Option<Name> {
+        let claims =
+            self.records()
+                .filter_map(|record| match (signature(record), record.record_type()) {
+                    (Some(signature), _) => Some(&signature.signer_name),
+                    (None, RecordType::SOA) => Some(&record.name),
+                    _ => None,
+                });
+        // The longest, because a denial may be about what an alias leads to.
+        claims
+            .filter(|apex| apex.zone_of(name))
+            .max_by_key(|apex| apex.num_labels())
+            .map(Name::to_lowercase)
+    }
+
+    /// Hickory's verdict on the SOA record of the zone that `name` is in.
+    ///
+    /// If the zone above `name` is secure, no record can be made to look insecure
+    /// here, whatever name it claims: every zone further up is secure too.
+    pub(super) fn zone_status(&self, name: &Name) -> Option<DnssecStatus> {
+        let is_soa =
+            |record: &&Record| record.record_type() == RecordType::SOA && record.name.zone_of(name);
+        weakest(self.records().filter(is_soa))
+    }
+
+    /// What this finding would be if the zone of `name` were not signed. Only for
+    /// zones that are proven to be insecure.
+    pub(super) fn without_validation(self, name: &Name, kind: RecordType) -> Self {
+        let Self::Unproven {
+            answers, denial, ..
+        } = &self
+        else {
+            return self;
+        };
+        let has_type = |record: &Record| record.name == *name && record.record_type() == kind;
+        if answers.iter().any(has_type) {
+            return Self::Answer {
+                records: lowercase(rrset_with_signatures(answers, name, kind)),
+                wildcard_proof: Vec::new(),
+                dnssec: DnssecStatus::Insecure,
+            };
+        }
+        match denial {
+            Some((code, authorities)) if answers.is_empty() => Self::Denial {
+                code: *code,
+                authorities: authorities.clone(),
+                dnssec: DnssecStatus::Insecure,
+            },
+            _ => self,
+        }
+    }
+
     fn at_best_insecure(mut self) -> Self {
         if let Self::Answer { dnssec, .. } | Self::Denial { dnssec, .. } = &mut self {
             *dnssec = DnssecStatus::Insecure;

@@ -92,6 +92,7 @@ pub(super) struct Zone {
     tamper: Option<Tamper>,
     limit: Option<Limit>,
     refuses_tcp: bool,
+    is_island: bool,
 }
 
 impl Zone {
@@ -118,6 +119,7 @@ impl Zone {
             tamper: None,
             limit: None,
             refuses_tcp: false,
+            is_island: false,
         };
         zone.add(Record::from_rdata(name(origin), TTL, RData::SOA(soa)));
         zone
@@ -155,6 +157,12 @@ impl Zone {
 
     pub(super) fn without_tcp(mut self) -> Self {
         self.refuses_tcp = true;
+        self
+    }
+
+    /// Leaves the DS record out of the parent zone, which makes this one insecure.
+    pub(super) fn island(mut self) -> Self {
+        self.is_island = true;
         self
     }
 
@@ -345,7 +353,7 @@ impl Internet {
                     parent.add(record);
                 }
             }
-            if let Some(signer) = &child.signer {
+            if let Some(signer) = child.signer.as_ref().filter(|_| !child.is_island) {
                 let key = signer.to_dnskey();
                 let digest = key.to_digest(&child.origin, DigestType::SHA256).unwrap();
                 let tag = key.calculate_key_tag().unwrap();
