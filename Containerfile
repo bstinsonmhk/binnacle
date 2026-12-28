@@ -6,36 +6,47 @@
 # Compiles on the build machine's own architecture and cross-compiles when the
 # target differs. Emulating arm64 would work too, but takes many times longer.
 FROM --platform=$BUILDPLATFORM registry.access.redhat.com/ubi9/ubi:9.9@sha256:2d21cd0f4df65ece0483d3c4469887d09070077ebef20efb9f3da67016718096 AS rust
-ARG BUILDARCH
-# Dependabot does not see the versions in this file's ARG and ADD lines. Keep this
+# Dependabot does not see the versions in this file's ARG and RUN lines. Keep this
 # one in step with RUST_VERSION in .github/workflows/ci.yml.
 ARG RUST_VERSION=1.100.1
 ENV CARGO_HOME=/usr/local/cargo \
     RUSTUP_HOME=/usr/local/rustup \
     PATH=/usr/local/cargo/bin:$PATH
-ADD --checksum=sha256:dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13 --chmod=755 \
-    https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init /tmp/rustup-init-amd64
-ADD --checksum=sha256:62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125 --chmod=755 \
-    https://static.rust-lang.org/rustup/archive/1.29.4/aarch64-unknown-linux-gnu/rustup-init /tmp/rustup-init-arm64
-RUN "/tmp/rustup-init-$BUILDARCH" -y --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION"
+# curl and sha256sum, because Podman 4 does not know ADD --checksum.
+RUN set -eu; \
+    case "$(uname -m)" in \
+        x86_64) sum=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13 ;; \
+        aarch64) sum=62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125 ;; \
+        *) echo "unsupported build machine: $(uname -m)" >&2; exit 1 ;; \
+    esac; \
+    curl --fail --silent --show-error --location --retry 3 --output /tmp/rustup-init \
+        "https://static.rust-lang.org/rustup/archive/1.29.4/$(uname -m)-unknown-linux-gnu/rustup-init"; \
+    echo "$sum  /tmp/rustup-init" | sha256sum --check; \
+    chmod +x /tmp/rustup-init; \
+    /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION"; \
+    rm /tmp/rustup-init
 WORKDIR /build
 
 # The licence texts of everything that is compiled in. The same for every target.
 FROM rust AS licenses
-ARG BUILDARCH
-# Dependabot does not see these. The checksums are of the release's own files.
-ADD --checksum=sha256:3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4 \
-    https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-x86_64-unknown-linux-musl.tar.gz /tmp/amd64.tar.gz
-ADD --checksum=sha256:eb4d9ff6ebd2518152a8308729431a04b3836e71d2bd5ead7aea69f91a71162e \
-    https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-aarch64-unknown-linux-musl.tar.gz /tmp/arm64.tar.gz
-RUN tar -xzf "/tmp/$BUILDARCH.tar.gz" -C /usr/local/bin --strip-components=1 --wildcards '*/cargo-about'
+# Dependabot does not see this one. The checksums are of the release's own files.
+RUN set -eu; \
+    case "$(uname -m)" in \
+        x86_64) sum=3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4 ;; \
+        aarch64) sum=eb4d9ff6ebd2518152a8308729431a04b3836e71d2bd5ead7aea69f91a71162e ;; \
+    esac; \
+    name="cargo-about-0.9.3-$(uname -m)-unknown-linux-musl"; \
+    curl --fail --silent --show-error --location --retry 3 --output /tmp/about.tar.gz \
+        "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$name.tar.gz"; \
+    echo "$sum  /tmp/about.tar.gz" | sha256sum --check; \
+    tar -xzf /tmp/about.tar.gz -C /usr/local/bin --strip-components=1 "$name/cargo-about"; \
+    rm /tmp/about.tar.gz
 COPY Cargo.toml Cargo.lock LICENSE ./
 RUN mkdir src && touch src/lib.rs src/main.rs && cargo fetch --locked
 COPY ci/licenses ci/licenses
 RUN ci/licenses/generate.sh /licenses
 
 FROM rust AS build
-ARG BUILDARCH
 ARG TARGETARCH
 
 # Red Hat has no cross C library package. So for another architecture this installs
@@ -51,7 +62,7 @@ RUN set -eu; \
     echo "$triple" > /triple; \
     options="-y --nodocs --setopt=install_weak_deps=0"; \
     dnf install $options gcc glibc-devel; \
-    if [ "$BUILDARCH" != "$TARGETARCH" ]; then \
+    if [ "$arch" != "$(uname -m)" ]; then \
         dnf install $options clang lld llvm; \
         dnf install $options --installroot=/sysroot --releasever=9 --forcearch="$arch" \
             --setopt=tsflags=noscripts gcc glibc-devel; \

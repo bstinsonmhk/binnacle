@@ -1,6 +1,1 @@
-*
-!Cargo.toml
-!Cargo.lock
-!src
-!LICENSE
-!ci/licenses
+.containerignore

@@ -185,13 +185,13 @@ Requests that are refused without a lookup are not in the log, only in `binnacle
 
 **DNS never waits for the log.** Queries are written in batches, at the latest after 5 seconds. If the disk cannot keep up, up to 8,192 queries wait in memory, and those beyond that are missing from the log and counted in `binnacle_query_log_dropped_total`.
 
-**What can be lost.** A crash loses the last 5 seconds. A power failure usually loses the last half minute, but does not damage the file. That is a choice in favour of SD cards, which wear out if every batch is forced to the disk.
+**What can be lost.** A crash loses the last 5 seconds. A power failure usually loses the last half minute, but does not damage the file. The alternative is to force every batch to the disk, which is slower and wears out flash storage.
 
 **Limits.** The oldest queries are deleted once they are older than the retention, up to an hour late, or once the log is too large. The size includes SQLite's extra files, and the file does shrink if you lower the limit. The limit also holds if somebody asks faster than old queries can be deleted. New ones then go missing, and are counted in `binnacle_query_log_dropped_total`. The same happens if the log is full and another program reads it for a long time. The files can then exceed the limit by a few megabytes until that is done.
 
 **How much fits.** A query takes about 90 bytes if its name is in the log already, 240 if the name is new, and at most about 820. So 1 GiB holds at least 1.2 million queries, and usually about ten times as many. A device that asks for new names as fast as it can still pushes out everything older within minutes.
 
-**What is deleted** is overwritten in the database. The last few megabytes can remain in the `-wal` file for a while, and an SD card or SSD may keep old copies that no program can reach. Copies you made are yours to delete.
+**What is deleted** is overwritten in the database. The last few megabytes can remain in the `-wal` file for a while, and an SSD may keep old copies that no program can reach. Copies you made are yours to delete.
 
 **If the clock leaps** more than a day away from when the log was last used, in either direction, nothing is deleted for its age during the next 24 hours. So a machine that starts with a clock far in the future keeps its log, if the time is corrected within a day and Binnacle is not restarted meanwhile. The same delay applies after the server was off for more than a day. After that, queries dated more than a day in the future are deleted too: they were stored while the clock was wrong. The size limit always applies.
 

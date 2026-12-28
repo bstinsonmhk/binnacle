@@ -21,7 +21,7 @@ on:
       - src/**
       - Cargo.toml
       - Cargo.lock
-      - Dockerfile
+      - Containerfile
 
 permissions:
   contents: read
@@ -121,6 +121,7 @@ jobs:
         if: steps.switch.outputs.ready == 'true'
         with:
           context: .
+          file: Containerfile
           platforms: linux/amd64
           load: true
           tags: binnacle-dns:ci
