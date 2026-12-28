@@ -13,7 +13,7 @@ mod blocklist;
 mod context;
 mod local_zone;
 
-use std::{sync::Arc, time::Instant};
+use std::time::Instant;
 
 use hickory_proto::op::ResponseCode;
 
@@ -29,7 +29,7 @@ pub use self::{
 use crate::{
     cache::{CacheLookup, CachingResolver},
     dns::{DnssecStatus, Reply},
-    resolve::{ResolveError, ResolveRequest},
+    resolve::ResolveError,
 };
 
 /// A stage that decides from memory whether to answer a query itself.
@@ -97,14 +97,9 @@ impl Pipeline {
     }
 
     async fn answer(&self, context: &mut QueryContext) -> (Stage, Reply) {
-        let request = ResolveRequest {
-            question: context.question.clone(),
-            flags: context.flags,
-            stats: Arc::default(),
-        };
         let answer = self
             .answers
-            .answer(&request, context.client.into(), Instant::now())
+            .answer(&context.question, context.client.into(), Instant::now())
             .await;
         context.cache = Some(answer.cache);
         context.upstream = answer.upstream;
@@ -159,7 +154,7 @@ mod tests {
     use crate::{
         cache::{AnswerError, MAX_RESOLUTIONS, RESOLVE_DEADLINE},
         dns::{ExtendedError, QueryFlags, Question},
-        resolve::Resolver,
+        resolve::{ResolveStats, Resolver},
     };
 
     /// Answers every query with the given reply.
@@ -173,7 +168,11 @@ mod tests {
 
     #[async_trait]
     impl Resolver for Always {
-        async fn resolve(&self, _request: &ResolveRequest) -> Result<Reply, ResolveError> {
+        async fn resolve(
+            &self,
+            _: &Question,
+            _: &Arc<ResolveStats>,
+        ) -> Result<Reply, ResolveError> {
             Ok(self.0.clone())
         }
     }
@@ -189,7 +188,11 @@ mod tests {
 
     #[async_trait]
     impl Resolver for Once {
-        async fn resolve(&self, _request: &ResolveRequest) -> Result<Reply, ResolveError> {
+        async fn resolve(
+            &self,
+            _: &Question,
+            _: &Arc<ResolveStats>,
+        ) -> Result<Reply, ResolveError> {
             match self.1.fetch_add(1, Relaxed) {
                 0 => Ok(self.0.clone()),
                 _ => Err(ResolveError::Internal("asked twice".to_owned())),
@@ -285,7 +288,11 @@ mod tests {
 
     #[async_trait]
     impl Resolver for Stuck {
-        async fn resolve(&self, _request: &ResolveRequest) -> Result<Reply, ResolveError> {
+        async fn resolve(
+            &self,
+            _: &Question,
+            _: &Arc<ResolveStats>,
+        ) -> Result<Reply, ResolveError> {
             std::future::pending().await
         }
     }

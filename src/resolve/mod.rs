@@ -25,7 +25,7 @@ use hickory_proto::op::ResponseCode;
 
 use crate::{
     config::RecursionConfig,
-    dns::{QueryFlags, Question, Reply},
+    dns::{Question, Reply},
 };
 
 pub use self::{
@@ -33,32 +33,20 @@ pub use self::{
     upstream_port::UpstreamPort,
 };
 
-/// What the pipeline asks a [`Resolver`].
-#[derive(Clone, Debug)]
-pub struct ResolveRequest {
-    /// The question to answer.
-    pub question: Question,
-    /// The client's DO, CD, AD and RD bits.
-    ///
-    /// These are for information, for example to pass on to a forwarder. They
-    /// must not change the reply: see the contract on [`Resolver::resolve`].
-    pub flags: QueryFlags,
-    /// Where the resolver counts what it does. Start each question with a new one.
-    pub stats: Arc<ResolveStats>,
-}
-
 /// Answers questions by asking other servers.
 #[async_trait]
 pub trait Resolver: Send + Sync + 'static {
-    /// Resolves one question.
+    /// Resolves one question, and counts in `stats` what that takes.
+    ///
+    /// It does not get to know the client's flags. The reply is cached and shared,
+    /// so the flags of whoever asks first must not make a difference.
     ///
     /// Contract:
     ///
     /// - NXDOMAIN and NODATA are `Ok`, with the SOA in the authority section so
     ///   that they can be cached. `Err` means there is no answer at all, and the
     ///   client gets SERVFAIL.
-    /// - DNSSEC records are included whether or not the client set DO, because
-    ///   the reply is cached for every client.
+    /// - DNSSEC records are included always, for the clients that set DO.
     /// - Data that fails validation is `Ok` with
     ///   [`DnssecStatus::Bogus`](crate::dns::DnssecStatus::Bogus), whatever CD
     ///   says. The pipeline alone decides who may see it. When validation fails
@@ -67,7 +55,11 @@ pub trait Resolver: Send + Sync + 'static {
     ///   at any point, and must stop the work: nothing may go on asking name
     ///   servers for a caller who has left.
     /// - It never panics, whatever the network sends.
-    async fn resolve(&self, request: &ResolveRequest) -> Result<Reply, ResolveError>;
+    async fn resolve(
+        &self,
+        question: &Question,
+        stats: &Arc<ResolveStats>,
+    ) -> Result<Reply, ResolveError>;
 }
 
 /// Why there is no answer.
@@ -120,7 +112,7 @@ pub struct Unimplemented;
 
 #[async_trait]
 impl Resolver for Unimplemented {
-    async fn resolve(&self, _request: &ResolveRequest) -> Result<Reply, ResolveError> {
+    async fn resolve(&self, _: &Question, _: &Arc<ResolveStats>) -> Result<Reply, ResolveError> {
         Err(ResolveError::Internal(
             "recursive resolution is not implemented yet".to_owned(),
         ))

@@ -24,12 +24,12 @@ use hickory_resolver::{
 use tokio::time::timeout;
 
 use super::{
-    ResolveCounts, ResolveError, ResolveRequest, Resolver,
+    ResolveCounts, ResolveError, ResolveStats, Resolver,
     fake::{Fate, Internet, Mood, TTL, Zone, a, cname, name},
     guard::{MAX_UPSTREAM_QUERIES, Usage},
     recursor::HickoryResolver,
 };
-use crate::dns::{DnssecStatus, QueryFlags, Question, Reply};
+use crate::dns::{DnssecStatus, Question, Reply};
 
 const A: RecordType = RecordType::A;
 const AAAA: RecordType = RecordType::AAAA;
@@ -54,7 +54,9 @@ impl Lab {
     }
 
     async fn ask(&self, name: &str, record_type: RecordType) -> Result<Reply, ResolveError> {
-        self.resolver.resolve(&request(name, record_type)).await
+        self.resolver
+            .resolve(&question(name, record_type), &unread())
+            .await
     }
 
     /// A summary for comparisons: code, status and addresses.
@@ -70,16 +72,17 @@ impl Lab {
     }
 }
 
-fn request(name: &str, record_type: RecordType) -> ResolveRequest {
-    ResolveRequest {
-        question: Question {
-            name: name.parse::<Name>().unwrap().into(),
-            record_type,
-            class: DNSClass::IN,
-        },
-        flags: QueryFlags::default(),
-        stats: Arc::default(),
+fn question(name: &str, record_type: RecordType) -> Question {
+    Question {
+        name: name.parse::<Name>().unwrap().into(),
+        record_type,
+        class: DNSClass::IN,
     }
+}
+
+/// For tests that do not look at the statistics.
+fn unread() -> Arc<ResolveStats> {
+    Arc::default()
 }
 
 fn types(records: &[Record]) -> Vec<RecordType> {
@@ -279,7 +282,9 @@ async fn a_wrong_trust_anchor_makes_everything_bogus() {
     let mut config = lab.internet.config();
     config.trust_anchor = other.config().trust_anchor;
     let resolver = HickoryResolver::new(&config).unwrap();
-    let reply = resolver.resolve(&request("www.signed.test.", A)).await;
+    let reply = resolver
+        .resolve(&question("www.signed.test.", A), &unread())
+        .await;
     assert_eq!(reply.unwrap().dnssec, DnssecStatus::Bogus);
 }
 
@@ -588,9 +593,9 @@ async fn questions_that_are_not_for_recursion_are_refused() {
     for kind in [RecordType::ANY, RecordType::AXFR, RecordType::OPT] {
         assert!(lab.ask("test.", kind).await.is_err(), "{kind}");
     }
-    let mut chaos = request("version.bind.", RecordType::TXT);
-    chaos.question.class = DNSClass::CH;
-    assert!(lab.resolver.resolve(&chaos).await.is_err());
+    let mut chaos = question("version.bind.", RecordType::TXT);
+    chaos.class = DNSClass::CH;
+    assert!(lab.resolver.resolve(&chaos, &unread()).await.is_err());
     assert!(lab.internet.take_log().is_empty());
 }
 
@@ -1216,7 +1221,9 @@ async fn failures_keep_their_cause() {
     let mut config = lab.internet.config();
     config.allow_nameserver_nets.clear();
     let resolver = HickoryResolver::new(&config).unwrap();
-    let error = resolver.resolve(&request("www.plain.test.", A)).await;
+    let error = resolver
+        .resolve(&question("www.plain.test.", A), &unread())
+        .await;
     assert!(
         matches!(error, Err(ResolveError::Unreachable(_))),
         "{error:?}"
@@ -1237,8 +1244,12 @@ async fn giving_up_stops_the_queries() {
     let zone =
         leaf(Zone::unsigned("plain.test.")).servers(&[Mood::Silent, Mood::Silent, Mood::Silent]);
     let lab = Lab::new([zone]).await;
-    let question = request("www.plain.test.", A);
-    let gave_up = timeout(Duration::from_millis(400), lab.resolver.resolve(&question)).await;
+    let question = question("www.plain.test.", A);
+    let gave_up = timeout(
+        Duration::from_millis(400),
+        lab.resolver.resolve(&question, &unread()),
+    )
+    .await;
     assert!(gave_up.is_err());
     assert!(!lab.internet.take_log().is_empty());
     tokio::time::sleep(Duration::from_secs(4)).await;
@@ -1254,9 +1265,9 @@ async fn giving_up_stops_the_queries() {
 impl Lab {
     /// What a question costs, given up on after `patience`.
     async fn counts(&self, name: &str, patience: Duration) -> ResolveCounts {
-        let request = request(name, A);
-        let _ = timeout(patience, self.resolver.resolve(&request)).await;
-        request.stats.counts()
+        let (question, stats) = (question(name, A), Arc::default());
+        let _ = timeout(patience, self.resolver.resolve(&question, &stats)).await;
+        stats.counts()
     }
 }
 
@@ -1351,18 +1362,18 @@ async fn ipv6_reverse_names_resolve_within_the_budget() {
 async fn only_leaf_records_expire_early() {
     let lab = valid().await;
     let resolver = HickoryResolver::with_leaf_ttl(&lab.internet.config(), 1).unwrap();
-    let question = request("www.signed.test.", A);
-    let reply = resolver.resolve(&question).await.unwrap();
+    let question = question("www.signed.test.", A);
+    let reply = resolver.resolve(&question, &unread()).await.unwrap();
     assert_eq!(
         reply.answers[0].ttl, TTL,
         "the cap must not reach the client"
     );
     lab.internet.take_log();
-    resolver.resolve(&question).await.unwrap();
+    resolver.resolve(&question, &unread()).await.unwrap();
     assert_eq!(lab.internet.take_log().len(), 0);
 
     tokio::time::sleep(Duration::from_millis(2100)).await;
-    let reply = resolver.resolve(&question).await.unwrap();
+    let reply = resolver.resolve(&question, &unread()).await.unwrap();
     assert_eq!(reply.answers[0].ttl, TTL);
     let refetched = lab.internet.take_log();
     assert_eq!(refetched.len(), 1, "{refetched:?}");
@@ -1393,7 +1404,10 @@ async fn cost_of_following_aliases_ourselves() {
             let resolver = HickoryResolver::new(&lab.internet.config()).unwrap();
             lab.internet.take_log();
             if ours {
-                let reply = resolver.resolve(&request(&start, A)).await.unwrap();
+                let reply = resolver
+                    .resolve(&question(&start, A), &unread())
+                    .await
+                    .unwrap();
                 assert_eq!(reply.dnssec, DnssecStatus::Secure, "{start}");
             } else {
                 let usage = Arc::new(Usage::default());

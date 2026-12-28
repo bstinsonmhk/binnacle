@@ -42,20 +42,6 @@ impl ResolveStats {
     }
 }
 
-impl ResolveCounts {
-    /// What was added since `earlier`.
-    pub(crate) fn since(self, earlier: Self) -> Self {
-        Self {
-            queries: self.queries.saturating_sub(earlier.queries),
-            timeouts: self.timeouts.saturating_sub(earlier.timeouts),
-            refusals: self.refusals.saturating_sub(earlier.refusals),
-            servers_skipped: self.servers_skipped.saturating_sub(earlier.servers_skipped),
-            second_attempts: self.second_attempts.saturating_sub(earlier.second_attempts),
-            limits_reached: self.limits_reached.saturating_sub(earlier.limits_reached),
-        }
-    }
-}
-
 /// The numbers in [`ResolveStats`] at one moment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ResolveCounts {

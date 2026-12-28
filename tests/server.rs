@@ -28,10 +28,10 @@ use async_trait::async_trait;
 use binnacle_dns::{
     app::LISTENING,
     cache::CachingResolver,
-    dns::Reply,
+    dns::{Question, Reply},
     metrics::Metrics,
     pipeline::{Filter, Pipeline, QueryContext},
-    resolve::{ResolveError, ResolveRequest, Resolver},
+    resolve::{ResolveError, ResolveStats, Resolver},
     server::{
         AccessList, DnsServer, DnsSockets, Edge,
         limits::{
@@ -715,8 +715,12 @@ struct Scripted;
 
 #[async_trait]
 impl Resolver for Scripted {
-    async fn resolve(&self, request: &ResolveRequest) -> Result<Reply, ResolveError> {
-        let name = request.question.name.to_string();
+    async fn resolve(
+        &self,
+        question: &Question,
+        _: &Arc<ResolveStats>,
+    ) -> Result<Reply, ResolveError> {
+        let name = question.name.to_string();
         let mut reply = Reply::empty(ResponseCode::NoError);
         match name.split('.').next().unwrap() {
             "slow" => tokio::time::sleep(Duration::from_millis(400)).await,
@@ -825,9 +829,7 @@ fn a_client_that_never_reads_is_disconnected() {
             Ok(_) => answers += 1,
             Err(error) => break error.kind(),
         }
-        if answers == QUERIES {
-            panic!("the server was still waiting");
-        }
+        assert!(answers != QUERIES, "the server was still waiting");
     };
     assert!(
         matches!(end, ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset),

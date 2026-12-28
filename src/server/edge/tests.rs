@@ -13,7 +13,7 @@ use super::*;
 use crate::{
     cache::CachingResolver,
     pipeline::Filter,
-    resolve::{ResolveError, ResolveRequest, Resolver},
+    resolve::{ResolveError, ResolveStats, Resolver},
 };
 
 const CLIENT: &str = "192.168.1.7:40000";
@@ -24,7 +24,7 @@ struct Fixed(Result<Reply, ResolveError>);
 
 #[async_trait]
 impl Resolver for Fixed {
-    async fn resolve(&self, _request: &ResolveRequest) -> Result<Reply, ResolveError> {
+    async fn resolve(&self, _: &Question, _: &Arc<ResolveStats>) -> Result<Reply, ResolveError> {
         self.0.clone()
     }
 }

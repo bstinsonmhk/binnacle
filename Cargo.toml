@@ -40,7 +40,7 @@ serde_json = "1"
 socket2 = "0.6"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-tracing = "0.1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 
 [dev-dependencies]
@@ -56,19 +56,54 @@ tokio = { version = "1", features = ["io-util", "test-util"] }
 unsafe_code = "forbid"
 missing_docs = "warn"
 
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "warn"
+
 [lints.clippy]
-dbg_macro = "warn"
+pedantic = { level = "warn", priority = -1 }
+# Our errors are enums whose variants are documented; `# Errors` would repeat them.
+missing_errors_doc = "allow"
+# Fires on every constructor and getter.
+must_use_candidate = "allow"
+# Prefers `if let ... else` where a two-armed `match` reads better.
+single_match_else = "allow"
+# The four bools of `QueryFlags` are four bits on the wire.
+struct_excessive_bools = "allow"
+# These still fire in a few places. Remove a line once its places are changed.
+assert_is_empty = "allow"
+cast_possible_truncation = "allow"
+doc_markdown = "allow"
+explicit_iter_loop = "allow"
+format_collect = "allow"
+items_after_statements = "allow"
+large_stack_arrays = "allow"
+match_bool = "allow"
+match_same_arms = "allow"
+needless_pass_by_value = "allow"
+redundant_closure_for_method_calls = "allow"
+return_self_not_must_use = "allow"
+similar_names = "allow"
+unreadable_literal = "allow"
+
+# Ways to panic, or to end the process, on data from the network.
 expect_used = "warn"
+exit = "warn"
 indexing_slicing = "warn"
 panic = "warn"
-print_stdout = "warn"
 todo = "warn"
 unimplemented = "warn"
 unreachable = "warn"
 unwrap_used = "warn"
 
+# Loses information, or leaves it where it should not be.
+dbg_macro = "warn"
+mem_forget = "warn"
+print_stdout = "warn"
+significant_drop_in_scrutinee = "warn"
+
 [profile.release]
 codegen-units = 1
-lto = "thin"
+lto = "fat"
 strip = "symbols"
 # `panic` stays at "unwind": a panic in one query's task must not end the process.
