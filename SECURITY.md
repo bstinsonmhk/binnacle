@@ -4,7 +4,7 @@
 
 Please report it privately through GitHub: open the [new advisory form](https://github.com/bstinsonmhk/binnacle/security/advisories/new), or choose **Report a vulnerability** on the repository's Security tab. Do not open a public issue.
 
-GitHub offers this form only on public repositories where the owner has turned it on. If you do not see it, open an issue that says only that you want to report a security problem, without any details, and wait for a reply.
+GitHub offers this form only on public repositories where the maintainer has turned it on. If you do not see it, open an issue that says only that you want to report a security problem, without any details, and wait for a reply.
 
 Useful to include: the commit, how Binnacle was started, the query or packets that show the problem, and what an attacker gains. This is a small project. There is no promised response time and no reward.
 
