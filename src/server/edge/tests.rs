@@ -231,6 +231,21 @@ async fn bogus_data_reaches_only_clients_that_validate() {
     let shown = ask(&edge, &request).await;
     assert_eq!(shown.metadata.response_code, ResponseCode::NoError);
     assert_eq!(shown.answers.len(), 1);
+    // The answer is in the cache now, and still withheld from the others.
+    request.metadata.checking_disabled = false;
+    let bytes = send(&edge, &request, CLIENT, Transport::Tcp).await;
+    let withheld = Message::from_vec(&bytes).unwrap();
+    assert_eq!(withheld.metadata.response_code, ResponseCode::ServFail);
+    assert!(withheld.answers.is_empty() && withheld.authorities.is_empty());
+}
+
+#[tokio::test]
+async fn a_withheld_answer_keeps_its_specific_reason() {
+    let reply = signed_reply(DnssecStatus::Bogus).with_error(ExtendedError::SignatureExpired);
+    let edge = edge(Ok(reply));
+    let response = ask(&edge, &with_edns(query(RecordType::A), |_| {})).await;
+    assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+    assert_eq!(extended_error(&response), Some(vec![0, 7]));
 }
 
 #[tokio::test]
@@ -346,6 +361,10 @@ async fn strangers_are_refused_before_the_pipeline() {
     let malformed = &request.to_vec().unwrap()[..15];
     let peer = STRANGER.parse().unwrap();
     assert_eq!(edge.respond(malformed, peer, Transport::Udp).await, None);
+    let mut two = request.clone();
+    two.add_query(Query::query(name(), RecordType::AAAA));
+    let two = two.to_vec().unwrap();
+    assert_eq!(edge.respond(&two, peer, Transport::Udp).await, None);
 }
 
 /// The last label of a name can be a pointer to somewhere earlier in the message,
