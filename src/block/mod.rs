@@ -20,7 +20,7 @@ use std::{
     collections::hash_map::RandomState,
     str::FromStr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU8, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -42,6 +42,7 @@ use self::{
     fetch::is_usable,
     name::{Hashes, WireName},
     parse::Parsed,
+    refresh::Smaller,
 };
 
 /// How many digits of the hash a label has. Enough to tell apart the lists of one
@@ -92,6 +93,10 @@ impl Source {
     /// What to call the list where others can read it: the server, and a hash of the
     /// path and query, which may contain a token. It stays the same for as long as
     /// the URL does.
+    ///
+    /// This keeps a token out of sight and no more. The hash has no key, so that
+    /// anybody can compute it with `sha256sum`, and whoever knows the rest of the URL
+    /// can try all values of a short secret. Only a long, random one is safe.
     pub fn label(&self) -> String {
         let mut rest = self.url.path().to_owned();
         if let Some(query) = self.url.query() {
@@ -140,6 +145,10 @@ struct List {
     attempts: [AtomicU64; FetchResult::ALL.len()],
     /// The last result as one more than its place in [`FetchResult::ALL`], or 0.
     last: AtomicU8,
+    /// How often a new version had more than twice as many names as the one before.
+    doubled: AtomicU64,
+    /// The smaller versions refused since the last one that was not.
+    smaller: Mutex<Option<Smaller>>,
 }
 
 /// The state of one list, for metrics.
@@ -159,6 +168,8 @@ pub struct ListStatus {
     pub attempts: [(FetchResult, u64); FetchResult::ALL.len()],
     /// The last of these, or `None` before the first.
     pub last: Option<FetchResult>,
+    /// How often a new version had more than twice as many names as the one before.
+    pub doubled: u64,
 }
 
 /// All blocklists, as they are right now.
@@ -181,6 +192,8 @@ impl Blocklists {
                 confirmed: AtomicU64::new(0),
                 attempts: Default::default(),
                 last: AtomicU8::new(0),
+                doubled: AtomicU64::new(0),
+                smaller: Mutex::new(None),
             })
             .collect();
         Self {
@@ -258,6 +271,7 @@ impl List {
             last: last
                 .checked_sub(1)
                 .and_then(|place| FetchResult::ALL.get(place).copied()),
+            doubled: self.doubled.load(Relaxed),
         }
     }
 }
@@ -274,6 +288,10 @@ impl Blocklists {
             list.replace(parsed, SystemTime::now());
         }
         all
+    }
+
+    pub(crate) fn note_doubling(&self, list: usize) {
+        self.lists[list].doubled.fetch_add(1, Relaxed);
     }
 
     pub(crate) fn note_attempt(&self, list: usize, result: FetchResult) {

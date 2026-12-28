@@ -8,6 +8,7 @@
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -25,6 +26,11 @@ const VERSION: u64 = 1;
 
 /// The longest first line.
 const MAX_HEADER: usize = 64 * 1024;
+
+/// Who may use the directory and the files: only the user that we run as. The first
+/// line of a file has the full URL of the list, which may contain a token.
+const DIRECTORY_MODE: u32 = 0o700;
+const FILE_MODE: u32 = 0o600;
 
 /// A copy that was read back.
 #[derive(Debug, PartialEq, Eq)]
@@ -49,6 +55,28 @@ impl SavedCopies {
         Self {
             directory: state.join(DIRECTORY),
         }
+    }
+
+    /// Takes away the permissions that others have to copies from earlier versions
+    /// or from a backup. Links are left alone.
+    pub fn make_private(&self) -> io::Result<()> {
+        let entries = match fs::symlink_metadata(&self.directory) {
+            Ok(found) if found.is_dir() => {
+                restrict(&self.directory, &found, DIRECTORY_MODE)?;
+                fs::read_dir(&self.directory)?
+            }
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let found = entry.metadata()?;
+            if found.is_file() {
+                restrict(&entry.path(), &found, FILE_MODE)?;
+            }
+        }
+        Ok(())
     }
 
     /// The file of the list from this URL.
@@ -106,7 +134,18 @@ impl SavedCopies {
     /// Replaces the copy of a list. After a crash there is either the old copy or
     /// the new one.
     pub fn save(&self, url: &str, body: &[u8], validators: &Validators) -> io::Result<()> {
-        fs::create_dir_all(&self.directory)?;
+        // The mode is for a new directory. The state directory above it is for the
+        // operator to protect.
+        if let Some(state) = self.directory.parent() {
+            fs::create_dir_all(state)?;
+        }
+        match fs::DirBuilder::new()
+            .mode(DIRECTORY_MODE)
+            .create(&self.directory)
+        {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
         let header = json!({
             "version": VERSION,
             "url": url,
@@ -117,7 +156,14 @@ impl SavedCopies {
         });
         let path = self.path(url);
         let partial = path.with_extension("partial");
-        let written = File::create(&partial).and_then(|mut file| {
+        // Left behind by a crash, perhaps with other permissions.
+        let _ = fs::remove_file(&partial);
+        let new = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(FILE_MODE)
+            .open(&partial);
+        let written = new.and_then(|mut file| {
             writeln!(file, "{header}")?;
             file.write_all(body)?;
             file.sync_all()
@@ -137,6 +183,16 @@ impl SavedCopies {
             .open(self.path(url))?
             .set_modified(SystemTime::now())
     }
+}
+
+/// Changes the mode if it permits more than it should. Not otherwise, because a volume may not
+/// support it.
+fn restrict(path: &Path, found: &fs::Metadata, mode: u32) -> io::Result<()> {
+    let excess = found.permissions().mode() & 0o777 & !mode;
+    if excess == 0 {
+        return Ok(());
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
 fn damaged(reason: &str) -> io::Error {
@@ -178,6 +234,38 @@ mod tests {
         assert_eq!(copies.load("https://other.example/", 100).unwrap(), None);
         // Nothing else is left behind.
         assert_eq!(fs::read_dir(&copies.directory).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn copies_are_private_and_older_ones_become_so() {
+        let state = Directory::new();
+        let copies = SavedCopies::new(state.path());
+        copies.make_private().unwrap();
+        copies.save(URL, b"x", &validators()).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let file = copies.path(URL);
+        assert_eq!((mode(&copies.directory), mode(&file)), (0o700, 0o600));
+
+        let open = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // As an earlier version left them, and a file that a link leads to.
+        let elsewhere = state.path().join("elsewhere");
+        fs::write(&elsewhere, b"").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, copies.directory.join("link")).unwrap();
+        open(&elsewhere, 0o644);
+        open(&file, 0o644);
+        open(&copies.directory, 0o755);
+        copies.make_private().unwrap();
+        assert_eq!((mode(&copies.directory), mode(&file)), (0o700, 0o600));
+        assert_eq!(mode(&elsewhere), 0o644);
+
+        // What a crash left behind does not pass its mode on.
+        let partial = file.with_extension("partial");
+        fs::write(&partial, b"").unwrap();
+        open(&partial, 0o666);
+        copies.save(URL, b"y", &validators()).unwrap();
+        assert_eq!(mode(&file), 0o600);
     }
 
     #[test]

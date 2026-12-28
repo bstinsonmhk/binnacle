@@ -3,12 +3,24 @@
 //! Whoever runs the list's server chooses these bytes, so anything may be in
 //! them. A line that makes no sense is counted and skipped.
 
-use std::{collections::hash_map::RandomState, net::IpAddr, str};
+use std::{
+    collections::hash_map::RandomState,
+    net::IpAddr,
+    str,
+    time::{Duration, Instant},
+};
 
 use super::{
     name::WireName,
     store::{Matching, NameSet, NameSetBuilder},
 };
+
+/// The longest time for reading one list. The largest that is allowed takes a few
+/// seconds on a small computer, so this only stops one that is made to be slow.
+const TIME_LIMIT: Duration = Duration::from_secs(30);
+
+/// After how many entries to look at the clock.
+const CLOCK_EVERY: u32 = 256;
 
 /// How the names of a source are to be matched.
 ///
@@ -41,6 +53,9 @@ pub enum ParseError {
     /// More names than the limit.
     #[error("it has more than {0} names")]
     TooManyNames(usize),
+    /// Made to be slow, or the machine is overloaded.
+    #[error("reading it took longer than {0:?}")]
+    TooSlow(Duration),
     /// Nothing in it was a name, as in an error page or an unknown format.
     #[error("it has no usable names, and {rejected} lines that make no sense")]
     NoNames {
@@ -67,11 +82,27 @@ pub fn parse(
     max_names: usize,
     keys: &RandomState,
 ) -> Result<Parsed, ParseError> {
+    parse_within(TIME_LIMIT, bytes, format, max_names, keys)
+}
+
+fn parse_within(
+    limit: Duration,
+    bytes: &[u8],
+    format: Format,
+    max_names: usize,
+    keys: &RandomState,
+) -> Result<Parsed, ParseError> {
+    let started = Instant::now();
+    let mut entries = 0_u32;
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let mut names = NameSetBuilder::default();
     let mut rejected = 0;
     let (mut hosts_lines, mut domain_lines) = (0_u64, 0_u64);
     let mut add = |text: &[u8]| {
+        entries = entries.wrapping_add(1);
+        if entries.is_multiple_of(CLOCK_EVERY) && started.elapsed() > limit {
+            return Err(ParseError::TooSlow(limit));
+        }
         match WireName::from_text(text) {
             // A single label is the name of a machine or a whole top-level domain.
             Ok(name) if name.labels() >= 2 => names.push(&name),
@@ -311,6 +342,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reading_a_list_takes_only_so_long() {
+        let text = "a.example\n".repeat(1000);
+        let keys = RandomState::new();
+        let read = |limit| parse_within(limit, text.as_bytes(), Format::Auto, 1000, &keys);
+        assert_eq!(
+            read(Duration::ZERO).err(),
+            Some(ParseError::TooSlow(Duration::ZERO))
+        );
+        assert!(read(TIME_LIMIT).is_ok());
     }
 
     #[test]

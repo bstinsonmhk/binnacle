@@ -127,7 +127,7 @@ There is no built-in list. Each `--blocklist URL` adds one, and every list is do
 
 - **What a listed name covers depends on the kind of list.** A hosts file (`0.0.0.0 ads.example.com`) blocks exactly the names in it. A plain list of domains (`ads.example.com`) blocks each name and everything under it. Binnacle tells them apart by their content. To choose yourself, write `hosts=URL` or `domains=URL`.
 - **An allowed name is never blocked.** `--allow example.com` covers only that name. `--allow '*.example.com'` covers it and everything under it.
-- **A blocked name gets the answer `0.0.0.0` or `::`,** and no records for other types. With `--block-response nxdomain` it does not exist at all. Devices may keep the answer for 2 seconds, so an exception works at once after the restart that adds it.
+- **A blocked name gets the answer `0.0.0.0` or `::`,** and no records for other types. With `--block-response nxdomain` it does not exist at all. Only questions about DNSSEC keys (DS and DNSKEY) get the real answer. Devices may keep the answer for 2 seconds, so an exception works at once after the restart that adds it.
 - **The state directory** (`--state-dir`) keeps the last good copy of each list. With it, Binnacle blocks from the first query after a restart, even without a network. Without it, nothing is blocked after a start until the lists are downloaded. The log says so.
 - **If a download fails,** the last good copy stays in use and Binnacle tries again.
 - **Logs and metrics show a short label, not the URL of a list,** because a URL can contain a secret. The label is the server and a hash, such as `https://raw.githubusercontent.com#cd5109f9`.
@@ -135,9 +135,8 @@ There is no built-in list. Each `--blocklist URL` adds one, and every list is do
 
 Known limits:
 
-- **You trust the authors of your lists.** They decide what is blocked. A list of domains that contains `co.uk` blocks every name under it. Only single words, such as `com` or `*.com`, are skipped.
-- **A list that shrinks by more than half is refused,** because that usually means a broken download. If it really did shrink, restart once with `--blocklist-min-percent 0`.
-- **Blocking the top of a signed zone blocks its keys too.** If a hosts file lists `example.com`, devices or forwarders that check DNSSEC themselves cannot check `www.example.com` either, although it is not listed. Allow `example.com` if that hurts.
+- **You trust the authors of your lists.** They decide what is blocked. A list of domains that contains `co.uk` blocks every name under it. Only single words, such as `com` or `*.com`, are skipped. The same goes for `github.io` and other names below which many people have sites.
+- **A list that shrinks by more than half is refused,** because that usually means a broken download. If the server sends the smaller list on three refreshes in a row, it is accepted. To accept it at once, restart with `--blocklist-min-percent 0`.
 - **Aliases are not followed.** If a name that is not listed points to one that is, it is not blocked.
 - **Changes need a restart.** There is no configuration file yet.
 

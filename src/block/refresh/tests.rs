@@ -226,7 +226,78 @@ fn a_new_version_may_lose_only_so_many_names() {
         (10, 10, 100, true),
         (usize::MAX, usize::MAX, 100, true),
     ] {
-        assert_eq!(check_size(before, after, percent).is_ok(), fine);
+        assert_eq!(!is_too_small(before, after, percent), fine);
+    }
+}
+
+/// What each version leads to, and how many names are in use after it.
+#[tokio::test]
+async fn a_smaller_version_is_believed_the_third_time() {
+    use FetchResult::{Failed, NotModified, Refused, Updated};
+    let list = |count: usize| Scripted::list(&names(count));
+    let broken = || Scripted::new("500 Oops", &[], b"");
+    for steps in [
+        vec![
+            (list(20), Refused, 100),
+            (list(20), Refused, 100),
+            (list(20), Updated, 20),
+        ],
+        // Similar is enough, and a failure says nothing about the list.
+        vec![
+            (list(20), Refused, 100),
+            (broken(), Failed, 100),
+            (list(30), Refused, 100),
+            (list(16), Updated, 16),
+        ],
+        // Each is similar to the one before, but not to all.
+        vec![
+            (list(10), Refused, 100),
+            (list(18), Refused, 100),
+            (list(34), Refused, 100),
+            (list(34), Refused, 100),
+            (list(34), Updated, 34),
+        ],
+        // Not in a row.
+        vec![
+            (list(20), Refused, 100),
+            (list(20), Refused, 100),
+            (list(90), Updated, 90),
+            (list(20), Refused, 90),
+            (list(20), Refused, 90),
+            (list(0), Refused, 90),
+            (list(20), Refused, 90),
+            (list(20), Refused, 90),
+            (Scripted::new("304 Not Modified", &[], b""), NotModified, 90),
+            (list(20), Refused, 90),
+        ],
+    ] {
+        let lab = Lab::new().await;
+        let mut run = lab.start();
+        let first = names(100);
+        lab.respond(Scripted::new("200 OK", &["ETag: \"1\""], first.as_bytes()));
+        run.refresh().await.unwrap();
+        // The later versions have no ETag, and a 304 is only valid with one.
+        let known = run.known.clone();
+        for (step, (response, expected, count)) in steps.into_iter().enumerate() {
+            run.known.clone_from(&known);
+            lab.respond(response);
+            let result = run.refresh().await;
+            let result = result.unwrap_or_else(|error| error.result());
+            assert_eq!(result, expected, "step {step}");
+            assert_eq!(run.lists.status()[0].names, count, "step {step}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_list_that_more_than_doubles_is_counted() {
+    let lab = Lab::new().await;
+    let mut run = lab.start();
+    // The first version grows from nothing, which means nothing.
+    for (count, doubled) in [(10, 0), (20, 0), (41, 1), (41, 1), (83, 2)] {
+        lab.respond(Scripted::list(&names(count)));
+        run.refresh().await.unwrap();
+        assert_eq!(run.lists.status()[0].doubled, doubled, "{count}");
     }
 }
 
@@ -239,4 +310,133 @@ fn waits_grow_to_an_hour_and_vary_a_little() {
     assert_eq!(vary(day, 0).as_secs(), 77_760);
     assert_eq!(vary(day, 200).as_secs(), 95_040);
     assert_ne!(random(), random());
+}
+
+/// The first line of a copy holds the full URL, and the one it was redirected to,
+/// with any token in them. The query log beside it is for its user alone.
+#[tokio::test]
+async fn a_saved_copy_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let lab = Lab::new().await;
+    lab.respond(Scripted::list(&names(3)));
+    lab.start().refresh().await.unwrap();
+    let mut found = 0;
+    for entry in fs::read_dir(lab.state.path().join("blocklists")).unwrap() {
+        let entry = entry.unwrap();
+        let mode = entry.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{:?} has mode {mode:o}", entry.path());
+        found += 1;
+    }
+    assert_eq!(found, 1);
+}
+
+/// A server that is compromised for one refresh must not decide for good. Growth is
+/// not limited, so padding makes the honest list look "shrunken" ever after.
+#[tokio::test]
+async fn a_poisoned_version_does_not_outlive_the_attack() {
+    let lab = Lab::new().await;
+    let mut run = lab.start();
+    let honest = Scripted::list(&names(10));
+    lab.respond(honest.clone());
+    run.refresh().await.unwrap();
+    lab.respond(Scripted::list(&format!("bank.example\n{}", names(30))));
+    run.refresh().await.unwrap();
+    assert!(run.blocks("www.bank.example."));
+
+    // The attack is over. The server has been honest for ten refreshes, and the
+    // program was started again.
+    lab.respond(honest);
+    for _ in 0..10 {
+        let _ = run.refresh().await;
+    }
+    let mut again = lab.start();
+    let last = again.refresh().await;
+    assert!(!again.blocks("www.bank.example."), "{last:?}");
+}
+
+/// The label is an unsalted hash of the path, and the format of the path is often
+/// public. So a short secret in it can be found by trying, from `/metrics` alone.
+///
+/// Accepted and documented: anybody can compute the label of a URL with `sha256sum`,
+/// which a hash with a key would prevent. A token has to be long and random.
+#[test]
+#[ignore = "cannot pass while the hash has no key, which is decided"]
+fn a_label_does_not_give_away_a_short_secret() {
+    let source = |id: u32| -> super::super::Source {
+        format!("https://dns.example/{id:06x}/list")
+            .parse()
+            .unwrap()
+    };
+    let secret = 0x0f_3a7c;
+    let label = source(secret).label();
+    let candidates: Vec<u32> = (0..0x10_0000)
+        .filter(|id| source(*id).label() == label)
+        .collect();
+    assert_ne!(candidates, [secret], "found the only candidate");
+}
+
+/// Reading a list is not covered by `--blocklist-timeout`, and keeps one of the two
+/// places. The largest list allowed, with text that costs the most to read.
+#[test]
+fn a_list_cannot_take_long_to_read() {
+    // Any valid name costs one of the two million, so these are refused at the end.
+    let mut slow = String::new();
+    let mut plain = String::new();
+    while slow.len() < 64 << 20 {
+        for n in 0..250_u32 {
+            slow.push(char::from_u32(0x4e00 + (n * 7919) % 20_000).unwrap());
+        }
+        slow.push_str(".example\n");
+    }
+    while plain.len() < 64 << 20 {
+        plain.push_str("some-longer-name-of-a-tracker.example!\n");
+    }
+    for (what, text) in [("plain", plain), ("international", slow)] {
+        let started = std::time::Instant::now();
+        let keys = RandomState::new();
+        let _ = parse(
+            text.as_bytes(),
+            super::super::Format::Auto,
+            2_000_000,
+            &keys,
+        );
+        let took = started.elapsed();
+        eprintln!("{what}: {took:?}");
+        assert!(took < Duration::from_secs(10), "{what}: {took:?}");
+    }
+}
+
+/// If a version cannot be saved, the older copy on disk must not be marked as
+/// confirmed by the answers about the newer one, and the saving has to be made up for.
+#[tokio::test]
+async fn a_version_that_was_not_saved_is_not_forgotten() {
+    let lab = Lab::new().await;
+    let mut run = lab.start();
+    lab.respond(Scripted::new("200 OK", &["ETag: \"1\""], b"old.test\n"));
+    run.refresh().await.unwrap();
+    // The disk is full for one refresh.
+    let directory = lab.state.path().join("blocklists");
+    let copy = fs::read_dir(&directory).unwrap().next().unwrap().unwrap();
+    let obstacle = copy.path().with_extension("partial");
+    fs::create_dir(&obstacle).unwrap();
+    let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
+    let file = fs::File::options().write(true).open(copy.path()).unwrap();
+    file.set_modified(old).unwrap();
+    lab.respond(Scripted::new("200 OK", &["ETag: \"2\""], b"new.test\n"));
+    run.refresh().await.unwrap();
+    fs::remove_dir(&obstacle).unwrap();
+    // Like any server, it says "not modified" only to those who have the version.
+    lab.respond(if run.known.is_some() {
+        Scripted::new("304 Not Modified", &[], b"")
+    } else {
+        Scripted::new("200 OK", &["ETag: \"2\""], b"new.test\n")
+    });
+    run.refresh().await.unwrap();
+
+    let again = lab.start();
+    let age = again.lists.status()[0].age.unwrap();
+    assert!(
+        again.blocks("new.test.") || age > Duration::from_secs(86_400),
+        "the copy of last month is presented as {age:?} old"
+    );
 }

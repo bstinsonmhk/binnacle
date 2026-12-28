@@ -18,7 +18,7 @@ What the binary accepts, limits and reports today. For how to use it, start with
 | `--blocklist-timeout TIME` | Longest time for one download, without waiting for other lists. Default: `5m` |
 | `--blocklist-max-bytes N` | Largest list to accept. Default: 67,108,864 (64 MiB) |
 | `--blocklist-max-names N` | Most names to accept in one list. Default: 2,000,000 |
-| `--blocklist-min-percent N` | Refuse a new version with less than this share of the names in use. 0 accepts any. Default: 50 |
+| `--blocklist-min-percent N` | Refuse a new version with less than this share of the names in use, until it has come three times in a row. 0 accepts any. Default: 50 |
 | `--allow-http-blocklists` | Permit lists from `http://`. Whoever can change the traffic on the way then decides what is blocked. |
 | `--allow-blocklist-net NET` | Permit list servers in this network although it is not public. Repeatable. |
 | `--instance-name NAME` | What to call this instance in the query log and in events. Default: the host name. |
@@ -61,13 +61,17 @@ binnacle-dns --state-dir /var/lib/binnacle \
 | Hosts file | `0.0.0.0 ads.example.com` | that name only | `hosts=URL` |
 | List of domains | `ads.example.com` or `*.ads.example.com` | that name and everything under it | `domains=URL` |
 
-Without a prefix, the kind of most lines decides. Lines that make no sense are skipped and counted. So are single words such as `com` or `*.com`, so that one line cannot block a whole top-level domain, hosts entries with a real address, and rules in the syntax of browser ad blockers (`||ads.example.com^`).
+Without a prefix, the kind of most lines decides. Lines that make no sense are skipped and counted. So are single words such as `com` or `*.com`, hosts entries with a real address, and rules in the syntax of browser ad blockers (`||ads.example.com^`).
+
+**This does not protect against a careless or hostile list.** Only single words are skipped. Binnacle does not know which longer names are shared by many owners, so a list of domains with `co.uk` or `github.io` in it blocks everything below them.
 
 **An allow always wins**, whatever the lists say. It is exact unless it begins with `*.`.
 
-**The answer for a blocked name** is `0.0.0.0` for A, `::` for AAAA and "no such record" for other types, or NXDOMAIN for all if you choose that. It carries the extended error 15 (Blocked). It is never marked as validated (AD) or authoritative (AA), and the CD bit makes no difference.
+**The answer for a blocked name** is `0.0.0.0` for A, `::` for AAAA and "no such record" for other types, or NXDOMAIN for all if you choose that. Careful with NXDOMAIN if another resolver or forwarder asks Binnacle: it may take it to mean that nothing exists below the name either (RFC 8020). If a hosts file lists `example.com`, `www.example.com` can then fail too. It carries the extended error 15 (Blocked). It is never marked as validated (AD) or authoritative (AA), and the CD bit makes no difference.
 
-A device or forwarder that validates DNSSEC itself rejects these answers if the zone is signed. The name stays blocked. But if a hosts file lists the top of a signed zone, such as `example.com`, such a client cannot check `www.example.com` either, because the keys of the zone are blocked too. Allow the name if that hurts.
+**DS and DNSKEY queries are not blocked,** whatever the list and its format. They get the real answer, because a device or forwarder that validates DNSSEC itself needs the keys of `example.com` to check `www.example.com`, even if a hosts file lists `example.com` alone. Metrics, the query log and events treat them like queries for a name on no list. So such a query can still reach the name servers of a blocked domain.
+
+A device or forwarder that validates DNSSEC itself rejects these answers if the zone is signed. The name stays blocked.
 
 **Downloads:**
 
@@ -75,9 +79,12 @@ A device or forwarder that validates DNSSEC itself rejects these answers if the 
 - A server has 30 seconds to respond and 30 more to begin with the list. From then on, at least 160 KiB have to arrive every 10 seconds until the list is complete. Otherwise the download has failed.
 - If a download fails, the last good copy stays in use, and the next attempt follows after 10 seconds, then 20, up to an hour. If the content is refused (too large, too small, no names), the next attempt is at the usual time.
 - With a state directory, the copy survives a restart and is loaded before the first query is answered. Without one, or before the first download, the log warns that the names of the list are not blocked.
-- If a list really has shrunk by half, restart once with `--blocklist-min-percent 0`.
+- **A version with less than half the names is refused at first.** It is accepted when the server has sent it on three refreshes in a row, or versions that similar to each other. Failed downloads in between do not matter. A restart starts the count again. To accept it at once, restart with `--blocklist-min-percent 0`, or stop Binnacle, delete the saved copy and start it again. The first line of each saved copy has the URL.
+- **A version with more than twice the names is accepted,** with a warning in the log and in `binnacle_blocklist_doublings_total`. It may be an attack on the list's server. If names are blocked that should not be, allow them or remove the list.
+- Reading a list may take 30 seconds, on top of `--blocklist-timeout`. Otherwise it is refused.
+- If a copy cannot be saved, the list is in use all the same, and the next refresh downloads it in full and tries again.
 - List servers are looked up with Binnacle's own resolver, past the blocklists. Their certificates are checked against Mozilla's list, which is built in.
-- Private and other special addresses are refused unless `--allow-blocklist-net` names them. Redirects from a public server to a private one, and from `https` to `http`, are never followed. At most five redirects are.
+- Private and other special addresses are refused unless `--allow-blocklist-net` names them. Redirects from a public server to a private one, and from `https` to `http`, are never followed. At most five redirects are. "Private" goes by the address alone: a device in your network with a global IPv6 address counts as public, and so does your own address on the internet. A list server can redirect Binnacle to those, but it does not see the answer, and only a list of names can come of it.
 
 **The label of a list** stands for its URL in logs, metrics, the query log and events, because a URL can contain a token. It is the server and the first 8 digits of a SHA-256 hash of the rest, such as `https://raw.githubusercontent.com#cd5109f9`. At the start, the log says which label belongs to the first list, the second and so on. To compute one:
 
@@ -85,7 +92,9 @@ A device or forwarder that validates DNSSEC itself rejects these answers if the 
 printf %s '/StevenBlack/hosts/master/hosts' | sha256sum | cut -c1-8
 ```
 
-Include the query (`?...`) if there is one. The server's name is not hidden. The full URL is in the saved copies, so protect the state directory, and anyone who can list processes sees the flags.
+Include the query (`?...`) if there is one.
+
+**The label does not keep a short secret.** Whoever sees it and knows what such URLs look like can try every short token until the hash fits. A token in a URL has to be long and random. The server's name is not hidden at all. The full URL is in the saved copies, which only the user that runs Binnacle can read, and in the flags, which anyone who can list processes sees.
 
 The saved copies are in `blocklists` below the state directory. A file for a list that you no longer use stays there and can be deleted.
 
@@ -241,6 +250,7 @@ Every DNS request that is read is counted once: in `binnacle_queries_total` if i
 | `binnacle_blocklist_names`, `binnacle_blocklist_bytes` | gauge | `list` |
 | `binnacle_blocklist_rejected_entries` | gauge | `list` |
 | `binnacle_blocklist_age_seconds` | gauge | `list`. Missing if there is no copy. |
+| `binnacle_blocklist_doublings_total` | counter | `list` |
 | `binnacle_blocklist_fetches_total` | counter | `list`, `result`: `updated`, `not_modified`, `failed`, `refused` |
 | `binnacle_blocklist_last_fetch_success` | gauge | `list` |
 | `binnacle_query_log_up` | gauge | |
