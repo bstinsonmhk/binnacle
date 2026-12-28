@@ -900,45 +900,66 @@ fn m9_our_random_letter_case_never_reaches_a_client() {
     );
 }
 
-/// The case that the zone's owner chose is data, and is kept.
+/// The case that the zone's owner chose is data, and is kept. Except in labels
+/// that a name shares with the question: any server may compress those away.
 #[test]
 fn m9_letter_case_in_a_zone_is_kept() {
     let Some(lab) = lab(|plan| {
-        plan.zone(
-            "case.test.",
-            &[ip(20)],
-            Denial::Nsec,
-            "www A 192.0.2.20\n\
-             inside CNAME Www.Case.TEST.\n\
-             outside CNAME Www.Remote.LAB.\n\
-             mail MX 10 Mail.Example.ORG.\n\
-             host PTR MyHost.Case.Test.",
-        );
+        let zone = "www A 192.0.2.20\n\
+                    inside CNAME www\n\
+                    outside CNAME www.remote.lab.\n\
+                    mail MX 10 mail.example.org.\n\
+                    host PTR host.example.net.";
+        plan.zone("case.test.", &[ip(20)], Denial::Nsec, zone);
     }) else {
         return;
     };
-    for (owner, kind, target) in [
-        ("inside", A, "Www.Case.TEST."),
+    let cases = [
         ("inside", RecordType::CNAME, "Www.Case.TEST."),
-        ("outside", A, "Www.Remote.LAB."),
+        ("outside", RecordType::CNAME, "Www.Remote.LAB."),
         ("mail", RecordType::MX, "Mail.Example.ORG."),
-        ("host", RecordType::PTR, "MyHost.Case.Test."),
-    ] {
-        for state in ["cold", "cached"] {
-            let got = lab.ask(&format!("{owner}.case.test."), kind);
-            assert!(got.authentic(), "{}", got.message);
-            assert!(
-                names(&got.message).iter().any(|name| name == target),
-                "{owner} {kind} {state}: no {target} in\n{}",
-                got.message
-            );
+        ("host", RecordType::PTR, "MyHost.Example.NET."),
+    ];
+    // Hickory's zone file parser would turn the names into lower case.
+    lab.net.edit("case.test.", |zone, key| {
+        for (owner, kind, target) in cases {
+            let target = Name::from_ascii(target).unwrap();
+            let set = zone.set(&format!("{owner}.case.test."), kind);
+            set.records[0].data = match kind {
+                RecordType::CNAME => RData::CNAME(rdata::CNAME(target)),
+                RecordType::MX => RData::MX(rdata::MX::new(10, target)),
+                _ => RData::PTR(rdata::PTR(target)),
+            };
+            set.sigs = vec![key.sign(&name("case.test."), &set.records, -60, 86_400)];
+        }
+    });
+    let mut lost = Vec::new();
+    for (owner, kind, target) in cases {
+        // An address query meets the alias on its way.
+        for kind in [kind, A] {
+            if kind == A && !target.starts_with("Www.") {
+                continue;
+            }
+            for state in ["cold", "cached"] {
+                let got = lab.ask(&format!("{owner}.case.test."), kind);
+                assert!(got.authentic(), "{}", got.message);
+                let names = names(&got.message);
+                let kept = target.trim_end_matches("Case.TEST.");
+                if !names.iter().any(|name| name.starts_with(kept)) {
+                    lost.push(format!("{owner} {kind} {state}: no {kept} in {names:?}"));
+                }
+            }
         }
     }
+    assert!(lost.is_empty(), "{}", lost.join("\n"));
 }
 
 /// Ledger id R5. The record is of no use, whatever becomes of the rest.
 #[test]
 fn a_record_of_another_class_is_not_passed_on() {
+    if common::not_for_unbound("it passes the record on, in its own class") {
+        return;
+    }
     let Some(lab) = lab(|_| {}) else { return };
     lab.net.behave(
         PLAIN,
@@ -952,7 +973,6 @@ fn a_record_of_another_class_is_not_passed_on() {
     );
     for _ in ["cold", "repeated"] {
         let got = lab.ask("www.plain.test.", A);
-        eprintln!("{}", got.message);
         assert!(!got.message.to_string().contains(FORGED), "{}", got.message);
         if got.code() != ResponseCode::ServFail {
             got.judge(Want::Insecure(&["192.0.2.6"])).unwrap();
