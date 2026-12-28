@@ -288,7 +288,9 @@ impl Store {
         if usage.aside_bytes > 0 && self.forget_aside(&usage, now, trust, limits)? {
             usage = self.usage()?;
         }
-        if usage.file_bytes > limits.max_bytes {
+        // Not before every deletion, because each time waits for the disk: a write-ahead
+        // log this short is not what makes the files too large.
+        if usage.file_bytes > limits.max_bytes && usage.wal_bytes > WAL_ALLOWANCE / 2 {
             let blocked = !self.checkpoint()?;
             usage = self.usage()?;
             if blocked && usage.wal_bytes > WAL_ALLOWANCE {
@@ -353,7 +355,8 @@ impl Store {
             usage = self.usage()?;
             usage.database_bytes < before
         };
-        if !more && usage.main_bytes > usage.database_bytes {
+        let too_large = usage.file_bytes > limits.max_bytes;
+        if !more && (too_large || usage.main_bytes > usage.database_bytes) {
             self.checkpoint()?;
             usage = self.usage()?;
         }
