@@ -2,16 +2,20 @@
 //!
 //! Two sources, kept apart on purpose:
 //!
-//! - **Environment variables** hold listener addresses and nothing else.
+//! - **Environment variables** hold listener addresses, and until there is a seed
+//!   file the blocklists, the allowed names and the state directory.
 //! - **Command-line flags** hold the client access list, which belongs to an
-//!   instance as its listen addresses do, and the recursion overrides in
+//!   instance as its listen addresses do, everything about blocking (see
+//!   [`BlockingConfig`]), and the recursion overrides in
 //!   [`RecursionConfig`]. The overrides exist so that tests can run against fake root
 //!   servers on loopback. Some of them weaken security, so they are flags rather
 //!   than environment variables: a flag is visible in the process list and the
 //!   pod spec, and cannot be inherited from a parent environment by accident.
 //!
-//! Everything a user configures (zones, blocklists, resolver mode) arrives with
-//! the YAML seed file in milestone 4 and does not belong here.
+//! The YAML seed file of milestone 4 will hold zones, blocklists, allows and the
+//! resolver mode.
+
+mod blocking;
 
 use std::{
     ffi::OsString,
@@ -22,6 +26,7 @@ use std::{
 
 use ipnet::IpNet;
 
+pub use self::blocking::BlockingConfig;
 use crate::{PROJECT_NAME, server::DEFAULT_ALLOWED};
 
 /// Usage text for `--help`.
@@ -33,6 +38,10 @@ Environment:
                          [default: 0.0.0.0:53]
   BINNACLE_HTTP_LISTEN   ip:port for /metrics, /livez and /readyz, which anybody
                          who can reach it may read [default: 127.0.0.1:8080]
+  BINNACLE_BLOCKLISTS    Blocklists, as for --blocklist, separated by spaces or
+                         commas. Added to those of the flags.
+  BINNACLE_ALLOW         Allowed names, as for --allow, likewise
+  BINNACLE_STATE_DIR     The same as --state-dir, which wins
   RUST_LOG               Log filter, for example info,binnacle_dns=debug. Libraries
                          that log query names are silent unless named, for
                          example with hickory_resolver=warn.
@@ -43,6 +52,31 @@ Options:
                          (100.64.0.0/10) and link-local networks]. Devices with
                          global IPv6 addresses need this; name your private
                          networks too, because the default no longer applies.
+
+  --state-dir DIR        Keep the last good copy of each blocklist here, so that a
+                         restart without a network still blocks. [default: none]
+
+Options for blocking. Nothing is blocked unless you name a list:
+  --blocklist [FORMAT=]URL    Block the names in this list (repeatable). FORMAT
+                              says what a name stands for: hosts, just itself, or
+                              domains, itself and everything under it. [default:
+                              hosts for hosts files, domains for lists of domains]
+  --allow NAME                Never block this name (repeatable). *.example.com
+                              stands for example.com and everything under it.
+  --block-response FORM       null: answer with 0.0.0.0 or ::, and with no records
+                              for other types. nxdomain: the name does not exist.
+                              [default: null]
+  --block-ttl SECONDS         How long clients may keep that answer [default: 2]
+  --blocklist-refresh TIME    Time between downloads, such as 24h [default: 24h]
+  --blocklist-timeout TIME    Longest time for one download [default: 5m]
+  --blocklist-max-bytes N     Largest list to accept [default: 67108864]
+  --blocklist-max-names N     Most names to accept in a list [default: 2000000]
+  --blocklist-min-percent N   Keep the old copy if the new one has less than this
+                              share of its names; 0 accepts any [default: 50]
+  --allow-http-blocklists     Permit http:// URLs. Whoever can change the traffic
+                              on the way then decides what is blocked.
+  --allow-blocklist-net NET   Permit list servers in this network, although it is
+                              not public, such as 192.168.1.0/24 (repeatable)
 
 Options, for testing against private DNS servers:
   --root-hints FILE           Zone file of root server addresses to start from
@@ -72,6 +106,10 @@ pub struct Config {
     pub worker_threads: Option<NonZeroUsize>,
     /// Overrides for recursive resolution.
     pub recursion: RecursionConfig,
+    /// Blocklists, allowed names and how to treat both.
+    pub blocking: BlockingConfig,
+    /// Where to keep what should survive a restart. `None` keeps nothing.
+    pub state_dir: Option<PathBuf>,
 }
 
 /// Overrides for recursive resolution. The default is normal internet operation.
@@ -91,7 +129,9 @@ pub struct RecursionConfig {
     pub allow_nameserver_nets: Vec<IpNet>,
 }
 
-/// What the command line asked for.
+/// What the command line asked for. There is only ever one of these, so its size
+/// does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Invocation {
     /// Run the server.
@@ -166,6 +206,8 @@ where
     let mut recursion = RecursionConfig::default();
     let mut allow_clients = Vec::new();
     let mut worker_threads = None;
+    let mut blocking = BlockingConfig::default();
+    let mut state_dir = None;
     // Before anything else, so that a bad argument is never taken for a missing
     // value.
     let args = args
@@ -216,10 +258,24 @@ where
                 let value = value()?;
                 recursion.allow_nameserver_nets.push(parse(&flag, &value)?);
             }
+            "--state-dir" => state_dir = Some(value()?.into()),
+            "--allow-http-blocklists" => {
+                if let Some(value) = &inline {
+                    return Err(invalid(&flag, value, "it takes no value"));
+                }
+                blocking.fetch.allow_http = true;
+            }
+            _ if blocking.flag(&flag, &mut value)? => {}
             _ => return Err(ConfigError::UnknownArgument(flag)),
         }
     }
     recursion.validate()?;
+    blocking.finish(env)?;
+    if state_dir.is_none() {
+        state_dir = env(&env_name("STATE_DIR"))?
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from);
+    }
 
     let dns_var = env_name("DNS_LISTEN");
     let dns_listen = match env(&dns_var)? {
@@ -248,6 +304,8 @@ where
         allow_clients,
         worker_threads,
         recursion,
+        blocking,
+        state_dir,
     }))
 }
 
@@ -472,5 +530,8 @@ mod tests {
     fn usage_names_the_real_environment_variables() {
         assert!(USAGE.contains(&env_name("DNS_LISTEN")));
         assert!(USAGE.contains(&env_name("HTTP_LISTEN")));
+        assert!(USAGE.contains(&env_name("BLOCKLISTS")));
+        assert!(USAGE.contains(&env_name("ALLOW")));
+        assert!(USAGE.contains(&env_name("STATE_DIR")));
     }
 }
