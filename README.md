@@ -65,7 +65,7 @@ Replace `192.168.1.10` with the address of your machine. Inside the container Bi
 | --- | --- | --- |
 | `BINNACLE_DNS_LISTEN` | Comma-separated `ip:port` list for DNS, on UDP and TCP | `0.0.0.0:53`; the image sets `0.0.0.0:1053` |
 | `BINNACLE_HTTP_LISTEN` | `ip:port` for metrics and health | `127.0.0.1:8080`; the image sets `0.0.0.0:8080` |
-| `BINNACLE_STATE_DIR` | Directory for what outlives a restart: the query log. The same as `--state-dir`. | none: nothing is stored |
+| `BINNACLE_STATE_DIR` | Directory for what outlives a restart: the query log and copies of the blocklists. The same as `--state-dir`. | none: nothing is stored |
 | `BINNACLE_INSTANCE_NAME` | Name of this instance in the query log. The same as `--instance-name`. | the host name |
 | `RUST_LOG` | What to log, to stderr | `info` |
 
@@ -112,7 +112,7 @@ By default, Binnacle does not record who asks or what they ask for. Two options 
 
 `--anonymise-clients` shortens the addresses in both to their network. If the log cannot be written, DNS goes on without it. [docs/reference.md](docs/reference.md#query-log) has the columns and what happens when the disk is full.
 
-In a container, give it a volume. The image has a directory `/state` that its user may write to:
+In a container, give it a volume. The image declares one at `/state`, which its user may write to, but stores nothing until you set the variable:
 
 ```sh
 docker run ... -v binnacle-state:/state -e BINNACLE_STATE_DIR=/state binnacle-dns
@@ -179,7 +179,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Binnacle is a personal homelab project with one maintainer. It is built with AI coding agents, under the maintainer's review. Issues and pull requests are both welcome, and are reviewed as time allows.
+Binnacle is a personal homelab project with one maintainer. It is built with AI coding agents, under the maintainer's review. Issues and pull requests are both welcome, and are reviewed as time allows. [CONTRIBUTING.md](CONTRIBUTING.md) says how.
 
 To report a security problem, see [SECURITY.md](SECURITY.md). Please do not open a public issue for it.
 

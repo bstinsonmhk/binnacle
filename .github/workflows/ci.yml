@@ -1,16 +1,20 @@
 name: CI
 
+# Every commit is tested once. Work on the two long-lived branches is tested when it
+# is pushed, everything else as a pull request, including those from forks. GitHub
+# gives forks no secrets and a token that can only read.
 on:
   push:
-    branches: ["**"]
+    branches: [main, claude/eloquent-goodall-l1un1i]
   pull_request:
 
 permissions:
   contents: read
 
-# A newer push to the same branch makes the older run pointless.
+# A newer push to the same branch makes the older run pointless, except on main,
+# where a release may be waiting for it.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha }}
   cancel-in-progress: true
 
 env:
@@ -23,10 +27,13 @@ env:
   DOCKER_BUILD_RECORD_UPLOAD: "false"
 
 jobs:
-  # Pull requests from branches of this repository are skipped in every job here,
-  # because the push to the branch has already run them.
+  # A pull request from the development branch (one per milestone) is skipped here,
+  # because the push has already run this. "CI result" waits for that run.
   check:
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    if: >-
+      github.event_name == 'push'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || github.head_ref != 'claude/eloquent-goodall-l1un1i'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -58,7 +65,10 @@ jobs:
 
   # The scripts and workflows that judge everything else.
   scripts:
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    if: >-
+      github.event_name == 'push'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || github.head_ref != 'claude/eloquent-goodall-l1un1i'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -74,9 +84,14 @@ jobs:
       - run: shellcheck --external-sources ci/*.sh ci/*/*.sh
       - name: Test the comparator
         run: /usr/bin/python3 -m unittest discover -s ci/live/tests
+      - name: Test the release scripts
+        run: /usr/bin/python3 -m unittest discover -s ci/release/tests
 
   image:
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    if: >-
+      github.event_name == 'push'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || github.head_ref != 'claude/eloquent-goodall-l1un1i'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -95,6 +110,8 @@ jobs:
           cache-from: type=gha
       - name: Install dig
         run: command -v dig || { sudo apt-get update -qq; sudo apt-get install -y -qq bind9-dnsutils; }
+      - name: Check that it carries the licence texts
+        run: ci/container/licenses.sh binnacle-dns:ci licenses
       # 127.0.53.1, because hosted runners use port 53 on other loopback addresses.
       - name: Run it as it will be deployed, with port 53 mapped to 1053
         run: ci/container/run.sh dns binnacle-dns:ci 127.0.53.1:53 127.0.0.1:8080
@@ -130,3 +147,31 @@ jobs:
       # right C library.
       - name: Start the arm64 binary
         run: docker run --rm --platform linux/arm64 binnacle-dns:ci-arm64 --version
+
+  # The check to require before a merge. GitHub counts a skipped job as passed, so
+  # the jobs above cannot be required themselves. This one is never skipped.
+  result:
+    name: CI result
+    needs: [check, scripts, image]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Judge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULTS: ${{ needs.check.result }} ${{ needs.scripts.result }} ${{ needs.image.result }}
+          PULL_REQUEST_TIP: ${{ github.event.pull_request.head.sha }}
+        run: |
+          echo "check, scripts, image: $RESULTS"
+          case "$RESULTS" in
+            "success success success") ;;
+            "skipped skipped skipped") ci/wait-for-run.sh ci.yml 60 push "$PULL_REQUEST_TIP" ;;
+            *) exit 1 ;;
+          esac

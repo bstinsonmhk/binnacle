@@ -26,13 +26,12 @@ pub enum Transport {
     Tcp,
 }
 
-/// The five stages, in the order a query meets them.
+/// The stages that can answer a query, in the order it meets them. The allowlist,
+/// between the first two, only exempts names from the blocklist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Stage {
     /// Names this server is authoritative for.
     LocalZone,
-    /// Names exempt from blocking.
-    Allowlist,
     /// Blocked names.
     Blocklist,
     /// Earlier replies.
@@ -61,9 +60,8 @@ pub enum Source {
 
 /// What the allowlist and blocklist made of a query.
 ///
-/// They arrive in milestone 2; until then every query has the default value. The
-/// allowlist and the blocklist can both match one name, and the query log shows
-/// both ("allowed, otherwise blocked by ..."), so the parts are separate.
+/// The allowlist and the blocklist can both match one name, and the query log
+/// shows both ("allowed, otherwise blocked by ..."), so the parts are separate.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PolicyMatch {
     /// What was decided.
@@ -105,15 +103,18 @@ pub enum Origin {
     Runtime,
 }
 
-/// How a query ended. The labels appear in metrics, the query log and events.
+/// How a query ended, as the query log and events show it.
+///
+/// Metrics know no `Allowed`: such a query counts as answered or cached there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Outcome {
     /// Answered from the local zone or by resolving, NXDOMAIN included.
     Answered,
     /// Answered by the blocklist.
     Blocked,
-    /// The allowlist exempted the name, and it was then answered, whether from the
-    /// cache or by resolving.
+    /// Matched by an allow rule and then answered, from the cache or by resolving.
+    /// [`QueryRecord::cache`] says which. A query that an allow rule matches and
+    /// that fails is `Failed`.
     Allowed,
     /// Answered from the cache.
     Cached,
@@ -138,9 +139,8 @@ pub struct QueryContext {
     pub question: Question,
     /// The request bits that affect the answer.
     pub flags: QueryFlags,
-    /// What the allowlist and blocklist stages found. The allowlist sets
-    /// [`Verdict::Allowed`] here to exempt the query from blocking.
-    pub policy: PolicyMatch,
+    /// What the allowlist and blocklist stages found.
+    pub(super) policy: PolicyMatch,
     pub(super) cache: Option<CacheLookup>,
     pub(super) upstream: Option<Duration>,
     pub(super) error: Option<AnswerError>,
@@ -174,6 +174,13 @@ impl QueryContext {
     /// Stops the clock.
     pub(super) fn finish(self, stage: Stage, outcome: Outcome, reply: &Reply) -> QueryRecord {
         QueryRecord {
+            list: self.policy.lists.first().cloned(),
+            allow: self
+                .policy
+                .rule
+                .as_ref()
+                .filter(|_| self.policy.verdict == Verdict::Allowed)
+                .map(|rule| Arc::clone(&rule.id)),
             client: self.client,
             peer: self.peer,
             received: self.received,
@@ -186,14 +193,9 @@ impl QueryContext {
             stage,
             source: match stage {
                 Stage::LocalZone => Source::Local,
-                Stage::Allowlist | Stage::Blocklist => Source::Policy,
+                Stage::Blocklist => Source::Policy,
                 Stage::Cache => Source::Cache,
                 Stage::Resolver => Source::Recursion,
-            },
-            list: self.policy.lists.first().cloned(),
-            allow: match (self.policy.verdict, &self.policy.rule) {
-                (Verdict::Allowed, Some(rule)) => Some(Arc::clone(&rule.id)),
-                _ => None,
             },
             policy: self.policy,
             outcome,
@@ -234,9 +236,11 @@ pub struct QueryRecord {
     pub source: Source,
     /// What the allowlist and blocklist found.
     pub policy: PolicyMatch,
-    /// The blocklist source that matched, even if the name was then allowed.
+    /// The URL of the first blocklist that matched. Also set for an allowed name
+    /// that would have been blocked, so look at `outcome` to tell them apart.
     pub list: Option<Arc<str>>,
-    /// The allow rule that matched.
+    /// The allow rule that matched, as in `example.com` or `*.example.com`,
+    /// whether or not a blocklist holds the name.
     pub allow: Option<Arc<str>>,
     /// How the query ended.
     pub outcome: Outcome,

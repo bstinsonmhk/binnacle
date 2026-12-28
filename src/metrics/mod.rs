@@ -26,6 +26,8 @@
 //! | `binnacle_upstream_refusals_total` | counter | |
 //! | `binnacle_upstream_servers_skipped_total` | counter | |
 //!
+//! The ones about blocking are in the module `blocking`.
+//!
 //! Every DNS request that arrives is counted once, in `queries_total` if it went
 //! through the pipeline and in `requests_rejected_total` if it did not.
 //!
@@ -36,6 +38,8 @@
 //! a type outside `record_type_label`'s list is counted as `other`; otherwise
 //! one device could create 65,536 time series. Never add a label for the client,
 //! the name or the upstream server.
+
+mod blocking;
 
 use std::sync::{Arc, atomic::Ordering::Relaxed};
 
@@ -55,8 +59,9 @@ use prometheus_client::{
 
 use crate::{
     PROJECT_NAME,
+    block::Blocklists,
     cache::{CacheLookup, CacheStats, CachingResolver},
-    pipeline::{FAILURE_REASONS, Outcome, QueryRecord},
+    pipeline::{FAILURE_REASONS, Outcome, QueryRecord, Stage},
 };
 
 /// Bucket bounds in seconds: fine enough below a millisecond to see a cached
@@ -276,6 +281,7 @@ pub struct Metrics {
     cache_gauges: [(Gauge, Statistic); CACHE_GAUGES.len()],
     cache_counters: [(Counter, Statistic); CACHE_COUNTERS.len()],
     cache: CachingResolver,
+    blocking: blocking::BlockingMetrics,
 }
 
 impl Metrics {
@@ -349,6 +355,8 @@ impl Metrics {
             (counter, statistic)
         });
 
+        let blocking = blocking::BlockingMetrics::new(&mut registry);
+
         Self {
             registry,
             queries,
@@ -361,7 +369,14 @@ impl Metrics {
             cache_gauges,
             cache_counters,
             cache,
+            blocking,
         }
+    }
+
+    /// Reports on these blocklists too.
+    pub fn with_blocklists(mut self, lists: Arc<Blocklists>) -> Self {
+        self.blocking.watch(lists);
+        self
     }
 
     /// For parts of the server that register metrics of their own at startup.
@@ -371,7 +386,8 @@ impl Metrics {
 
     /// Counts one finished query.
     pub fn observe(&self, record: &QueryRecord) {
-        let outcome = outcome_label(record.outcome);
+        self.blocking.observe(record);
+        let outcome = outcome_label(record);
         self.queries
             .get_or_create(&QueryLabels {
                 r#type: record_type_label(record.question.record_type),
@@ -428,6 +444,7 @@ impl Metrics {
             // Never backwards, even if two scrapes overlap.
             counter.inner().fetch_max(statistic(&stats), Relaxed);
         }
+        self.blocking.update();
         let mut text = String::new();
         encode(&mut text, &self.registry)?;
         Ok(text)
@@ -462,12 +479,13 @@ fn new_histogram() -> Histogram {
     Histogram::new(LATENCY_BUCKETS)
 }
 
-/// The word for an outcome in metrics, the query log and events.
-pub(crate) fn outcome_label(outcome: Outcome) -> &'static str {
-    match outcome {
-        Outcome::Answered => "answered",
+fn outcome_label(record: &QueryRecord) -> &'static str {
+    match record.outcome {
+        // An allow does not change how a query is answered, and dashboards that add
+        // up these labels should not have to know about it.
+        Outcome::Allowed if record.stage == Stage::Cache => "cached",
+        Outcome::Answered | Outcome::Allowed => "answered",
         Outcome::Blocked => "blocked",
-        Outcome::Allowed => "allowed",
         Outcome::Cached => "cached",
         Outcome::Failed => "failed",
     }
@@ -518,7 +536,7 @@ mod tests {
     use super::*;
     use crate::{
         dns::{DnssecStatus, QueryFlags, Question, Reply},
-        pipeline::{PolicyMatch, Source, Stage, Transport},
+        pipeline::{PolicyMatch, Source, Transport},
         resolve::ResolveError,
     };
 
@@ -737,14 +755,21 @@ mod tests {
     /// decision, not a refactoring.
     #[test]
     fn labels_are_the_documented_words() {
-        for (outcome, label) in [
-            (Outcome::Answered, "answered"),
-            (Outcome::Blocked, "blocked"),
-            (Outcome::Allowed, "allowed"),
-            (Outcome::Cached, "cached"),
-            (Outcome::Failed, "failed"),
+        for (outcome, stage, label) in [
+            (Outcome::Answered, Stage::Resolver, "answered"),
+            (Outcome::Blocked, Stage::Blocklist, "blocked"),
+            (Outcome::Cached, Stage::Cache, "cached"),
+            (Outcome::Failed, Stage::Resolver, "failed"),
+            // No label of its own.
+            (Outcome::Allowed, Stage::Resolver, "answered"),
+            (Outcome::Allowed, Stage::Cache, "cached"),
         ] {
-            assert_eq!(outcome_label(outcome), label);
+            let record = QueryRecord {
+                stage,
+                outcome,
+                ..record(RecordType::A)
+            };
+            assert_eq!(outcome_label(&record), label);
         }
         for code in 0..24 {
             let code = ResponseCode::from(code >> 4, code & 15);

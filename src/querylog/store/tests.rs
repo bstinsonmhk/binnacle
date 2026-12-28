@@ -126,7 +126,7 @@ fn the_view_agrees_with_the_words_used_elsewhere() {
         Outcome::Cached,
         Outcome::Failed,
     ] {
-        let expected = crate::metrics::outcome_label(outcome);
+        let expected = text::outcome(outcome);
         assert_eq!(word("outcome", outcome_code(outcome)), expected);
     }
     for transport in [Transport::Udp, Transport::Tcp] {

@@ -1,0 +1,52 @@
+name: Bug
+description: A wrong answer, a crash, or something else that does not work
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: >-
+        Is it a security problem? Do not describe it here. See
+        [SECURITY.md](https://github.com/bstinsonmhk/binnacle/blob/main/SECURITY.md).
+        Replace private names and addresses, for example with `nas.example` and
+        `192.0.2.1`.
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: "`binnacle-dns --version`, the image tag, or the commit you built"
+    validations:
+      required: true
+  - type: textarea
+    id: running
+    attributes:
+      label: How it runs
+      description: Binary, container or k3s; amd64 or arm64; flags and variables that you set
+    validations:
+      required: true
+  - type: textarea
+    id: query
+    attributes:
+      label: Query
+      description: The command that shows the problem. Leave it empty if it is not about a query.
+      placeholder: dig @192.168.1.10 +dnssec example.com A
+      render: shell
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      description: If another resolver answers differently, say which one and what it says
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: For a query, the whole output of `dig`, including flags and any EDE line
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Debug logs contain the names that were looked up and client addresses. Redact them.
+      render: text

@@ -10,7 +10,11 @@ use hickory_proto::{
     rr::{Name, RecordType},
 };
 
-use crate::{cache::CacheLookup, dns::DnssecStatus, pipeline::Transport};
+use crate::{
+    cache::CacheLookup,
+    dns::DnssecStatus,
+    pipeline::{Outcome, Transport},
+};
 
 /// A name as people write it, without the final dot: `www.example.com`, or `.` for
 /// the root.
@@ -54,6 +58,18 @@ fn join<'a>(labels: impl Iterator<Item = &'a [u8]>) -> String {
         }
     }
     text
+}
+
+/// The word for how a query ended. Metrics have words of their own, because they
+/// count allowed queries as answered or cached.
+pub fn outcome(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Answered => "answered",
+        Outcome::Blocked => "blocked",
+        Outcome::Allowed => "allowed",
+        Outcome::Cached => "cached",
+        Outcome::Failed => "failed",
+    }
 }
 
 /// The address to record: as it is, or shortened to its network.

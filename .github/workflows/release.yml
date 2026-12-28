@@ -1,0 +1,189 @@
+# Publishes a release when a milestone pull request is merged into main: a tag, a
+# GitHub release with notes, and an image for amd64 and arm64 on ghcr.io.
+#
+# A release is a version in Cargo.toml that has no tag. Every other merge ends after
+# "Release plan". For a pull request to main only that job runs, and says what the
+# merge would do. The tag comes last, so a failure on the way leaves no release:
+# fix the cause and choose "Re-run failed jobs".
+name: Release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    # "edited", because the description holds the highlights.
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+# Never cancelled half-way, except for a pull request, where nothing is published.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && 'main' || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/bstinsonmhk/binnacle-dns
+  DOCKER_BUILD_SUMMARY: "false"
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
+
+jobs:
+  plan:
+    name: Release plan
+    # Not in forks, where people may push to a main of their own.
+    if: github.repository == 'bstinsonmhk/binnacle'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      version: ${{ steps.plan.outputs.version }}
+      tip: ${{ steps.plan.outputs.tip }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Is this a release?
+        id: plan
+        env:
+          DEVELOPMENT_BRANCH: claude/eloquent-goodall-l1un1i
+        run: /usr/bin/python3 ci/release/release.py plan out
+      # Issues that the merge will close are still open, and so not listed yet.
+      - name: Preview the notes
+        if: github.event_name == 'pull_request' && steps.plan.outputs.release == 'true'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          /usr/bin/python3 ci/release/release.py notes out "$VERSION"
+          cat out/notes.md >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plan
+          path: out/
+
+  # Only commits that passed everything are published.
+  checks:
+    name: Wait for the checks
+    needs: plan
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TIP: ${{ needs.plan.outputs.tip }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ci/wait-for-run.sh ci.yml 60 push "$GITHUB_SHA"
+      - run: ci/wait-for-run.sh supply-chain.yml 20 push "$GITHUB_SHA"
+      # The network can make this one inconclusive. Then run it again first.
+      - run: ci/wait-for-run.sh live.yml 60 any "$GITHUB_SHA" "$TIP"
+
+  image:
+    name: Publish the image
+    needs: [plan, checks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - name: Log in to ghcr.io
+        env:
+          TOKEN: ${{ github.token }}
+        run: docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
+      # No build cache: what is published is built from this commit alone.
+      # Provenance and signatures are planned for milestone 9.
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: ${{ env.IMAGE }}:${{ needs.plan.outputs.version }}
+          build-args: |
+            VERSION=${{ needs.plan.outputs.version }}
+            REVISION=${{ github.sha }}
+      - run: ci/live/install-packages.sh
+      - name: Check what was pushed
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: ci/release/verify-image.sh "$IMAGE@$DIGEST" "$VERSION" out
+      - name: Container log
+        if: always()
+        run: docker logs dns || true
+      - name: Move the "latest" tag
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image
+          path: out/
+
+  release:
+    name: Publish the release
+    needs: [plan, checks, image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      issues: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      DIGEST: ${{ needs.image.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: out
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: image
+      - name: Write the notes
+        run: |
+          /usr/bin/python3 ci/release/release.py notes out "$VERSION" "$IMAGE@$DIGEST"
+          cat out/notes.md >>"$GITHUB_STEP_SUMMARY"
+      - name: Gather the files and their checksums
+        run: |
+          mkdir files
+          cp image/image-digests.txt files/
+          cp image/licenses/THIRD-PARTY.txt files/third-party-licenses.txt
+          cp image/licenses/COPYRIGHT-library.html files/rust-standard-library-licenses.html
+          cd files
+          sha256sum -- * >../SHA256SUMS
+          mv ../SHA256SUMS .
+          cat SHA256SUMS
+      # Creates the tag as well, on exactly this commit.
+      - name: Create the tag and the release
+        run: |
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "v$VERSION" --notes-file out/notes.md files/*

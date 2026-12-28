@@ -18,7 +18,7 @@ use super::{
     text,
     worker::{self, Intake, Queue, Worker},
 };
-use crate::{PROJECT_NAME, metrics::outcome_label, pipeline::Outcome};
+use crate::{PROJECT_NAME, pipeline::Outcome};
 
 const ECS_VERSION: &str = "8.11.0";
 
@@ -106,7 +106,7 @@ fn write_events(
 fn json(event: &Event, anonymise: bool, run: &Run) -> Value {
     let record = &event.record;
     let mut ours = json!({
-        "outcome": outcome_label(record.outcome),
+        "outcome": text::outcome(record.outcome),
         "dnssec": text::dnssec(record.dnssec),
     });
     // Fields that do not apply are left out.

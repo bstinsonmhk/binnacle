@@ -1,14 +1,230 @@
-//! Blocked names. Arrives in milestone 2.
+//! Blocked names.
 
-use super::{Filter, QueryContext};
-use crate::dns::Reply;
+use std::sync::Arc;
 
-/// Placeholder that blocks nothing.
-#[derive(Debug)]
-pub struct Blocklist;
+use hickory_proto::{
+    op::ResponseCode,
+    rr::{
+        Name, RData, Record, RecordType,
+        rdata::{A, AAAA, SOA},
+    },
+};
+
+use super::{Filter, QueryContext, Verdict};
+use crate::{
+    block::Blocklists,
+    dns::{ExtendedError, Question, Reply},
+};
+
+/// The name server and mailbox in the SOA record of a blocked name. Nobody can
+/// own a name under `invalid`, and this one tells a person what happened.
+const SOA_NAME: [&str; 2] = ["blocked", "invalid"];
+
+/// The remaining times in that record. Only secondary servers use them.
+const SOA_REFRESH: i32 = 3600;
+const SOA_RETRY: i32 = 600;
+const SOA_EXPIRE: i32 = 86_400;
+
+/// What clients hear about a blocked name.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlockedForm {
+    /// The null address (`0.0.0.0` or `::`) for A and AAAA, and "no such record"
+    /// for every other type.
+    #[default]
+    NullAddress,
+    /// "No such name" for every type.
+    NxDomain,
+}
+
+/// How to answer a query for a blocked name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockedAnswer {
+    /// The answer.
+    pub form: BlockedForm,
+    /// How long clients may keep it, in seconds. Short, so that allowing a name
+    /// has an effect soon.
+    pub ttl: u32,
+}
+
+impl Default for BlockedAnswer {
+    fn default() -> Self {
+        Self {
+            form: BlockedForm::default(),
+            ttl: 2,
+        }
+    }
+}
+
+impl BlockedAnswer {
+    /// Writes the answer.
+    ///
+    /// It never claims anything that is not so. It is not authoritative, because
+    /// the zone is somebody else's. It was not validated, so AD stays off, and a
+    /// client that set DO gets no signatures: there are none. If such a client
+    /// validates and the zone is signed, it rejects the answer, and the name is
+    /// blocked just the same.
+    fn reply(self, question: &Question) -> Reply {
+        let name = || Name::from(&question.name);
+        let record = |data| Record::from_rdata(name(), self.ttl, data);
+        let (response_code, data) = match (self.form, question.record_type) {
+            (BlockedForm::NxDomain, _) => (ResponseCode::NXDomain, None),
+            (BlockedForm::NullAddress, RecordType::A) => {
+                (ResponseCode::NoError, Some(RData::A(A::new(0, 0, 0, 0))))
+            }
+            (BlockedForm::NullAddress, RecordType::AAAA) => (
+                ResponseCode::NoError,
+                Some(RData::AAAA(AAAA::new(0, 0, 0, 0, 0, 0, 0, 0))),
+            ),
+            (BlockedForm::NullAddress, _) => (ResponseCode::NoError, None),
+        };
+        let mut reply = Reply::empty(response_code).with_error(ExtendedError::Blocked);
+        match data {
+            Some(data) => reply.answers.push(record(data)),
+            // Without an SOA record clients would not keep the answer at all
+            // (RFC 2308 section 5), and ask again at once. It belongs to the name
+            // itself, so that it says nothing about the rest of the zone.
+            None => {
+                let nobody = Name::from_labels(SOA_NAME).unwrap_or_default();
+                let soa = SOA::new(
+                    nobody.clone(),
+                    nobody,
+                    1,
+                    SOA_REFRESH,
+                    SOA_RETRY,
+                    SOA_EXPIRE,
+                    self.ttl,
+                );
+                reply.authorities.push(record(RData::SOA(soa)));
+            }
+        }
+        reply
+    }
+}
+
+/// Answers queries for names that a blocklist matches.
+#[derive(Default)]
+pub struct Blocklist {
+    /// `None` blocks nothing.
+    lists: Option<Arc<Blocklists>>,
+    answer: BlockedAnswer,
+}
+
+impl Blocklist {
+    /// Blocks what the lists match, whatever they say at the time of the query.
+    pub fn new(lists: Arc<Blocklists>, answer: BlockedAnswer) -> Self {
+        Self {
+            lists: Some(lists),
+            answer,
+        }
+    }
+}
 
 impl Filter for Blocklist {
-    fn check(&self, _context: &mut QueryContext) -> Option<Reply> {
-        None
+    fn check(&self, context: &mut QueryContext) -> Option<Reply> {
+        let matching = self.lists.as_ref()?.matching(&context.question.name);
+        if matching.is_empty() {
+            return None;
+        }
+        // Worth knowing for an allowed name too: what would have blocked it?
+        context.policy.lists = matching;
+        if context.policy.verdict == Verdict::Allowed {
+            return None;
+        }
+        context.policy.verdict = Verdict::Blocked;
+        Some(self.answer.reply(&context.question))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use hickory_proto::rr::DNSClass;
+
+    use super::*;
+    use crate::{dns::DnssecStatus, dns::QueryFlags, pipeline::Transport};
+
+    const LIST: &str = "https://lists.example/ads";
+
+    fn ask(
+        form: BlockedForm,
+        name: &str,
+        record_type: RecordType,
+    ) -> (Option<Reply>, QueryContext) {
+        let lists = Blocklists::with_content(&[(LIST, "ads.test\n")]);
+        let stage = Blocklist::new(Arc::new(lists), BlockedAnswer { form, ttl: 2 });
+        let mut context = QueryContext::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Transport::Udp,
+            Question {
+                name: name.parse().unwrap(),
+                record_type,
+                class: DNSClass::IN,
+            },
+            QueryFlags::default(),
+        );
+        (stage.check(&mut context), context)
+    }
+
+    #[test]
+    fn address_queries_get_the_null_address_and_others_nothing() {
+        for record_type in [
+            RecordType::A,
+            RecordType::AAAA,
+            RecordType::HTTPS,
+            RecordType::TXT,
+            RecordType::DS,
+            RecordType::Unknown(4711),
+        ] {
+            let (reply, context) = ask(BlockedForm::NullAddress, "www.ads.test.", record_type);
+            let reply = reply.unwrap();
+            assert_eq!(context.policy.verdict, Verdict::Blocked);
+            assert_eq!(context.policy.lists, [LIST.into()]);
+            assert_eq!(reply.response_code, ResponseCode::NoError);
+            assert_eq!(reply.extended_error, Some(ExtendedError::Blocked));
+            assert_eq!(reply.dnssec, DnssecStatus::Unchecked);
+            assert!(!reply.authoritative);
+            let addresses: Vec<IpAddr> = reply
+                .answers
+                .iter()
+                .filter_map(|record| record.data.ip_addr())
+                .collect();
+            let expected: &[IpAddr] = match record_type {
+                RecordType::A => &[Ipv4Addr::UNSPECIFIED.into()],
+                RecordType::AAAA => &[Ipv6Addr::UNSPECIFIED.into()],
+                _ => &[],
+            };
+            assert_eq!(addresses, expected, "{record_type}");
+            assert_eq!(reply.answers.len(), expected.len());
+            assert_eq!(reply.authorities.is_empty(), !expected.is_empty());
+            for record in reply.answers.iter().chain(&reply.authorities) {
+                assert_eq!(record.ttl, 2);
+                assert_eq!(record.name, "www.ads.test.".parse().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_name_carries_an_soa_that_expires_as_soon() {
+        for record_type in [RecordType::A, RecordType::TXT] {
+            let (reply, _) = ask(BlockedForm::NxDomain, "ads.test.", record_type);
+            let reply = reply.unwrap();
+            assert_eq!(reply.response_code, ResponseCode::NXDomain);
+            assert!(reply.answers.is_empty());
+            let [soa] = &reply.authorities[..] else {
+                panic!("{reply:?}")
+            };
+            let RData::SOA(data) = &soa.data else {
+                panic!("{soa}")
+            };
+            assert_eq!((soa.ttl, data.minimum), (2, 2));
+        }
+    }
+
+    #[test]
+    fn other_names_pass() {
+        let (reply, context) = ask(BlockedForm::NullAddress, "test.", RecordType::A);
+        assert!(reply.is_none());
+        assert_eq!(context.policy, super::super::PolicyMatch::default());
     }
 }

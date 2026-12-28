@@ -1,0 +1,14 @@
+name: Question
+description: Something that the documentation does not answer
+labels: [question]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: What you have read or tried

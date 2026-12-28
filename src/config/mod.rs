@@ -2,17 +2,21 @@
 //!
 //! Two sources, kept apart on purpose:
 //!
-//! - **Environment variables** hold listener addresses, the instance name and the
-//!   state directory: what depends on where the server runs.
+//! - **Environment variables** hold listener addresses and the name of the
+//!   instance, and until there is a seed file the blocklists, the allowed names and
+//!   the state directory.
 //! - **Command-line flags** hold the client access list, which belongs to an
-//!   instance as its listen addresses do, what the query log keeps, and the recursion overrides in
+//!   instance as its listen addresses do, everything about blocking (see
+//!   [`BlockingConfig`]), what the query log keeps, and the recursion overrides in
 //!   [`RecursionConfig`]. The overrides exist so that tests can run against fake root
 //!   servers on loopback. Some of them weaken security, so they are flags rather
 //!   than environment variables: a flag is visible in the process list and the
 //!   pod spec, and cannot be inherited from a parent environment by accident.
 //!
-//! Everything a user configures (zones, blocklists, resolver mode) arrives with
-//! the YAML seed file in milestone 4 and does not belong here.
+//! The YAML seed file of milestone 4 will hold zones, blocklists, allows and the
+//! resolver mode.
+
+mod blocking;
 
 use std::{
     ffi::OsString,
@@ -24,6 +28,7 @@ use std::{
 
 use ipnet::IpNet;
 
+pub use self::blocking::BlockingConfig;
 use crate::{PROJECT_NAME, server::DEFAULT_ALLOWED};
 
 /// Usage text for `--help`.
@@ -36,7 +41,10 @@ Environment:
   BINNACLE_HTTP_LISTEN   ip:port for /metrics, /livez and /readyz, which anybody
                          who can reach it may read [default: 127.0.0.1:8080]
   BINNACLE_INSTANCE_NAME The same as --instance-name, which wins if both are set
-  BINNACLE_STATE_DIR     The same as --state-dir, which wins if both are set
+  BINNACLE_BLOCKLISTS    Blocklists, as for --blocklist, separated by spaces or
+                         commas. Added to those of the flags.
+  BINNACLE_ALLOW         Allowed names, as for --allow, likewise
+  BINNACLE_STATE_DIR     The same as --state-dir, which wins
   RUST_LOG               Log filter, for example info,binnacle_dns=debug. Libraries
                          that log query names are silent unless named, for
                          example with hickory_resolver=warn.
@@ -48,8 +56,9 @@ Options:
                          global IPv6 addresses need this; name your private
                          networks too, because the default no longer applies.
 
-  --state-dir DIR        Directory for what outlives a restart, such as the query log.
-                         Without it nothing is stored and the query log is off.
+  --state-dir DIR        Keep the query log here, and the last good copy of each
+                         blocklist, so that a restart without a network still
+                         blocks. [default: none, which also means no query log]
   --instance-name NAME   What to call this instance in the query log and in events
                          [default: the host name]
   --no-query-log         Do not keep a query log, even with a state directory
@@ -60,6 +69,28 @@ Options:
                          because it shows who looks up what.
   --anonymise-clients    Shorten client addresses in the query log and in events to
                          their network: /24 for IPv4, /48 for IPv6
+
+Options for blocking. Nothing is blocked unless you name a list:
+  --blocklist [FORMAT=]URL    Block the names in this list (repeatable). FORMAT
+                              says what a name stands for: hosts, just itself, or
+                              domains, itself and everything under it. [default:
+                              hosts for hosts files, domains for lists of domains]
+  --allow NAME                Never block this name (repeatable). *.example.com
+                              stands for example.com and everything under it.
+  --block-response FORM       null: answer with 0.0.0.0 or ::, and with no records
+                              for other types. nxdomain: the name does not exist.
+                              [default: null]
+  --block-ttl SECONDS         How long clients may keep that answer [default: 2]
+  --blocklist-refresh TIME    Time between downloads, such as 24h [default: 24h]
+  --blocklist-timeout TIME    Longest time for one download [default: 5m]
+  --blocklist-max-bytes N     Largest list to accept [default: 67108864]
+  --blocklist-max-names N     Most names to accept in a list [default: 2000000]
+  --blocklist-min-percent N   Keep the old copy if the new one has less than this
+                              share of its names; 0 accepts any [default: 50]
+  --allow-http-blocklists     Permit http:// URLs. Whoever can change the traffic
+                              on the way then decides what is blocked.
+  --allow-blocklist-net NET   Permit list servers in this network, although it is
+                              not public, such as 192.168.1.0/24 (repeatable)
 
 Options, for testing against private DNS servers:
   --root-hints FILE           Zone file of root server addresses to start from
@@ -90,14 +121,14 @@ pub struct Config {
     /// What to call this instance where the logs of several are put together.
     /// `None` means the host name.
     pub instance: Option<String>,
-    /// Directory for everything that outlives a restart. `None` means that nothing
-    /// is stored. It may not exist yet, or not be writable: whoever stores
-    /// something there has to cope, because DNS must work regardless.
-    pub state_dir: Option<PathBuf>,
     /// What to keep about each query, and where to report it.
     pub query_log: QueryLogConfig,
     /// Overrides for recursive resolution.
     pub recursion: RecursionConfig,
+    /// Blocklists, allowed names and how to treat both.
+    pub blocking: BlockingConfig,
+    /// Where to keep what should survive a restart. `None` keeps nothing.
+    pub state_dir: Option<PathBuf>,
 }
 
 /// The query log, which needs [`Config::state_dir`], and the events on stdout,
@@ -153,8 +184,9 @@ pub struct RecursionConfig {
     pub allow_nameserver_nets: Vec<IpNet>,
 }
 
-/// What the command line asked for.
-#[allow(clippy::large_enum_variant)] // There is only ever one.
+/// What the command line asked for. There is only ever one of these, so its size
+/// does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Invocation {
     /// Run the server.
@@ -181,9 +213,6 @@ pub enum ConfigError {
     /// A flag that needs a value has none.
     #[error("{0} needs a value")]
     MissingValue(String),
-    /// A flag that takes no value was given one.
-    #[error("{0} takes no value")]
-    UnexpectedValue(String),
     /// A flag we do not know.
     #[error("unknown argument {0:?}; --help lists those there are")]
     UnknownArgument(String),
@@ -234,8 +263,9 @@ where
     let mut allow_clients = Vec::new();
     let mut worker_threads = None;
     let mut instance = None;
-    let mut state_dir: Option<PathBuf> = None;
     let mut query_log = QueryLogConfig::default();
+    let mut blocking = BlockingConfig::default();
+    let mut state_dir = None;
     // Before anything else, so that a bad argument is never taken for a missing
     // value.
     let args = args
@@ -276,11 +306,10 @@ where
                 let value = value()?;
                 instance = Some(parse_instance(&flag, &value)?);
             }
-            "--state-dir" => state_dir = Some(value()?.into()),
             "--no-query-log" | "--query-events" | "--anonymise-clients" => {
                 // `--query-events=false` must not turn it on.
-                if inline.is_some() {
-                    return Err(ConfigError::UnexpectedValue(flag));
+                if let Some(value) = &inline {
+                    return Err(invalid(&flag, value, "it takes no value"));
                 }
                 match flag.as_str() {
                     "--no-query-log" => query_log.enabled = false,
@@ -320,10 +349,24 @@ where
                 let value = value()?;
                 recursion.allow_nameserver_nets.push(parse(&flag, &value)?);
             }
+            "--state-dir" => state_dir = Some(value()?.into()),
+            "--allow-http-blocklists" => {
+                if let Some(value) = &inline {
+                    return Err(invalid(&flag, value, "it takes no value"));
+                }
+                blocking.fetch.allow_http = true;
+            }
+            _ if blocking.flag(&flag, &mut value)? => {}
             _ => return Err(ConfigError::UnknownArgument(flag)),
         }
     }
     recursion.validate()?;
+    blocking.finish(env)?;
+    if state_dir.is_none() {
+        state_dir = env(&env_name("STATE_DIR"))?
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from);
+    }
 
     let dns_var = env_name("DNS_LISTEN");
     let dns_listen = match env(&dns_var)? {
@@ -346,14 +389,6 @@ where
         (None, Some(value)) => Some(parse_instance(&instance_var, &value)?),
         (None, None) => None,
     };
-    let state_var = env_name("STATE_DIR");
-    let state_dir = match (state_dir, env(&state_var)?) {
-        (Some(flag), _) => Some(flag),
-        (None, Some(value)) if value.is_empty() => {
-            return Err(invalid(&state_var, &value, "it has to be a directory"));
-        }
-        (None, value) => value.map(PathBuf::from),
-    };
 
     if allow_clients.is_empty() {
         for network in DEFAULT_ALLOWED {
@@ -367,9 +402,10 @@ where
         allow_clients,
         worker_threads,
         instance,
-        state_dir,
         query_log,
         recursion,
+        blocking,
+        state_dir,
     }))
 }
 
@@ -482,22 +518,6 @@ mod tests {
     fn the_number_of_threads_can_be_set() {
         let config = config(&["--worker-threads", "2"], &[]);
         assert_eq!(config.worker_threads, NonZeroUsize::new(2));
-    }
-
-    #[test]
-    fn the_state_directory_comes_from_a_flag_or_the_environment() {
-        const ENV: &[(&str, &str)] = &[("BINNACLE_STATE_DIR", "/env")];
-        assert_eq!(config(&[], &[]).state_dir, None);
-        assert_eq!(config(&[], ENV).state_dir, Some("/env".into()));
-        let both = config(&["--state-dir=/flag"], ENV);
-        assert_eq!(both.state_dir, Some("/flag".into()));
-        for (args, env) in [
-            (&["--state-dir="][..], &[][..]),
-            (&[], &[("BINNACLE_STATE_DIR", "")]),
-        ] {
-            let error = load_with(args, env).unwrap_err().to_string();
-            assert!(error.to_lowercase().contains("state"), "{error}");
-        }
     }
 
     #[test]
@@ -667,6 +687,8 @@ mod tests {
     fn usage_names_the_real_environment_variables() {
         assert!(USAGE.contains(&env_name("DNS_LISTEN")));
         assert!(USAGE.contains(&env_name("HTTP_LISTEN")));
+        assert!(USAGE.contains(&env_name("BLOCKLISTS")));
+        assert!(USAGE.contains(&env_name("ALLOW")));
         assert!(USAGE.contains(&env_name("STATE_DIR")));
         assert!(USAGE.contains(&env_name("INSTANCE_NAME")));
     }

@@ -1,7 +1,7 @@
 //! The query log and the JSON events, seen from outside the real binary.
 //!
-//! No name can be resolved here, so every query fails. That is enough: what the
-//! log makes of other outcomes is tested next to its code.
+//! No name can be resolved here, so every query fails unless its name is blocked.
+//! What the log makes of other outcomes is tested next to its code.
 #![allow(
     clippy::expect_used,
     clippy::panic,
@@ -126,7 +126,12 @@ impl Server {
         }
     }
 
+    /// Asks for a name that is not blocked.
     fn ask(&self, name: &str) {
+        assert_eq!(self.response_code(name), ResponseCode::ServFail);
+    }
+
+    fn response_code(&self, name: &str) -> ResponseCode {
         let request = question(name, RecordType::A);
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.set_read_timeout(Some(PATIENCE)).unwrap();
@@ -136,7 +141,7 @@ impl Server {
         let mut buffer = [0; 1500];
         let length = socket.recv(&mut buffer).expect("no answer");
         let response = Message::from_vec(&buffer[..length]).unwrap();
-        assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+        response.metadata.response_code
     }
 
     /// The value of a metric, or `None` if there is no such series.
@@ -252,6 +257,59 @@ fn a_query_is_in_the_log_and_on_stdout_with_the_same_id() {
     // What the server says about itself does not name names.
     let log = server.log.lock().unwrap().join("\n");
     assert!(!log.contains("private-name"), "{log}");
+}
+
+#[test]
+fn the_log_says_which_list_blocked_a_name() {
+    let directory = directory("blocked");
+    // Serves the list once, which is all that a day of refreshing needs.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let list = format!("http://{}/list", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        use std::io::Write;
+        let (stream, _) = listener.accept().unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        while stream.read_line(&mut line).unwrap() > 2 {
+            line.clear();
+        }
+        let body = "ads.example.com\nfine.example.com\n";
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n", body.len());
+        write!(stream.get_mut(), "{head}Connection: close\r\n\r\n{body}").unwrap();
+    });
+    let state = directory.join("state");
+    let mut server = Server::start(
+        &directory,
+        &[
+            &format!("--state-dir={}", state.display()),
+            &format!("--blocklist=domains={list}"),
+            "--allow=fine.example.com",
+            "--allow-http-blocklists",
+            "--allow-blocklist-net=127.0.0.0/8",
+        ],
+    );
+    server.wait_for(&format!("binnacle_blocklist_names{{list=\"{list}\"}}"), 2.0);
+    assert_eq!(
+        server.response_code("x.ads.example.com."),
+        ResponseCode::NoError
+    );
+    server.ask("fine.example.com.");
+    server.terminate();
+
+    // Beside the saved copy of the list.
+    assert!(state.join("blocklists").is_dir());
+    let reader = LogReader::open(&state.join(FILE_NAME)).unwrap();
+    let page = reader.search(&Search::default(), None, 10).unwrap();
+    let [allowed, blocked] = page.entries.as_slice() else {
+        panic!("{page:?}")
+    };
+    assert_eq!(blocked.outcome, Outcome::Blocked);
+    assert_eq!(blocked.list.as_deref(), Some(&*list));
+    assert_eq!((&blocked.allow, blocked.cache), (&None, None));
+    // An allowed name whose lookup failed has failed, but the rule is there.
+    assert_eq!(allowed.outcome, Outcome::Failed);
+    assert_eq!(allowed.list.as_deref(), Some(&*list));
+    assert_eq!(allowed.allow.as_deref(), Some("fine.example.com"));
 }
 
 #[test]

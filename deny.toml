@@ -23,6 +23,9 @@ allow = [
     "Unicode-3.0",
 ]
 confidence-threshold = 0.9
+# Mozilla's list of certificate authorities, which is data and not code. The
+# licence asks for nothing but its text.
+exceptions = [{ crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] }]
 
 [bans]
 multiple-versions = "warn"
