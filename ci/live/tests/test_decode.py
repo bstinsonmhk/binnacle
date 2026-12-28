@@ -1,5 +1,6 @@
 """Tests decode.py on captures built here."""
 
+import json
 import struct
 import sys
 import tempfile
@@ -14,6 +15,7 @@ import decode  # noqa: E402
 import dns.flags  # noqa: E402
 import dns.message  # noqa: E402
 import dns.rrset  # noqa: E402
+import explain_retries  # noqa: E402
 
 CLIENT, SERVER = ("172.17.0.2", 40000), ("192.0.2.53", 53)
 
@@ -34,12 +36,12 @@ def tcp(source, target, sequence, payload=b"", flags=0x10):
     return ipv4(6, source, target, header + payload)
 
 
-def capture(*packets):
+def capture(*packets, step=10_000):
     """Ethernet frames, 10 ms apart. The padding is what short frames really have."""
     data = struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
     for number, packet in enumerate(packets):
         frame = b"\0" * 12 + b"\x08\x00" + packet + b"\0" * 4
-        data += struct.pack("<IIII", 1000, number * 10_000, len(frame), len(frame)) + frame
+        data += struct.pack("<IIII", 1000, number * step, len(frame), len(frame)) + frame
     return data
 
 
@@ -126,10 +128,64 @@ class Decode(unittest.TestCase):
         self.assertIn("1 questions", self.show(asked))
         self.assertIn("1 IP fragments", self.show(udp(CLIENT, SERVER, b"x" * 20, fragment=0x2000)))
 
+    def test_a_packet_seen_on_two_interfaces_counts_once(self):
+        query = question()
+        asked, answered = query.to_wire(), reply(query).to_wire()
+        packets = [udp(CLIENT, SERVER, asked)] * 2 + [udp(SERVER, CLIENT, answered)] * 2
+        with tempfile.NamedTemporaryFile(suffix=".pcap") as file, redirect_stdout(StringIO()) as out:
+            Path(file.name).write_bytes(capture(*packets, step=100))
+            decode.main([file.name])
+        self.assertIn("1 questions, 0 without a reply", out.getvalue())
+        self.assertEqual(out.getvalue().count("NOERROR after"), 1)
+
     def test_a_bad_file_is_reported(self):
         with redirect_stdout(StringIO()) as out:
             decode.main([__file__])
         self.assertIn("not a pcap file", out.getvalue())
+
+
+class Retries(unittest.TestCase):
+    """The capture starts at second 1000: 1970-01-01T00:16:40Z."""
+
+    LOG = """\
+1970-01-01T00:16:30.000000Z DEBUG long before
+1970-01-01T00:16:40.300000Z DEBUG recursion ended without records error=::error::
+  which goes on
+1970-01-01T00:16:50.000000Z DEBUG long after
+  and its second line
+"""
+
+    def explain(self, verdict="PASS-ON-RETRY"):
+        attempts = [
+            {"verdict": v, "subject": {"started": 1000.0 + 10 * n, "ms": 280}}
+            for n, v in enumerate(("WRONG", "PASS"))
+        ]
+        row = {"id": "P28", "name": "a.example.", "type": "TXT", "gate": False,
+               "verdict": verdict, "reasons": ["attempt 1: why"], "attempts": attempts}  # fmt: skip
+        host = ("10.0.0.4", 40000)
+        packets = [
+            udp(CLIENT, SERVER, question("during.example.").to_wire()),
+            udp(host, SERVER, question("unbound.example.").to_wire()),
+            udp(CLIENT, SERVER, question("after.example.").to_wire()),
+        ]
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(StringIO()) as out:
+            files = [Path(folder, name) for name in ("r.json", "b.log", "p.pcap")]
+            files[0].write_text(json.dumps({"rows": [row]}))
+            files[1].write_text(self.LOG)
+            files[2].write_bytes(capture(*packets, step=900_000))
+            explain_retries.main(list(map(str, files)))
+        return out.getvalue()
+
+    def test_only_the_failed_attempt_and_only_binnacle(self):
+        text = self.explain()
+        self.assertIn("during.example.", text)
+        self.assertIn("  | 1970-01-01T00:16:40.300000Z DEBUG recursion ended", text)
+        self.assertIn("  |   which goes on", text)
+        for absent in ("unbound.example.", "after.example.", "long before", "long after", "second line", "attempt 2"):
+            self.assertNotIn(absent, text)
+
+    def test_other_rows_are_left_alone(self):
+        self.assertEqual(self.explain("PASS"), "No row passed only on a retry.\n")
 
 
 if __name__ == "__main__":

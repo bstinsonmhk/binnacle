@@ -226,6 +226,8 @@ class Observation:
     # "answer", or why there is none: "timeout", "unreachable", "malformed".
     outcome: str
     ms: int = 0
+    # When the question was sent, in seconds since 1970, to find it in the logs.
+    started: float = 0.0
     transport: str = "udp"
     detail: str = ""
     rcode: str = ""
@@ -953,9 +955,13 @@ def main(argv: list[str] | None = None) -> int:
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as threads:
 
         def ask_both(row: Row, cd: bool) -> tuple[Observation, Observation]:
+            started = time.time()
             s = threads.submit(ask, subject, build_query(row, cd))
             u = threads.submit(ask, reference, build_query(row, cd))
-            return s.result(), u.result()
+            both = s.result(), u.result()
+            for seen in both:
+                seen.started = started
+            return both
 
         for row in rows:
             tail = results[-GIVE_UP_AFTER:]
