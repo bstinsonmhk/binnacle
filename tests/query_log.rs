@@ -403,3 +403,87 @@ fn nobody_waits_for_a_stdout_that_is_not_read() {
     let took = server.terminate();
     assert!(took < Duration::from_secs(8), "{took:?}");
 }
+
+/// One device that asks for blocked names as fast as it can must not fill the disk:
+/// the cap has to hold during a flood too, not only after it. `FLOOD_RATE` sets the
+/// queries per second, to find out how many it takes.
+#[test]
+fn a_flood_does_not_push_the_log_over_its_cap() {
+    const CAP: u64 = 16 << 20;
+    let rate: u64 = std::env::var("FLOOD_RATE").map_or(50_000, |rate| rate.parse().unwrap());
+    let directory = directory("flood");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let list = format!("http://{}/list", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        use std::io::Write;
+        let (stream, _) = listener.accept().unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        while stream.read_line(&mut line).unwrap() > 2 {
+            line.clear();
+        }
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n";
+        writeln!(stream.get_mut(), "{head}ads.com").unwrap();
+    });
+    let label = list.parse::<Source>().unwrap().label();
+    let state = directory.join("state");
+    let server = Server::start(
+        &directory,
+        &[
+            &format!("--state-dir={}", state.display()),
+            "--query-log",
+            "--query-log-max-mib=16",
+            &format!("--blocklist=domains={list}"),
+            "--allow-http-blocklists",
+            "--allow-blocklist-net=127.0.0.0/8",
+        ],
+    );
+    server.wait_for(
+        &format!("binnacle_blocklist_names{{list=\"{label}\"}}"),
+        1.0,
+    );
+
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.connect(&server.dns).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let size = || -> u64 {
+        ["", "-wal", "-shm"]
+            .iter()
+            .filter_map(|end| fs::metadata(state.join(format!("{FILE_NAME}{end}"))).ok())
+            .map(|file| file.len())
+            .sum()
+    };
+    let started = Instant::now();
+    let (mut sent, mut largest) = (0_u64, 0);
+    let mut buffer = [0; 1500];
+    while started.elapsed() < Duration::from_secs(20) {
+        let due = started.elapsed().as_micros() as u64 * rate / 1_000_000;
+        while sent < due {
+            // A header, a name of 252 bytes that nobody asked for before, A, IN.
+            let mut query = vec![0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+            query.push(8);
+            query.extend_from_slice(&sent.to_be_bytes());
+            for length in [63, 63, 63, 40] {
+                query.push(length);
+                query.extend(std::iter::repeat_n(0xff, length.into()));
+            }
+            query.extend_from_slice(b"\x03ads\x03com\0\0\x01\0\x01");
+            let _ = socket.send(&query);
+            sent += 1;
+            while socket.recv(&mut buffer).is_ok() {}
+        }
+        largest = largest.max(size());
+        thread::sleep(Duration::from_millis(1));
+    }
+    let metric = |name| server.metric(name).unwrap_or_default();
+    eprintln!(
+        "{sent} sent, {} written, {} dropped, largest {} MiB",
+        metric("binnacle_query_log_rows_written_total"),
+        metric("binnacle_query_log_dropped_total"),
+        largest >> 20
+    );
+    assert!(
+        largest <= CAP * 3 / 2,
+        "{largest} bytes with a cap of {CAP}"
+    );
+}

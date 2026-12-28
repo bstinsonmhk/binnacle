@@ -240,3 +240,124 @@ fn waits_grow_to_an_hour_and_vary_a_little() {
     assert_eq!(vary(day, 200).as_secs(), 95_040);
     assert_ne!(random(), random());
 }
+
+/// The first line of a copy holds the full URL, and the one it was redirected to,
+/// with any token in them. The query log beside it is for its user alone.
+#[tokio::test]
+async fn a_saved_copy_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let lab = Lab::new().await;
+    lab.respond(Scripted::list(&names(3)));
+    lab.start().refresh().await.unwrap();
+    let mut found = 0;
+    for entry in fs::read_dir(lab.state.path().join("blocklists")).unwrap() {
+        let entry = entry.unwrap();
+        let mode = entry.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{:?} has mode {mode:o}", entry.path());
+        found += 1;
+    }
+    assert_eq!(found, 1);
+}
+
+/// A server that is compromised for one refresh must not decide for good. Growth is
+/// not limited, so padding makes the honest list look "shrunken" ever after.
+#[tokio::test]
+async fn a_poisoned_version_does_not_outlive_the_attack() {
+    let lab = Lab::new().await;
+    let mut run = lab.start();
+    let honest = Scripted::list(&names(10));
+    lab.respond(honest.clone());
+    run.refresh().await.unwrap();
+    lab.respond(Scripted::list(&format!("bank.example\n{}", names(30))));
+    run.refresh().await.unwrap();
+    assert!(run.blocks("www.bank.example."));
+
+    // The attack is over. The server has been honest for ten refreshes, and the
+    // program was started again.
+    lab.respond(honest);
+    for _ in 0..10 {
+        let _ = run.refresh().await;
+    }
+    let mut again = lab.start();
+    let last = again.refresh().await;
+    assert!(!again.blocks("www.bank.example."), "{last:?}");
+}
+
+/// The label is an unsalted hash of the path, and the format of the path is often
+/// public. So a short secret in it can be found by trying, from `/metrics` alone.
+#[test]
+fn a_label_does_not_give_away_a_short_secret() {
+    let source = |id: u32| -> super::super::Source {
+        format!("https://dns.example/{id:06x}/list")
+            .parse()
+            .unwrap()
+    };
+    let secret = 0x0f_3a7c;
+    let label = source(secret).label();
+    let candidates: Vec<u32> = (0..0x10_0000)
+        .filter(|id| source(*id).label() == label)
+        .collect();
+    assert_ne!(candidates, [secret], "found the only candidate");
+}
+
+/// Reading a list is not covered by `--blocklist-timeout`, and keeps one of the two
+/// places. The largest list allowed, with text that costs the most to read.
+#[test]
+#[ignore = "a measurement; run it with --release"]
+fn a_list_cannot_take_long_to_read() {
+    // Any valid name costs one of the two million, so these are refused at the end.
+    let mut slow = String::new();
+    let mut plain = String::new();
+    while slow.len() < 64 << 20 {
+        for n in 0..250_u32 {
+            slow.push(char::from_u32(0x4e00 + (n * 7919) % 20_000).unwrap());
+        }
+        slow.push_str(".example\n");
+    }
+    while plain.len() < 64 << 20 {
+        plain.push_str("some-longer-name-of-a-tracker.example!\n");
+    }
+    for (what, text) in [("plain", plain), ("international", slow)] {
+        let started = std::time::Instant::now();
+        let keys = RandomState::new();
+        let _ = parse(
+            text.as_bytes(),
+            super::super::Format::Auto,
+            2_000_000,
+            &keys,
+        );
+        let took = started.elapsed();
+        eprintln!("{what}: {took:?}");
+        assert!(took < Duration::from_secs(10), "{what}: {took:?}");
+    }
+}
+
+/// If a version cannot be saved, the older copy on disk must not be marked as
+/// confirmed by the answers about the newer one, and the saving has to be made up for.
+#[tokio::test]
+async fn a_version_that_was_not_saved_is_not_forgotten() {
+    let lab = Lab::new().await;
+    let mut run = lab.start();
+    lab.respond(Scripted::new("200 OK", &["ETag: \"1\""], b"old.test\n"));
+    run.refresh().await.unwrap();
+    // The disk is full for one refresh.
+    let directory = lab.state.path().join("blocklists");
+    let copy = fs::read_dir(&directory).unwrap().next().unwrap().unwrap();
+    let obstacle = copy.path().with_extension("partial");
+    fs::create_dir(&obstacle).unwrap();
+    let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
+    let file = fs::File::options().write(true).open(copy.path()).unwrap();
+    file.set_modified(old).unwrap();
+    lab.respond(Scripted::new("200 OK", &["ETag: \"2\""], b"new.test\n"));
+    run.refresh().await.unwrap();
+    fs::remove_dir(&obstacle).unwrap();
+    lab.respond(Scripted::new("304 Not Modified", &[], b""));
+    run.refresh().await.unwrap();
+
+    let again = lab.start();
+    let age = again.lists.status()[0].age.unwrap();
+    assert!(
+        again.blocks("new.test.") || age > Duration::from_secs(86_400),
+        "the copy of last month is presented as {age:?} old"
+    );
+}

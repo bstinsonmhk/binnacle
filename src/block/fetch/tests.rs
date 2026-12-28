@@ -511,3 +511,91 @@ async fn only_so_many_lists_are_in_memory() {
     held.pop();
     assert_eq!(body(next.await), b"ads.example\n");
 }
+
+/// Somebody on the way can end the connection at any point. Without a length, only
+/// TLS can tell that from the end of the list.
+#[tokio::test]
+async fn a_list_cut_off_by_somebody_on_the_way_is_an_error() {
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for clean in [true, false] {
+        let made = rcgen::generate_simple_self_signed(["lists.example".to_owned()]).unwrap();
+        let certificate = made.cert.der().clone();
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate.clone()).unwrap();
+        let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(made.signing_key.serialize_der()));
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key)
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+            let mut stream = acceptor.accept(stream).await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\na.example\nb.example\n";
+            stream.write_all(response).await.unwrap();
+            stream.flush().await.unwrap();
+            if clean {
+                stream.shutdown().await.unwrap();
+            } else {
+                // Ends TCP without the farewell of TLS.
+                stream.get_mut().0.shutdown().await.unwrap();
+            }
+        });
+        let names = Names::default().with(
+            "lists.example",
+            crate::dns::DnssecStatus::Insecure,
+            &["127.0.0.1"],
+        );
+        let fetcher = Fetcher::with_roots(policy(), names.resolver(), roots).unwrap();
+        let url = format!("https://lists.example:{port}/").parse().unwrap();
+        let fetched = fetcher.fetch(&url, None).await;
+        assert_eq!(fetched.is_ok(), clean, "{fetched:?}");
+        server.await.unwrap();
+    }
+}
+
+/// Unusual ways to write an address, and unusual addresses.
+#[tokio::test]
+async fn no_spelling_of_a_private_address_gets_through() {
+    let closed = || FetchPolicy {
+        allow_nets: Vec::new(),
+        ..policy()
+    };
+    for host in [
+        "2130706433",
+        "0x7f.1",
+        "0177.0.0.1",
+        "127.1",
+        "0",
+        "[::ffff:127.0.0.1]",
+        "[::ffff:7f00:1]",
+        "[::127.0.0.1]",
+        "[64:ff9b::7f00:1]",
+        "[64:ff9b:1::7f00:1]",
+        "[2002:7f00:1::]",
+        "[fec0::1]",
+        "[fe80::1]",
+        "%31%32%37.0.0.1",
+        "①②⑦.0.0.1",
+    ] {
+        let error = fetch(closed(), &format!("http://{host}:9/"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, FetchError::NotPublic { .. }),
+            "{host}: {error}"
+        );
+    }
+}
