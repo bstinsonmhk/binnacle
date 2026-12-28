@@ -2,7 +2,9 @@
 
 # Compiles on the build machine's own architecture and cross-compiles when the
 # target differs. Emulating arm64 would work too, but takes many times longer.
-FROM --platform=$BUILDPLATFORM rust:1.100.1-slim-trixie AS build
+# Pinned by digest; Dependabot proposes updates. Keep the version in step with
+# RUST_VERSION in .github/workflows/ci.yml.
+FROM --platform=$BUILDPLATFORM rust:1.100.1-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS build
 ARG BUILDARCH
 ARG TARGETARCH
 WORKDIR /build
@@ -39,9 +41,25 @@ RUN touch src/lib.rs src/main.rs \
 
 # The same Debian release as the build stage, so the C library matches. Contains
 # no shell or package manager, and runs as user 65532.
-FROM gcr.io/distroless/cc-debian13:nonroot
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 COPY --from=build /binnacle-dns /binnacle-dns
-# 53 is a privileged port. Docker lets any user bind it by default; Kubernetes
-# may need NET_BIND_SERVICE or a higher port in BINNACLE_DNS_LISTEN.
-EXPOSE 53/udp 53/tcp 8080/tcp
+
+# The port is above 1024 so that the container needs no capabilities at all. Map
+# port 53 to it: `docker run -p 53:1053/udp -p 53:1053/tcp`, or in a Service.
+ENV BINNACLE_DNS_LISTEN=0.0.0.0:1053
+EXPOSE 1053/udp 1053/tcp 8080/tcp
+
+# Numeric, so that Kubernetes can verify runAsNonRoot.
+USER 65532:65532
 ENTRYPOINT ["/binnacle-dns"]
+
+# Last, because REVISION differs in every build.
+ARG VERSION=dev
+ARG REVISION=unknown
+LABEL org.opencontainers.image.title="binnacle-dns" \
+      org.opencontainers.image.description="Homelab DNS server for k3s: recursive resolving, ad blocking and a small local zone" \
+      org.opencontainers.image.source="https://github.com/bstinsonmhk/binnacle" \
+      org.opencontainers.image.documentation="https://github.com/bstinsonmhk/binnacle#readme" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="$VERSION" \
+      org.opencontainers.image.revision="$REVISION"
