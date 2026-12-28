@@ -11,8 +11,8 @@ use crate::{
         lists::{ListServer, Page, domains, hosts},
     },
     filtering::{
-        DEFAULT, Shape, check_blocked, check_not_blocked, check_resolves, eventually, judge, start,
-        wait_blocked,
+        DEFAULT, Shape, check_blocked, check_not_blocked, check_resolves, eventually, is_blocked,
+        judge, start, wait_blocked,
     },
     interface::{Match, Settings, metric, outcome, read_log, read_metric},
 };
@@ -60,11 +60,11 @@ fn b01_done_condition() {
     });
 }
 
-/// Every type, over both transports, with and without EDNS.
+/// Every type but DS and DNSKEY, over both transports, with and without EDNS.
 #[track_caller]
 fn check_shape(server: &Server, shape: Shape) {
-    use RecordType::{CNAME, DS, HTTPS, MX, NS, PTR, SOA, SRV, SVCB, TXT};
-    for kind in [A, AAAA, TXT, HTTPS, SVCB, MX, NS, SOA, SRV, PTR, CNAME, DS] {
+    use RecordType::{CNAME, HTTPS, MX, NS, PTR, SOA, SRV, SVCB, TXT};
+    for kind in [A, AAAA, TXT, HTTPS, SVCB, MX, NS, SOA, SRV, PTR, CNAME] {
         for request in [
             common::question(WWW.0, kind),
             common::dnssec_question(WWW.0, kind),
@@ -309,7 +309,7 @@ fn b09_dnssec_flags_change_nothing() {
         return;
     };
     wait_blocked(&lab.server, CANARY);
-    for kind in [A, AAAA, RecordType::TXT, RecordType::DS] {
+    for kind in [A, AAAA, RecordType::TXT] {
         for (cd, ad) in [(true, false), (false, true), (true, true)] {
             let mut request = common::dnssec_question("www.nsec.test.", kind);
             request.metadata.checking_disabled = cd;
@@ -318,6 +318,59 @@ fn b09_dnssec_flags_change_nothing() {
             judge(&request, &reply, DEFAULT)
                 .unwrap_or_else(|error| panic!("cd={cd} ad={ad} {kind}: {error}"));
         }
+    }
+}
+
+/// Decision 43: a client that validates for itself needs the keys of a zone even if
+/// a list has its name. They are answered, counted and logged as if it had not.
+#[test]
+fn b16_keys_of_blocked_names_are_answered() {
+    let zone = ["canary.invalid", "nsec.test"];
+    for (page, below) in [(hosts(&zone), false), (domains(&zone), true)] {
+        let files = Files::new();
+        let state = files.directory("state");
+        let web = ListServer::with("/ads", page);
+        let settings = Settings::new().list(&web.url("/ads")).state(&state);
+        let Some(lab) = start(settings.launch()) else {
+            return;
+        };
+        let server = &lab.server;
+        wait_blocked(server, CANARY);
+        let blocked = || read_metric(server, metric::BLOCKED, "").unwrap();
+        let before = blocked();
+        for (name, kind, exists) in [
+            ("nsec.test.", RecordType::DNSKEY, true),
+            ("nsec.test.", RecordType::DS, true),
+            // Proof that there is none.
+            ("www.nsec.test.", RecordType::DS, false),
+        ] {
+            let reply = server.send_udp(&common::dnssec_question(name, kind));
+            assert!(!is_blocked(&reply), "{name} {kind}:\n{reply}");
+            assert!(reply.metadata.authentic_data, "{name} {kind}:\n{reply}");
+            let found = reply.answers.iter().any(|r| r.record_type() == kind);
+            assert_eq!(found, exists, "{name} {kind}:\n{reply}");
+        }
+        assert_eq!(blocked().to_bits(), before.to_bits());
+        check_blocked(server, "nsec.test.", A);
+        if below {
+            check_blocked(server, "www.nsec.test.", A);
+        } else {
+            check_resolves(server, "www.nsec.test.", "192.0.2.1");
+        }
+        eventually("the log has the keys and the blocked query", || {
+            let rows = read_log(&state)?;
+            for (kind, blocked) in [("dnskey", false), ("ds", false), ("a", true)] {
+                let row = rows
+                    .iter()
+                    .find(|row| row.name == "nsec.test" && row.kind == kind)
+                    .ok_or(format!("no {kind} in {rows:#?}"))?;
+                let is_blocked = row.outcome == outcome::BLOCKED;
+                if (is_blocked, row.list.is_some()) != (blocked, blocked) {
+                    return Err(format!("{row:?}"));
+                }
+            }
+            Ok(())
+        });
     }
 }
 

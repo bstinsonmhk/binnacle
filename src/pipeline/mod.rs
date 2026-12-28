@@ -417,6 +417,22 @@ mod tests {
         assert_eq!(pipeline.answers.stats().misses, 0);
     }
 
+    /// Counted and logged like a query for a name on no list.
+    #[tokio::test]
+    async fn keys_of_a_blocked_name_are_an_ordinary_answer() {
+        let resolver = Once::new(reply(DnssecStatus::Secure));
+        let pipeline = blocking(resolver, &[]);
+        for outcome in [Outcome::Answered, Outcome::Cached] {
+            let mut context = context(false);
+            context.question.record_type = RecordType::DNSKEY;
+            let (reply, record) = pipeline.run(context).await;
+            assert_eq!(reply.dnssec, DnssecStatus::Secure);
+            assert_eq!(reply.extended_error, None);
+            assert_eq!(record.outcome, outcome);
+            assert_eq!((record.list, record.allow), (None, None));
+        }
+    }
+
     #[tokio::test]
     async fn an_allow_only_passes_the_name_on_to_the_cache_and_the_resolver() {
         let resolver = Once::new(reply(DnssecStatus::Secure));

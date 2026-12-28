@@ -119,8 +119,22 @@ impl Blocklist {
     }
 }
 
+/// Whether queries of this type are answered even if the name is blocked.
+///
+/// A client that validates needs the keys of a zone, and the hash of them in the
+/// zone above, for every name in the zone. If a hosts file lists `example.com`,
+/// `www.example.com` must keep working. Neither record leads to a server.
+fn is_part_of_the_chain_of_trust(record_type: RecordType) -> bool {
+    matches!(record_type, RecordType::DS | RecordType::DNSKEY)
+}
+
 impl Filter for Blocklist {
     fn check(&self, context: &mut QueryContext) -> Option<Reply> {
+        // Before the lists are asked, so that the query is recorded as an ordinary
+        // one and not as if a list had had a say in it.
+        if is_part_of_the_chain_of_trust(context.question.record_type) {
+            return None;
+        }
         let matching = self.lists.as_ref()?.matching(&context.question.name);
         if matching.is_empty() {
             return None;
@@ -153,7 +167,16 @@ mod tests {
         record_type: RecordType,
     ) -> (Option<Reply>, QueryContext) {
         let lists = Blocklists::with_content(&[(URL, "ads.test\n")]);
-        let stage = Blocklist::new(Arc::new(lists), BlockedAnswer { form, ttl: 2 });
+        ask_lists(&Arc::new(lists), form, name, record_type)
+    }
+
+    fn ask_lists(
+        lists: &Arc<Blocklists>,
+        form: BlockedForm,
+        name: &str,
+        record_type: RecordType,
+    ) -> (Option<Reply>, QueryContext) {
+        let stage = Blocklist::new(Arc::clone(lists), BlockedAnswer { form, ttl: 2 });
         let mut context = QueryContext::new(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             Transport::Udp,
@@ -174,7 +197,11 @@ mod tests {
             RecordType::AAAA,
             RecordType::HTTPS,
             RecordType::TXT,
-            RecordType::DS,
+            // Also about DNSSEC, but nobody needs to ask for these.
+            RecordType::RRSIG,
+            RecordType::NSEC,
+            RecordType::CDS,
+            RecordType::CDNSKEY,
             RecordType::Unknown(4711),
         ] {
             let (reply, context) = ask(BlockedForm::NullAddress, "www.ads.test.", record_type);
@@ -201,6 +228,27 @@ mod tests {
             for record in reply.answers.iter().chain(&reply.authorities) {
                 assert_eq!(record.ttl, 2);
                 assert_eq!(record.name, "www.ads.test.".parse().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn the_chain_of_trust_passes_whatever_the_format() {
+        for format in ["auto", "hosts", "domains"] {
+            let source = format!("{format}={URL}");
+            let lists = Blocklists::with_content(&[(&source, "0.0.0.0 ads.test\n")]);
+            let lists = Arc::new(lists);
+            for form in [BlockedForm::NullAddress, BlockedForm::NxDomain] {
+                for name in ["ads.test.", "www.ads.test."] {
+                    for record_type in [RecordType::DS, RecordType::DNSKEY] {
+                        let (reply, context) = ask_lists(&lists, form, name, record_type);
+                        assert!(reply.is_none(), "{format} {name} {record_type}");
+                        assert_eq!(context.policy, super::super::PolicyMatch::default());
+                    }
+                }
+                // The control.
+                let (reply, _) = ask_lists(&lists, form, "ads.test.", RecordType::A);
+                assert!(reply.is_some(), "{format}");
             }
         }
     }

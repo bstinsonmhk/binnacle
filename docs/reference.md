@@ -67,7 +67,9 @@ Without a prefix, the kind of most lines decides. Lines that make no sense are s
 
 **The answer for a blocked name** is `0.0.0.0` for A, `::` for AAAA and "no such record" for other types, or NXDOMAIN for all if you choose that. It carries the extended error 15 (Blocked). It is never marked as validated (AD) or authoritative (AA), and the CD bit makes no difference.
 
-A device or forwarder that validates DNSSEC itself rejects these answers if the zone is signed. The name stays blocked. But if a hosts file lists the top of a signed zone, such as `example.com`, such a client cannot check `www.example.com` either, because the keys of the zone are blocked too. Allow the name if that hurts.
+**DS and DNSKEY queries are not blocked,** whatever the list and its format. They get the real answer, because a device or forwarder that validates DNSSEC itself needs the keys of `example.com` to check `www.example.com`, even if a hosts file lists `example.com` alone. Metrics, the query log and events treat them like queries for a name on no list. So such a query can still reach the name servers of a blocked domain.
+
+A device or forwarder that validates DNSSEC itself rejects these answers if the zone is signed. The name stays blocked.
 
 **Downloads:**
 
