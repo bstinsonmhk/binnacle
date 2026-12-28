@@ -145,6 +145,7 @@ dependencies = [
  "futures-util",
  "hickory-proto",
  "hickory-resolver",
+ "http-body",
  "http-body-util",
  "hyper-rustls",
  "hyper-util",

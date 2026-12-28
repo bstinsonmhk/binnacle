@@ -15,7 +15,7 @@ What the binary accepts, limits and reports today. For how to use it, start with
 | `--block-response FORM` | `null` (default) or `nxdomain` |
 | `--block-ttl SECONDS` | How long clients may keep the answer for a blocked name. Default: 2 |
 | `--blocklist-refresh TIME` | Time between downloads, such as `90s`, `30m`, `24h` or `7d`. Default: `24h` |
-| `--blocklist-timeout TIME` | Longest time for one download. Default: `5m` |
+| `--blocklist-timeout TIME` | Longest time for one download, without waiting for other lists. Default: `5m` |
 | `--blocklist-max-bytes N` | Largest list to accept. Default: 67,108,864 (64 MiB) |
 | `--blocklist-max-names N` | Most names to accept in one list. Default: 2,000,000 |
 | `--blocklist-min-percent N` | Refuse a new version with less than this share of the names in use. 0 accepts any. Default: 50 |
@@ -61,7 +61,7 @@ binnacle-dns --state-dir /var/lib/binnacle \
 | Hosts file | `0.0.0.0 ads.example.com` | that name only | `hosts=URL` |
 | List of domains | `ads.example.com` or `*.ads.example.com` | that name and everything under it | `domains=URL` |
 
-Without a prefix, the kind of most lines decides. Lines that make no sense are skipped and counted. So are single words such as `com`, hosts entries with a real address, and rules in the syntax of browser ad blockers (`||ads.example.com^`).
+Without a prefix, the kind of most lines decides. Lines that make no sense are skipped and counted. So are single words such as `com` or `*.com`, so that one line cannot block a whole top-level domain, hosts entries with a real address, and rules in the syntax of browser ad blockers (`||ads.example.com^`).
 
 **An allow always wins**, whatever the lists say. It is exact unless it begins with `*.`.
 
@@ -71,15 +71,23 @@ A device or forwarder that validates DNSSEC itself rejects these answers if the 
 
 **Downloads:**
 
-- Lists are fetched at the start and then on schedule, varied by up to a tenth. Two at a time.
+- Lists are fetched at the start and then on schedule, varied by up to a tenth. All of them are asked at once, but only two at a time are taken into memory. The rest wait, and that does not count towards `--blocklist-timeout`.
+- A server has 30 seconds to respond and 30 more to begin with the list. From then on, at least 160 KiB have to arrive every 10 seconds until the list is complete. Otherwise the download has failed.
 - If a download fails, the last good copy stays in use, and the next attempt follows after 10 seconds, then 20, up to an hour. If the content is refused (too large, too small, no names), the next attempt is at the usual time.
 - With a state directory, the copy survives a restart and is loaded before the first query is answered. Without one, or before the first download, the log warns that the names of the list are not blocked.
 - If a list really has shrunk by half, restart once with `--blocklist-min-percent 0`.
 - List servers are looked up with Binnacle's own resolver, past the blocklists. Their certificates are checked against Mozilla's list, which is built in.
 - Private and other special addresses are refused unless `--allow-blocklist-net` names them. Redirects from a public server to a private one, and from `https` to `http`, are never followed. At most five redirects are.
-- A URL shows up in logs and metrics. Do not use one that contains a secret.
 
-The files are in `blocklists` below the state directory. A file for a list that you no longer use stays there and can be deleted.
+**The label of a list** stands for its URL in logs, metrics, the query log and events, because a URL can contain a token. It is the server and the first 8 digits of a SHA-256 hash of the rest, such as `https://raw.githubusercontent.com#cd5109f9`. At the start, the log says which label belongs to the first list, the second and so on. To compute one:
+
+```sh
+printf %s '/StevenBlack/hosts/master/hosts' | sha256sum | cut -c1-8
+```
+
+Include the query (`?...`) if there is one. The server's name is not hidden. The full URL is in the saved copies, so protect the state directory, and anyone who can list processes sees the flags.
+
+The saved copies are in `blocklists` below the state directory. A file for a list that you no longer use stays there and can be deleted.
 
 **Memory:** a name takes its own length plus about 8 bytes, and nothing is shared between lists. Real lists come to about 28 bytes a name, so a million names take about 28 MB. During a refresh, the old names, the new names and the downloaded text are in memory together.
 
@@ -139,7 +147,7 @@ sqlite3 -readonly query-log.sqlite3 \
 | `name`, `type` | What was asked. Odd bytes in names are escaped as `\DDD`. |
 | `rcode` | `NOERROR`, `NXDOMAIN`, `SERVFAIL`, ... |
 | `outcome` | `answered`, `blocked`, `allowed` (an allow rule matched, then answered; `cache` says from where), `cached`, `failed` |
-| `list`, `allow` | URL of the first blocklist that has the name, and the allow rule that matched, or NULL. An allowed name can have both, so look at `outcome` to see what was blocked. |
+| `list`, `allow` | [Label](#blocking) of the first blocklist that has the name, and the allow rule that matched, or NULL. An allowed name can have both, so look at `outcome` to see what was blocked. |
 | `cache` | `hit`, `stale`, `miss`, `remembered_failure`, or NULL if the cache was not asked |
 | `dnssec` | `secure`, `insecure`, `bogus`, `unchecked` |
 | `total_ms`, `upstream_ms` | Time to answer, and the part spent resolving |
@@ -226,7 +234,7 @@ Every DNS request that is read is counted once: in `binnacle_queries_total` if i
 | `binnacle_upstream_timeouts_total` | counter | |
 | `binnacle_upstream_refusals_total` | counter | |
 | `binnacle_upstream_servers_skipped_total` | counter | |
-| `binnacle_blocked_queries_total` | counter | `list`: the URL of the first list that has the name |
+| `binnacle_blocked_queries_total` | counter | `list`: the [label](#blocking) of the first list that has the name |
 | `binnacle_allowed_queries_total` | counter | |
 | `binnacle_blocklist_names`, `binnacle_blocklist_bytes` | gauge | `list` |
 | `binnacle_blocklist_rejected_entries` | gauge | `list` |

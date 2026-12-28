@@ -23,6 +23,7 @@ use std::{
 
 use binnacle_dns::{
     app::LISTENING,
+    block::Source,
     pipeline::Outcome,
     querylog::{FILE_NAME, LogReader, NameFilter, Search},
 };
@@ -282,6 +283,7 @@ fn the_log_says_which_list_blocked_a_name() {
         let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n", body.len());
         write!(stream.get_mut(), "{head}Connection: close\r\n\r\n{body}").unwrap();
     });
+    let label = list.parse::<Source>().unwrap().label();
     let state = directory.join("state");
     let mut server = Server::start(
         &directory,
@@ -294,7 +296,10 @@ fn the_log_says_which_list_blocked_a_name() {
             "--allow-blocklist-net=127.0.0.0/8",
         ],
     );
-    server.wait_for(&format!("binnacle_blocklist_names{{list=\"{list}\"}}"), 2.0);
+    server.wait_for(
+        &format!("binnacle_blocklist_names{{list=\"{label}\"}}"),
+        2.0,
+    );
     assert_eq!(
         server.response_code("x.ads.example.com."),
         ResponseCode::NoError
@@ -310,11 +315,11 @@ fn the_log_says_which_list_blocked_a_name() {
         panic!("{page:?}")
     };
     assert_eq!(blocked.outcome, Outcome::Blocked);
-    assert_eq!(blocked.list.as_deref(), Some(&*list));
+    assert_eq!(blocked.list.as_deref(), Some(&*label));
     assert_eq!((&blocked.allow, blocked.cache), (&None, None));
     // An allowed name whose lookup failed has failed, but the rule is there.
     assert_eq!(allowed.outcome, Outcome::Failed);
-    assert_eq!(allowed.list.as_deref(), Some(&*list));
+    assert_eq!(allowed.list.as_deref(), Some(&*label));
     assert_eq!(allowed.allow.as_deref(), Some("fine.example.com"));
 }
 

@@ -206,6 +206,10 @@ async fn load_blocklists(config: &Config) -> Result<(Arc<Blocklists>, Refresher)
              nothing is blocked until they are downloaded again"
         );
     }
+    // The label hides most of the URL, so say which list it belongs to.
+    for (number, source) in (1..).zip(&blocking.sources) {
+        tracing::info!(number, list = source.label(), "using a blocklist");
+    }
     let lists = Arc::new(Blocklists::new(blocking.sources.clone()));
     let mut refresher = Refresher::new(
         Arc::clone(&lists),

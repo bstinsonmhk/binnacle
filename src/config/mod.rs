@@ -366,6 +366,10 @@ where
                 blocking.fetch.allow_http = true;
             }
             _ if blocking.flag(&flag, &mut value)? => {}
+            // Perhaps the address of a list, which may contain a secret.
+            _ if flag.contains("://") => {
+                return Err(ConfigError::UnknownArgument("a URL".to_owned()));
+            }
             _ => return Err(ConfigError::UnknownArgument(flag)),
         }
     }

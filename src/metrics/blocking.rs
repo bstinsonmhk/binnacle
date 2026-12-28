@@ -11,7 +11,7 @@
 //! | `binnacle_blocklist_fetches_total` | counter | `list`, `result` |
 //! | `binnacle_blocklist_last_fetch_success` | gauge | `list` |
 //!
-//! `list` is the URL of a list, so there are as many values as the operator
+//! `list` is the [label](crate::block::Source::label) of a list, so there are as many values as the operator
 //! configured. Nothing that a list or a client says becomes a label.
 
 use std::sync::{Arc, atomic::Ordering::Relaxed};
@@ -183,13 +183,13 @@ mod tests {
         pipeline::{Allowlist, BlockedAnswer, Blocklist, Pipeline, QueryContext, Transport},
     };
 
-    const LIST: &str = "https://lists.example/ads";
-    const EMPTY: &str = "https://lists.example/empty";
+    const URL: &str = "https://lists.example/ads?token=s3cret";
+    const LIST: &str = "https://lists.example#2c829937";
 
     #[tokio::test]
     async fn blocking_shows_in_the_metrics() {
         let answers = CachingResolver::new(Arc::new(crate::resolve::Unimplemented));
-        let lists = Arc::new(Blocklists::with_content(&[(LIST, "ads.test\n<junk>\n")]));
+        let lists = Arc::new(Blocklists::with_content(&[(URL, "ads.test\n<junk>\n")]));
         let metrics = Metrics::new(answers.clone()).with_blocklists(Arc::clone(&lists));
         let shows = |line: &str| {
             let text = metrics.render().unwrap();
@@ -254,10 +254,10 @@ mod tests {
     #[test]
     fn a_list_without_a_copy_shows_no_names_and_no_age() {
         let answers = CachingResolver::new(Arc::new(crate::resolve::Unimplemented));
-        let lists = Blocklists::new(vec![EMPTY.parse().unwrap()]);
+        let lists = Blocklists::new(vec![URL.parse().unwrap()]);
         let metrics = Metrics::new(answers).with_blocklists(Arc::new(lists));
         let text = metrics.render().unwrap();
-        assert!(text.contains(&format!(r#"binnacle_blocklist_names{{list="{EMPTY}"}} 0"#)));
+        assert!(text.contains(&format!(r#"binnacle_blocklist_names{{list="{LIST}"}} 0"#)));
         assert!(!text.contains("binnacle_blocklist_age_seconds{"), "{text}");
     }
 }

@@ -69,6 +69,8 @@ rusqlite = { version = "0.44", default-features = false, features = ["bundled"] 
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 # The other end of the same tests.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# A list that arrives as slowly as a test wants.
+http-body = "1"
 # Signs the fake zones in src/resolve/fake.rs; Hickory takes its timestamps.
 time = "0.3"
 # test-util lets the cache tests reach a deadline without waiting for it. The fake

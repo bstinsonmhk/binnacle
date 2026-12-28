@@ -10,6 +10,9 @@
 //! - **Weaken the connection.** HTTPS stays HTTPS after a redirect.
 //! - **Exhaust us.** Size, time, silence and the number of redirects are limited.
 //!   We ask for no compression and refuse it, so nothing can expand.
+//! - **Hold up other lists.** Only two lists are in memory at a time. A
+//!   server gets one of these places when its list begins to arrive, not before,
+//!   and loses it if the rest comes too slowly.
 
 use std::{
     error::Error,
@@ -36,7 +39,11 @@ use hyper_util::{
 };
 use ipnet::IpNet;
 use rustls::{ClientConfig, RootCertStore};
-use tokio::{net::TcpStream, time::timeout};
+use tokio::{
+    net::TcpStream,
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::{timeout, timeout_at},
+};
 use tower_service::Service;
 use url::{Host, Url};
 
@@ -55,8 +62,21 @@ const MAX_ADDRESSES: usize = 6;
 /// How long one address may take to accept a connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long a server may be silent, before its response or in the middle of it.
+/// How long a server may be silent before its response, and again before the list
+/// in it.
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How many lists may be in memory as text at the same time. Each can be as large
+/// as the largest list allowed.
+const BODIES: usize = 2;
+
+/// How often to check that a list still arrives at a useful speed.
+const PROGRESS_WINDOW: Duration = Duration::from_secs(10);
+
+/// How many bytes have to arrive in each [`PROGRESS_WINDOW`]: 16 KiB per second,
+/// which a very slow line still manages for two lists at once. Whoever sends less
+/// is keeping others from being downloaded.
+const MIN_PROGRESS: usize = 160 * 1024;
 
 /// The longest validator to keep and send back.
 const MAX_VALIDATOR: usize = 1024;
@@ -68,7 +88,8 @@ const USER_AGENT: &str = concat!("binnacle-dns/", env!("CARGO_PKG_VERSION"));
 pub struct FetchPolicy {
     /// The largest list, in bytes.
     pub max_bytes: usize,
-    /// The longest time for one download, redirects included.
+    /// The longest time for one download, redirects included. Waiting for other
+    /// lists to get out of memory does not count.
     pub timeout: Duration,
     /// Whether unencrypted `http://` is acceptable.
     pub allow_http: bool,
@@ -99,6 +120,8 @@ pub enum Fetched {
         bytes: Vec<u8>,
         /// To send with the next request.
         validators: Validators,
+        /// The right to have the content in memory. Keep it for as long as that.
+        place: OwnedSemaphorePermit,
     },
 }
 
@@ -111,6 +134,9 @@ pub enum FetchError {
     /// The server stopped talking.
     #[error("{0} was silent for {SILENCE_TIMEOUT:?}")]
     Silent(String),
+    /// The list arrived too slowly.
+    #[error("{0} sent less than {MIN_PROGRESS} bytes in {PROGRESS_WINDOW:?}")]
+    TooSlow(String),
     /// The name of a server has no address, or the lookup failed.
     #[error("cannot look up {host}: {reason}")]
     Lookup {
@@ -190,12 +216,24 @@ pub struct Fetcher {
     /// list can cut off neither itself nor the others.
     answers: CachingResolver,
     tls: ClientConfig,
+    /// The places for lists in memory, [`BODIES`] of them.
+    places: Arc<Semaphore>,
 }
 
 /// The result of asking one server.
-enum Step {
-    Done(Fetched),
+enum Step<B> {
+    NotModified,
+    /// The list begins to arrive.
+    Begun(Begun<B>),
     Redirect(Url),
+}
+
+/// A response with a list, of which only the first piece has been read.
+struct Begun<B> {
+    host: String,
+    first: Option<Bytes>,
+    rest: B,
+    validators: Validators,
 }
 
 /// What earlier servers in a chain of redirects were like.
@@ -233,6 +271,7 @@ impl Fetcher {
             policy,
             answers,
             tls,
+            places: Arc::new(Semaphore::new(BODIES)),
         })
     }
 
@@ -244,20 +283,43 @@ impl Fetcher {
         known: Option<&Validators>,
     ) -> Result<Fetched, FetchError> {
         let limit = self.policy.timeout;
-        timeout(limit, self.follow(url.clone(), known))
+        let late = |_| FetchError::Deadline(limit);
+        let start = Instant::now();
+        let begun = timeout(limit, self.follow(url.clone(), known))
             .await
-            .map_err(|_| FetchError::Deadline(limit))?
+            .map_err(late)??;
+        let Some(begun) = begun else {
+            return Ok(Fetched::NotModified);
+        };
+        let left = limit.saturating_sub(start.elapsed());
+        // It is not this server's fault if others take long. The wait ends, because
+        // each of them has a deadline too.
+        let place = Arc::clone(&self.places)
+            .acquire_owned()
+            .await
+            .map_err(|_| FetchError::Deadline(limit))?;
+        let validators = begun.validators.clone();
+        let bytes = timeout(left, self.read(begun)).await.map_err(late)??;
+        Ok(Fetched::Body {
+            bytes,
+            validators,
+            place,
+        })
     }
 
+    /// Follows redirects until a list begins to arrive. `None` if the list has not
+    /// changed.
     async fn follow(
         &self,
         mut url: Url,
         known: Option<&Validators>,
-    ) -> Result<Fetched, FetchError> {
+    ) -> Result<Option<Begun<impl HttpBody<Data = Bytes, Error: Error> + Unpin + use<>>>, FetchError>
+    {
         let mut trail = Trail::default();
         for _ in 0..=MAX_REDIRECTS {
             match self.ask(&url, known, &mut trail).await? {
-                Step::Done(fetched) => return Ok(fetched),
+                Step::NotModified => return Ok(None),
+                Step::Begun(begun) => return Ok(Some(begun)),
                 Step::Redirect(target) => url = target,
             }
         }
@@ -270,7 +332,7 @@ impl Fetcher {
         url: &Url,
         known: Option<&Validators>,
         trail: &mut Trail,
-    ) -> Result<Step, FetchError> {
+    ) -> Result<Step<impl HttpBody<Data = Bytes, Error: Error> + Unpin + use<>>, FetchError> {
         let host = url.host_str().unwrap_or_default().to_owned();
         match url.scheme() {
             "https" => trail.encrypted = true,
@@ -299,7 +361,7 @@ impl Fetcher {
             StatusCode::OK => {}
             // Only if we asked. Otherwise there is nothing it could refer to.
             StatusCode::NOT_MODIFIED if known.is_some() => {
-                return Ok(Step::Done(Fetched::NotModified));
+                return Ok(Step::NotModified);
             }
             StatusCode::MOVED_PERMANENTLY
             | StatusCode::FOUND
@@ -325,35 +387,57 @@ impl Fetcher {
             etag: validator(&response, header::ETAG),
             last_modified: validator(&response, header::LAST_MODIFIED),
         };
-        let bytes = self.read(response.into_body(), &host).await?;
-        Ok(Step::Done(Fetched::Body { bytes, validators }))
+        let mut rest = response.into_body();
+        // What the server announces, so that it is refused before it is sent.
+        if rest.size_hint().lower() > self.policy.max_bytes as u64 {
+            return Err(FetchError::TooLarge(self.policy.max_bytes));
+        }
+        // Until there is something to read, nothing needs memory.
+        let first = timeout(SILENCE_TIMEOUT, next(&mut rest, &host))
+            .await
+            .map_err(|_| FetchError::Silent(host.clone()))??;
+        Ok(Step::Begun(Begun {
+            host,
+            first,
+            rest,
+            validators,
+        }))
     }
 
-    /// Reads a response, up to the limit.
-    async fn read<B>(&self, mut body: B, host: &str) -> Result<Vec<u8>, FetchError>
+    /// Reads the rest of a list, up to the limit and not too slowly.
+    async fn read<B>(&self, begun: Begun<B>) -> Result<Vec<u8>, FetchError>
     where
         B: HttpBody<Data = Bytes, Error: Error> + Unpin,
     {
+        let Begun {
+            host,
+            first,
+            mut rest,
+            ..
+        } = begun;
         let max_bytes = self.policy.max_bytes;
-        // What the server announces, so that it is refused before it is sent.
-        if body.size_hint().lower() > max_bytes as u64 {
-            return Err(FetchError::TooLarge(max_bytes));
-        }
         let mut bytes = Vec::new();
-        while let Some(frame) = timeout(SILENCE_TIMEOUT, body.frame())
-            .await
-            .map_err(|_| FetchError::Silent(host.to_owned()))?
-        {
-            let frame = frame.map_err(|error| FetchError::Protocol {
-                host: host.to_owned(),
-                reason: explain(&error),
-            })?;
-            if let Ok(data) = frame.into_data() {
-                if bytes.len() + data.len() > max_bytes {
-                    return Err(FetchError::TooLarge(max_bytes));
-                }
-                bytes.extend_from_slice(&data);
+        let mut piece = first;
+        let mut check = tokio::time::Instant::now() + PROGRESS_WINDOW;
+        let mut enough = MIN_PROGRESS;
+        while let Some(data) = piece {
+            if bytes.len() + data.len() > max_bytes {
+                return Err(FetchError::TooLarge(max_bytes));
             }
+            bytes.extend_from_slice(&data);
+            piece = loop {
+                // Also when pieces come so fast that the timeout never strikes.
+                if tokio::time::Instant::now() >= check {
+                    if bytes.len() < enough {
+                        return Err(FetchError::TooSlow(host));
+                    }
+                    check = tokio::time::Instant::now() + PROGRESS_WINDOW;
+                    enough = bytes.len() + MIN_PROGRESS;
+                }
+                if let Ok(piece) = timeout_at(check, next(&mut rest, &host)).await {
+                    break piece?;
+                }
+            };
         }
         Ok(bytes)
     }
@@ -449,6 +533,25 @@ impl Fetcher {
     }
 }
 
+/// The next piece of a response, or `None` at its end. Loses nothing if it is
+/// dropped while it waits.
+async fn next<B>(body: &mut B, host: &str) -> Result<Option<Bytes>, FetchError>
+where
+    B: HttpBody<Data = Bytes, Error: Error> + Unpin,
+{
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|error| FetchError::Protocol {
+            host: host.to_owned(),
+            reason: explain(&error),
+        })?;
+        // The other kind is trailers.
+        if let Ok(data) = frame.into_data() {
+            return Ok(Some(data));
+        }
+    }
+    Ok(None)
+}
+
 fn request(url: &Url, known: Option<&Validators>) -> Option<Request<Empty<Bytes>>> {
     let mut url = url.clone();
     url.set_fragment(None);
@@ -469,7 +572,7 @@ fn request(url: &Url, known: Option<&Validators>) -> Option<Request<Empty<Bytes>
     request.body(Empty::new()).ok()
 }
 
-fn redirect<B>(from: &Url, response: &Response<B>) -> Result<Step, FetchError> {
+fn redirect<B>(from: &Url, response: &Response<B>) -> Result<Step<B>, FetchError> {
     let target = response
         .headers()
         .get(header::LOCATION)
@@ -481,7 +584,7 @@ fn redirect<B>(from: &Url, response: &Response<B>) -> Result<Step, FetchError> {
 }
 
 /// Whether a list can be fetched from such a URL at all. A user name or password
-/// is refused, because the URL shows up in logs and metrics.
+/// is refused: we would not send it, and the host shows up in logs and metrics.
 pub fn is_usable(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
         && url.has_host()

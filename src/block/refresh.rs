@@ -8,7 +8,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use tokio::{sync::Semaphore, task::JoinSet};
+use tokio::{sync::OwnedSemaphorePermit, task::JoinSet};
 
 use super::{
     Blocklists, FetchResult, Fetcher, List,
@@ -16,10 +16,6 @@ use super::{
     parse::{ParseError, Parsed, parse},
     saved::SavedCopies,
 };
-
-/// How many lists to download at the same time. Each can take as much memory as
-/// the largest list allowed, and a slow server must not hold up all others.
-const DOWNLOADS: usize = 2;
 
 /// How long to wait after a first failure. Doubles each time, up to
 /// [`LONGEST_RETRY`]. Short, because at the start the network may be a moment
@@ -103,20 +99,20 @@ impl Refresher {
     /// computes, so it must not run on a thread that serves queries.
     pub fn load_saved(&mut self) {
         for (list, known) in self.lists.lists.iter().zip(&mut self.known) {
-            let url = &*list.id;
+            let id = &*list.id;
             let copy = match self
                 .saved
                 .as_ref()
-                .map(|saved| saved.load(url, self.max_bytes))
+                .map(|saved| saved.load(list.source.url.as_str(), self.max_bytes))
             {
                 Some(Ok(Some(copy))) => copy,
                 Some(Err(error)) => {
-                    tracing::warn!(list = url, %error, "cannot use the saved copy of a blocklist");
-                    warn_not_blocking(url);
+                    tracing::warn!(list = id, %error, "cannot use the saved copy of a blocklist");
+                    warn_not_blocking(id);
                     continue;
                 }
                 Some(Ok(None)) | None => {
-                    warn_not_blocking(url);
+                    warn_not_blocking(id);
                     continue;
                 }
             };
@@ -130,7 +126,7 @@ impl Refresher {
                 Ok(parsed) => {
                     let age = copy.confirmed.elapsed().unwrap_or_default();
                     tracing::info!(
-                        list = url,
+                        list = id,
                         names = parsed.names.len(),
                         age_hours = age.as_secs() / 3600,
                         "loaded the saved copy of a blocklist"
@@ -139,8 +135,8 @@ impl Refresher {
                     *known = Some(copy.validators);
                 }
                 Err(error) => {
-                    tracing::warn!(list = url, %error, "cannot use the saved copy of a blocklist");
-                    warn_not_blocking(url);
+                    tracing::warn!(list = id, %error, "cannot use the saved copy of a blocklist");
+                    warn_not_blocking(id);
                 }
             }
         }
@@ -154,7 +150,6 @@ impl Refresher {
             policy: self.policy,
             saved: self.saved,
             fetcher,
-            downloads: Semaphore::new(DOWNLOADS),
         });
         let mut tasks = JoinSet::new();
         for (index, known) in self.known.into_iter().enumerate() {
@@ -165,9 +160,9 @@ impl Refresher {
     }
 }
 
-fn warn_not_blocking(url: &str) {
+fn warn_not_blocking(id: &str) {
     tracing::warn!(
-        list = url,
+        list = id,
         "there is no copy of this blocklist yet; its names are not blocked until it is downloaded"
     );
 }
@@ -178,7 +173,6 @@ struct Shared {
     policy: RefreshPolicy,
     saved: Option<SavedCopies>,
     fetcher: Fetcher,
-    downloads: Semaphore,
 }
 
 impl Shared {
@@ -188,11 +182,7 @@ impl Shared {
         };
         let mut failures = 0;
         loop {
-            let result = {
-                // Never closed, so this always succeeds.
-                let _turn = self.downloads.acquire().await;
-                self.refresh(index, list, &mut known).await
-            };
+            let result = self.refresh(index, list, &mut known).await;
             let wait = match &result {
                 Ok(_) => self.policy.every,
                 Err(error) => match error.result() {
@@ -225,11 +215,11 @@ impl Shared {
         known: &mut Option<Validators>,
     ) -> Result<FetchResult, RefreshError> {
         let fetched = self.fetcher.fetch(&list.source.url, known.as_ref()).await?;
-        let (bytes, validators) = match fetched {
+        let (bytes, validators, place) = match fetched {
             Fetched::NotModified => {
                 list.confirm(SystemTime::now());
                 self.blocking(index, |list, saved| {
-                    if let Some(Err(error)) = saved.map(|saved| saved.confirm(&list.id)) {
+                    if let Some(Err(error)) = saved.map(|saved| saved.confirm(list.source.url.as_str())) {
                         tracing::warn!(list = &*list.id, %error, "cannot note the age of a blocklist");
                     }
                 })
@@ -237,9 +227,13 @@ impl Shared {
                 tracing::debug!(list = &*list.id, "a blocklist has not changed");
                 return Ok(FetchResult::NotModified);
             }
-            Fetched::Body { bytes, validators } => (bytes, validators),
+            Fetched::Body {
+                bytes,
+                validators,
+                place,
+            } => (bytes, validators, place),
         };
-        *known = Some(self.accept(index, bytes, validators).await??);
+        *known = Some(self.accept(index, bytes, validators, place).await??);
         Ok(FetchResult::Updated)
     }
 
@@ -249,9 +243,14 @@ impl Shared {
         index: usize,
         bytes: Vec<u8>,
         validators: Validators,
+        place: OwnedSemaphorePermit,
     ) -> Result<Result<Validators, RefreshError>, RefreshError> {
         let shared = Arc::clone(self);
         self.blocking(index, move |list, saved| {
+            // Until the text is gone, even if nobody waits for this any more.
+            // Declared first and so dropped last.
+            let _place = place;
+            let bytes = bytes;
             let RefreshPolicy {
                 max_names,
                 min_percent,
@@ -267,7 +266,8 @@ impl Shared {
             announce(list, &parsed);
             list.replace(parsed, SystemTime::now());
             // In use already: a full disk should not stop a list from working.
-            if let Some(Err(error)) = saved.map(|saved| saved.save(&list.id, &bytes, &validators)) {
+            let url = list.source.url.as_str();
+            if let Some(Err(error)) = saved.map(|saved| saved.save(url, &bytes, &validators)) {
                 tracing::warn!(
                     list = &*list.id,
                     %error,

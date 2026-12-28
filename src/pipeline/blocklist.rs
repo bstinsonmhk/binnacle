@@ -144,14 +144,15 @@ mod tests {
     use super::*;
     use crate::{dns::DnssecStatus, dns::QueryFlags, pipeline::Transport};
 
-    const LIST: &str = "https://lists.example/ads";
+    const URL: &str = "https://lists.example/ads";
+    const LIST: &str = "https://lists.example#ab4ec394";
 
     fn ask(
         form: BlockedForm,
         name: &str,
         record_type: RecordType,
     ) -> (Option<Reply>, QueryContext) {
-        let lists = Blocklists::with_content(&[(LIST, "ads.test\n")]);
+        let lists = Blocklists::with_content(&[(URL, "ads.test\n")]);
         let stage = Blocklist::new(Arc::new(lists), BlockedAnswer { form, ttl: 2 });
         let mut context = QueryContext::new(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
