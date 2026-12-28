@@ -3,14 +3,14 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
 
 use hickory_proto::{
     dnssec::Proof,
-    op::{Query, ResponseCode},
+    op::{Message, Query, ResponseCode},
     rr::{DNSClass, Name, RData, Record, RecordType, rdata},
 };
 use hickory_resolver::{
@@ -40,6 +40,10 @@ impl Lab {
     async fn new(leaves: impl IntoIterator<Item = Zone>) -> Self {
         let mut zones = vec![Zone::signed("."), Zone::signed("test.")];
         zones.extend(leaves);
+        Self::with_zones(zones).await
+    }
+
+    async fn with_zones(zones: Vec<Zone>) -> Self {
         let internet = Internet::start(zones).await;
         let resolver = HickoryResolver::new(&internet.config()).unwrap();
         Self { internet, resolver }
@@ -117,6 +121,7 @@ async fn valid_names_get_the_right_answer_and_status() {
         ("signed.test.", RecordType::DNSKEY, "Secure NoError 0"),
         ("plain.test.", RecordType::DS, "Secure NoError 0"), // proven absent
         (".", RecordType::NS, "Secure NoError 0"),
+        (".", RecordType::DS, "Secure NoError 0"),
         ("www.plain.test.", A, "Insecure NoError 1"),
         ("www.plain.test.", AAAA, "Insecure NoError 0"),
         ("nope.plain.test.", A, "Insecure NXDomain 0"),
@@ -257,8 +262,8 @@ async fn unproven_denials_are_bogus() {
         ("alias.signed.test.", AAAA),
         ("tonx.signed.test.", A),
     ] {
-        let error = lab.ask(name, record_type).await.unwrap_err();
-        assert_eq!(error, ResolveError::Bogus, "{name}");
+        let reply = lab.ask(name, record_type).await.unwrap();
+        assert_eq!(reply.dnssec, DnssecStatus::Bogus, "{name}");
     }
 }
 
@@ -357,6 +362,191 @@ async fn plain_hickory_still_needs_chase() {
 }
 
 #[tokio::test]
+async fn signatures_can_be_asked_for_but_are_never_secure() {
+    let signed = leaf(Zone::signed("signed.test."));
+    let records = signed.sign(vec![a("www.signed.test.", 1)], None);
+    let lab = Lab::new([signed.with(records[1].clone())]).await;
+    let reply = lab.ask("www.signed.test.", RecordType::RRSIG).await;
+    let reply = reply.unwrap();
+    assert!(types(&reply.answers).contains(&RecordType::RRSIG));
+    assert_eq!(reply.dnssec, DnssecStatus::Insecure);
+}
+
+#[tokio::test]
+async fn names_in_data_keep_their_case_but_not_ours() {
+    for zone in [Zone::signed("mixed.test."), Zone::unsigned("mixed.test.")] {
+        // Parsing a string would make it lowercase.
+        let target = Name::from_ascii("Some.OthEr.mixed.test.").unwrap();
+        let mut odd = cname("odd.mixed.test.", ".");
+        odd.data = RData::CNAME(rdata::CNAME(target));
+        let zone = leaf(zone).with(odd);
+        let lab = Lab::new([zone]).await;
+        for index in 0..8 {
+            // Each is a new question, so that a new random case is sent.
+            let owner = format!("x{index}.wc.mixed.test.");
+            let reply = lab.ask(&owner, RecordType::CNAME).await.unwrap();
+            assert_eq!(reply.answers[0].data.to_string(), "www.mixed.test.");
+            let reply = lab.ask(&format!("nope{index}.mixed.test."), A).await;
+            for record in reply.unwrap().authorities {
+                let text = format!("{} {}", record.name, record.data);
+                let is_soa = record.record_type() == RecordType::SOA;
+                assert!(!is_soa || text == text.to_lowercase(), "{text}");
+            }
+        }
+        let reply = lab.ask("odd.mixed.test.", RecordType::CNAME).await.unwrap();
+        assert_eq!(reply.answers[0].data.to_string(), "Some.OthEr.mixed.test.");
+    }
+}
+
+/// Clients that disabled checking get to see these.
+#[tokio::test]
+async fn bogus_denials_are_kept_and_marked() {
+    let zone = leaf(Zone::signed("signed.test.")).tamper(|query, _, reply| {
+        // The chain of trust stays intact.
+        if !matches!(query.query_type(), RecordType::DNSKEY | RecordType::NS) {
+            reply
+                .authorities
+                .retain(|record| !record.record_type().is_dnssec());
+        }
+    });
+    let lab = Lab::new([zone]).await;
+    for (name, kind, expected, aliases) in [
+        ("nope.signed.test.", A, ResponseCode::NXDomain, 0),
+        ("www.signed.test.", AAAA, ResponseCode::NoError, 0),
+        ("alias.signed.test.", AAAA, ResponseCode::NoError, 1),
+        ("tonx.signed.test.", A, ResponseCode::NXDomain, 1),
+    ] {
+        let reply = lab.ask(name, kind).await;
+        let reply = reply.unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(reply.dnssec, DnssecStatus::Bogus, "{name}");
+        assert_eq!(reply.response_code, expected, "{name}");
+        let kinds = types(&reply.answers);
+        let found = kinds.iter().filter(|kind| **kind == RecordType::CNAME);
+        assert_eq!(found.count(), aliases, "{name}");
+        assert_eq!(types(&reply.authorities)[0], RecordType::SOA, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn records_of_another_class_are_the_servers_fault() {
+    let zone = leaf(Zone::unsigned("plain.test.")).tamper(|query, _, reply| {
+        if hits(query, "www.plain.test.") {
+            reply.answers[0].dns_class = DNSClass::CH;
+        }
+    });
+    let lab = Lab::new([zone]).await;
+    let error = lab.ask("www.plain.test.", A).await.unwrap_err();
+    assert_eq!(error, ResolveError::Upstream(ResponseCode::FormErr));
+}
+
+/// Zones shaped like the ones above 2001:4860:4860::8888. `refuses` lets the last
+/// server refuse questions about names above its zone, although the zone was
+/// delegated to it from further up.
+fn reverse(refuses: bool) -> (Vec<Zone>, String) {
+    let owner = "8.8.8.8.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.6.8.4.0.6.8.4.1.0.0.2.ip6.arpa.";
+    let at = |labels: u8| name(owner).trim_to(labels.into()).to_string();
+    let pointer = RData::PTR(rdata::PTR(name("dns.test.")));
+    let last = Zone::unsigned(&at(14)).with(Record::from_rdata(name(owner), TTL, pointer));
+    let top = last.origin.clone();
+    let middle = Zone::unsigned(&at(10)).tamper(move |query, _, reply| {
+        if refuses && !top.zone_of(query.name()) {
+            reply.answers.clear();
+            reply.authorities.clear();
+            reply.metadata.authoritative = false;
+            reply.metadata.response_code = ResponseCode::Refused;
+        }
+    });
+    let zones = vec![
+        Zone::signed("."),
+        Zone::signed("arpa."),
+        Zone::signed("ip6.arpa."),
+        Zone::signed(&at(8)),
+        middle,
+        last,
+    ];
+    (zones, owner.to_owned())
+}
+
+#[tokio::test]
+async fn ipv6_reverse_names_take_few_questions() {
+    for refuses in [false, true] {
+        let (zones, owner) = reverse(refuses);
+        let lab = Lab::with_zones(zones).await;
+        let reply = lab.ask(&owner, RecordType::PTR).await.unwrap();
+        assert_eq!(types(&reply.answers), [RecordType::PTR]);
+        assert_eq!(reply.dnssec, DnssecStatus::Insecure);
+        let log = lab.internet.take_log();
+        assert!(log.len() <= 40, "{refuses}: {} {log:#?}", log.len());
+        let missing = owner.replacen('8', "9", 1);
+        let reply = lab.ask(&missing, RecordType::PTR).await.unwrap();
+        assert_eq!(reply.response_code, ResponseCode::NXDomain);
+        assert!(lab.internet.take_log().len() <= 20);
+    }
+}
+
+/// How servers of unsigned zones answer questions that only resolvers ask.
+#[derive(Clone, Copy, Debug)]
+enum Habit {
+    Correct,
+    /// Answers for the child zone, which it also has.
+    ChildSide,
+    Refuses,
+    Empty,
+    NxDomain,
+    BareNxDomain,
+}
+
+impl Habit {
+    fn apply(self, child: &str, reply: &mut Message) {
+        if matches!(self, Self::Correct) {
+            return;
+        }
+        reply.answers.clear();
+        reply.authorities.clear();
+        reply.additionals.clear();
+        reply.metadata.response_code = match self {
+            Self::Refuses => ResponseCode::Refused,
+            Self::NxDomain | Self::BareNxDomain => ResponseCode::NXDomain,
+            _ => ResponseCode::NoError,
+        };
+        reply.metadata.authoritative = !matches!(self, Self::Refuses | Self::Empty);
+        if matches!(self, Self::ChildSide | Self::NxDomain) {
+            reply.authorities = Zone::unsigned(child).soa();
+        }
+    }
+}
+
+/// `a.b.sub.plain.test.`, where the server of `plain.test.` also has `sub`.
+#[tokio::test]
+async fn nested_unsigned_zones_are_insecure_whatever_their_servers_say() {
+    use Habit::{BareNxDomain, ChildSide, Correct, Empty, NxDomain, Refuses};
+    let mut failed = Vec::new();
+    for ds in [Correct, ChildSide, Refuses, Empty, NxDomain, BareNxDomain] {
+        for ns in [Correct, Refuses, Empty, NxDomain, BareNxDomain] {
+            let zone = Zone::unsigned("plain.test.").tamper(move |query, _, reply| {
+                if query.query_type() == RecordType::DS && *query.name() == name("sub.plain.test.")
+                {
+                    ds.apply("sub.plain.test.", reply);
+                }
+            });
+            let sub = Zone::unsigned("sub.plain.test.").with(a("a.b.sub.plain.test.", 1));
+            let sub = sub.tamper(move |query, _, reply| match query.query_type() {
+                RecordType::NS => ns.apply("sub.plain.test.", reply),
+                RecordType::DS => ds.apply("sub.plain.test.", reply),
+                _ => {}
+            });
+            let lab = Lab::new([zone, sub]).await;
+            let verdict = lab.verdict("a.b.sub.plain.test.", A).await;
+            let sent = lab.internet.take_log().len();
+            if verdict != "Insecure NoError 1" || sent > 40 {
+                failed.push(format!("DS {ds:?}, NS {ns:?}: {verdict}, {sent} queries"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[tokio::test]
 async fn alias_loops_end() {
     let lab = Lab::new([Zone::signed("signed.test.")
         .with(cname("a.signed.test.", "b.signed.test."))
@@ -391,7 +581,7 @@ fn pad(zone: Zone, records: usize) -> Zone {
     zone.tamper(move |query, _, reply| {
         if hits(query, "www.plain.test.") {
             for index in 0..records {
-                reply.add_additional(a(&format!("x{index}.plain.test."), 9));
+                reply.add_answer(a(&format!("x{index}.plain.test."), 9));
             }
         }
     })
@@ -401,7 +591,7 @@ fn pad(zone: Zone, records: usize) -> Zone {
 async fn one_question_cannot_cause_more_than_the_budget() {
     let lab = Lab::new([padded(400)]).await;
     let verdict = lab.verdict("www.plain.test.", A).await;
-    assert_eq!(verdict, "Insecure NoError 1");
+    assert_eq!(verdict, "LimitExceeded(\"upstream queries\")");
     let sent = lab.internet.take_log().len();
     assert!(sent <= MAX_UPSTREAM_QUERIES as usize, "{sent}");
     assert!(
@@ -449,6 +639,216 @@ async fn a_broken_server_does_not_stop_the_next_one() {
             assert_eq!(verdict, "Secure NoError 1", "{mood:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_lame_server_does_not_stop_the_next_one() {
+    for signed in [true, false] {
+        for _ in 0..4 {
+            let zone = if signed { Zone::signed } else { Zone::unsigned };
+            let lame = Mood::Fails(ResponseCode::NoError);
+            let zone = leaf(zone("lame.test.")).servers(&[lame, Mood::Healthy]);
+            let lab = Lab::new([zone]).await;
+            let verdict = lab.verdict("www.lame.test.", A).await;
+            assert!(verdict.ends_with("ecure NoError 1"), "{verdict}");
+        }
+    }
+    // Nothing but lame servers. An empty reply proves nothing in a signed zone.
+    let lame = [Mood::Fails(ResponseCode::NoError)];
+    let lab = Lab::new([
+        Zone::unsigned("plain.test.").servers(&lame),
+        Zone::signed("signed.test.").servers(&lame),
+    ])
+    .await;
+    let verdict = lab.verdict("www.plain.test.", A).await;
+    assert_eq!(verdict, "Insecure NoError 0");
+    let verdict = lab.verdict("www.signed.test.", A).await;
+    assert_eq!(verdict, "Bogus NoError 0");
+}
+
+#[tokio::test]
+async fn a_closed_port_costs_no_time() {
+    for _ in 0..4 {
+        let zone = leaf(Zone::signed("signed.test.")).servers(&[Mood::Closed, Mood::Healthy]);
+        let lab = Lab::new([zone]).await;
+        let start = Instant::now();
+        assert_eq!(lab.verdict("www.signed.test.", A).await, "Secure NoError 1");
+        let took = start.elapsed();
+        assert!(took < Duration::from_millis(500), "{took:?}");
+    }
+}
+
+#[tokio::test]
+async fn servers_without_edns_are_understood_but_not_trusted() {
+    let lab = Lab::new([
+        leaf(Zone::unsigned("plain.test.")).servers(&[Mood::Old]),
+        leaf(Zone::signed("signed.test.")).servers(&[Mood::Old]),
+    ])
+    .await;
+    let verdict = lab.verdict("www.plain.test.", A).await;
+    assert_eq!(verdict, "Insecure NoError 1");
+    let verdict = lab.verdict("www.signed.test.", A).await;
+    assert!(verdict.starts_with("Bogus"), "{verdict}");
+}
+
+/// Refuses to say anything about name servers.
+fn secretive(zone: Zone) -> Zone {
+    zone.tamper(|query, _, reply| {
+        if query.query_type() == RecordType::NS {
+            reply.metadata.authoritative = false;
+            reply.metadata.response_code = ResponseCode::Refused;
+            reply.answers.clear();
+            reply.authorities.clear();
+            reply.additionals.clear();
+        }
+    })
+}
+
+#[tokio::test]
+async fn refusing_to_list_name_servers_does_no_harm() {
+    let deep = |zone: Zone| {
+        let owner = format!("a.b.{}", zone.origin);
+        secretive(leaf(zone).with(a(&owner, 4)))
+    };
+    let lab = Lab::new([
+        deep(Zone::unsigned("plain.test.")),
+        deep(Zone::signed("signed.test.")),
+    ])
+    .await;
+    for (name, expected) in [
+        ("www.plain.test.", "Insecure NoError 1"),
+        ("a.b.plain.test.", "Insecure NoError 1"),
+        ("nope.plain.test.", "Insecure NXDomain 0"),
+        ("www.signed.test.", "Secure NoError 1"),
+        ("a.b.signed.test.", "Secure NoError 1"),
+        ("nope.signed.test.", "Secure NXDomain 0"),
+    ] {
+        assert_eq!(lab.verdict(name, A).await, expected, "{name}");
+    }
+}
+
+/// Runs `test` with as much stack as Tokio gives its threads by default.
+/// `STACK_KIB` changes that, to find out how much it takes.
+fn on_a_small_stack<F: Future<Output = ()>>(test: impl FnOnce() -> F + Send + 'static) {
+    let size = std::env::var("STACK_KIB").map_or(2_048, |size| size.parse().unwrap());
+    let run = move || {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().build().unwrap();
+        runtime.block_on(test());
+    };
+    let thread = std::thread::Builder::new().stack_size(size * 1024);
+    thread.spawn(run).unwrap().join().unwrap();
+}
+
+/// The parent's denial of a DS record, replaced by the child's own records.
+#[test]
+fn a_denial_of_ds_by_the_child_does_not_go_in_circles() {
+    on_a_small_stack(|| async {
+        let child = leaf(Zone::signed("signed.test."));
+        let proof = [child.nsec(&child.origin), child.soa()].concat();
+        let owner = child.origin.clone();
+        let test = Zone::signed("test.").tamper(move |query, _, reply| {
+            if owner.zone_of(query.name()) {
+                let is_ds = |r: &Record| r.name == owner && r.record_type().is_dnssec();
+                reply.answers.retain(|record| !is_ds(record));
+                reply.authorities.retain(|record| !is_ds(record));
+                if query.query_type() == RecordType::DS {
+                    reply.authorities.clone_from(&proof);
+                }
+            }
+        });
+        let lab = Lab::with_zones(vec![Zone::signed("."), test, child]).await;
+        let verdict = lab.verdict("www.signed.test.", A).await;
+        assert!(!verdict.contains("ecure"), "{verdict}");
+        let sent = lab.internet.take_log().len();
+        assert!(sent < 60, "{sent}");
+    });
+}
+
+/// Every reply about name servers brings up another name to look into.
+#[test]
+fn records_that_lead_sideways_are_not_followed() {
+    on_a_small_stack(|| async {
+        let next = AtomicU32::new(0);
+        let zone = Zone::unsigned("plain.test.").with(a("www.plain.test.", 1));
+        let zone = zone.tamper(move |query, zone, reply| {
+            if query.query_type() == RecordType::NS {
+                let mut soa = zone.soa().remove(0);
+                let index = next.fetch_add(1, Relaxed);
+                soa.name = name(&format!("n{index}.plain.test."));
+                reply.authorities = vec![soa];
+            }
+        });
+        let lab = Lab::new([zone]).await;
+        let verdict = lab.verdict("www.plain.test.", A).await;
+        let sent = lab.internet.take_log().len();
+        assert_eq!(verdict, "Insecure NoError 1", "{sent}");
+        assert!(sent < 60, "{sent}");
+    });
+}
+
+/// `depth` signed zones, one inside the other, and a name in the innermost.
+fn nested(depth: usize) -> (Vec<Zone>, String) {
+    let mut zones = vec![Zone::signed("."), Zone::signed("test.")];
+    let mut origin = "test.".to_owned();
+    for _ in 0..depth {
+        origin.insert_str(0, "x.");
+        zones.push(Zone::signed(&origin).with(a(&format!("www.{origin}"), 1)));
+    }
+    (zones, format!("www.{origin}"))
+}
+
+#[test]
+fn zones_may_be_nested_but_not_without_end() {
+    on_a_small_stack(|| async {
+        for (depth, expected) in [
+            (7, "Secure NoError 1"),
+            (12, "LimitExceeded(\"nested zones\")"),
+        ] {
+            let (zones, name) = nested(depth);
+            let lab = Lab::with_zones(zones).await;
+            assert_eq!(lab.verdict(&name, A).await, expected, "{depth}");
+        }
+    });
+}
+
+/// The name server of each zone is in the next zone, which is no better.
+#[test]
+fn name_servers_in_ever_other_zones_are_given_up_on() {
+    on_a_small_stack(|| async {
+        let zone = Zone::unsigned("plain.test.").tamper(|query, _, reply| {
+            let labels = query.name().iter().rev().nth(2).unwrap_or_default();
+            let label = String::from_utf8_lossy(labels).to_string();
+            let Some(index) = label.strip_prefix('g').and_then(|n| n.parse::<u32>().ok()) else {
+                return;
+            };
+            let server = rdata::NS(name(&format!("ns.g{}.plain.test.", index + 1)));
+            let owner = name(&format!("g{index}.plain.test."));
+            reply.metadata.authoritative = false;
+            reply.metadata.response_code = ResponseCode::NoError;
+            reply.authorities = vec![Record::from_rdata(owner, TTL, RData::NS(server))];
+        });
+        let lab = Lab::new([zone]).await;
+        let error = lab.ask("www.g0.plain.test.", A).await;
+        assert!(error.is_err(), "{error:?}");
+        let sent = lab.internet.take_log().len();
+        assert!(sent > 20, "the attack does not work: {sent}");
+        assert!(sent <= MAX_UPSTREAM_QUERIES as usize, "{sent}");
+    });
+}
+
+#[test]
+fn labels_are_not_zones() {
+    on_a_small_stack(|| async {
+        for (zone, expected) in [
+            (Zone::unsigned("deep.test."), "Insecure NoError 1"),
+            (Zone::signed("deep.test."), "Secure NoError 1"),
+        ] {
+            let long = format!("{}deep.test.", "x.".repeat(40));
+            let lab = Lab::new([zone.with(a(&long, 1))]).await;
+            assert_eq!(lab.verdict(&long, A).await, expected);
+        }
+    });
 }
 
 #[tokio::test]
@@ -560,9 +960,10 @@ async fn ipv6_reverse_names_resolve_within_the_budget() {
     let reply = lab.ask(REVERSE, RecordType::PTR).await.unwrap();
     assert_eq!(reply.dnssec, DnssecStatus::Secure);
     assert_eq!(types(&reply.answers), [RecordType::PTR, RecordType::RRSIG]);
-    assert_eq!(lab.internet.take_log().len(), 44);
+    // One per label and zone would be 44.
+    let sent = lab.internet.take_log().len();
+    assert!(sent <= 20, "{sent}");
 
-    // A name that does not exist costs a probe for every label.
     let missing = REVERSE
         .replacen("8.8.8.8", "7.7.7.7", 1)
         .replacen("0.6.8.4.1", "0.6.8.4.2", 1);
@@ -570,7 +971,8 @@ async fn ipv6_reverse_names_resolve_within_the_budget() {
         lab.verdict(&missing, RecordType::PTR).await,
         "Secure NXDomain 0"
     );
-    assert_eq!(lab.internet.take_log().len(), 30);
+    let sent = lab.internet.take_log().len();
+    assert!(sent <= 12, "{sent}");
 }
 
 // ------------------------------------------------------------ caches and cost
