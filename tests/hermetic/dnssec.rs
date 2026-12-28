@@ -484,3 +484,84 @@ fn l09_who_sees_the_ad_bit() {
         }
     }
 }
+
+/// Ledger id R1. Signatures are not signed themselves, so no AD.
+#[test]
+fn signatures_can_be_asked_for() {
+    for signer in BOTH_SIGNERS {
+        let Some(lab) = lab_signed_by(signer, |_| {}) else {
+            return;
+        };
+        let mut failures = Vec::new();
+        for question in [
+            "www.nsec.test.",
+            "www.nsec3.test.",
+            "nsec.test.",
+            "test.",
+            ".",
+        ] {
+            for state in ["cold", "repeated"] {
+                let got = lab.ask(question, RecordType::RRSIG);
+                let found = got.data(RecordType::RRSIG).len();
+                if got.code() != ResponseCode::NoError || got.authentic() || found == 0 {
+                    failures.push(format!(
+                        "{question} {state}: {:?} ad={} with {found} signatures",
+                        got.code(),
+                        got.authentic()
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{signer:?}: {}", failures.join("\n"));
+    }
+}
+
+/// Ledger id R2. The root has no parent that could hold a DS record.
+#[test]
+fn the_root_has_no_ds() {
+    for signer in BOTH_SIGNERS {
+        let Some(lab) = lab_signed_by(signer, |_| {}) else {
+            return;
+        };
+        lab.check_all(&[(".", RecordType::DS, Want::NoData(true))]);
+        let got = lab.ask_unchecked(".", RecordType::DS);
+        assert_eq!(got.code(), ResponseCode::NoError, "{}", got.message);
+    }
+}
+
+/// Ledger id R4. A client that validates for itself gets to see a denial that
+/// does not validate, and nobody else does.
+#[test]
+fn h53_bogus_denials_only_for_clients_that_validate() {
+    for unchecked_first in [true, false] {
+        let Some(lab) = lab(|_| {}) else { return };
+        lab.net.behave(
+            NSEC,
+            net::altered(|_, reply| {
+                if reply.answers.is_empty() {
+                    let signature = |r: &Record| r.record_type() == RecordType::RRSIG;
+                    reply.authorities.retain(|record| !signature(record));
+                }
+            }),
+        );
+        for (question, kind, code) in [
+            ("missing.nsec.test.", A, ResponseCode::NXDomain),
+            ("www.nsec.test.", AAAA, ResponseCode::NoError),
+        ] {
+            for unchecked in [unchecked_first, !unchecked_first, unchecked_first] {
+                if !unchecked {
+                    lab.check(question, kind, Want::ServFail);
+                    continue;
+                }
+                let got = lab.ask_unchecked(question, kind);
+                assert_eq!(
+                    (got.code(), got.authentic(), got.message.answers.len()),
+                    (code, false, 0),
+                    "{question} {kind}, CD=1 first: {unchecked_first}\n{}",
+                    got.message
+                );
+            }
+        }
+        lab.check_control();
+    }
+}

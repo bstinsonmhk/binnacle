@@ -416,6 +416,15 @@ impl Zone {
                 }
                 (source, true)
             };
+            if kind == RecordType::RRSIG {
+                // Signatures are kept with what they sign.
+                let sets = self.sets.iter().filter(|((at, _), _)| *at == source);
+                let sigs: Vec<_> = sets.flat_map(|(_, set)| set.sigs.clone()).collect();
+                if !sigs.is_empty() {
+                    reply.answers.extend(sigs);
+                    return reply;
+                }
+            }
             let found = [kind, RecordType::CNAME]
                 .into_iter()
                 .find_map(|kind| self.sets.get(&(source.clone(), kind)));

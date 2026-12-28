@@ -1,6 +1,6 @@
 //! `/metrics` counts what happened. Compares two scrapes, never absolute values.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use hickory_proto::{op::ResponseCode, rr::RecordType};
 
@@ -155,4 +155,36 @@ fn m05_every_query_is_counted_once() {
         let grew = total(&after, prefix) - total(&before, prefix);
         assert!((grew - sent).abs() < 0.01, "{prefix}: {grew} of {sent}");
     }
+}
+
+/// Plan id M-06. No name server is asked, and nothing counts as a query.
+#[test]
+fn m06_malformed_messages_are_counted() {
+    let Some(lab) = start(|_| {}) else { return };
+    let header = |flags: u8, questions: u8| [7, 7, flags, 0, 0, questions, 0, 0, 0, 0, 0, 0];
+    let question = common::question("www.plain.test.", A).to_vec().unwrap();
+    let mut cut = question.clone();
+    cut.truncate(20);
+    let mut response = question;
+    response[2] |= 0x80;
+    let messages: [&[u8]; 4] = [&header(1, 1), &cut, &header(1, 0), &response];
+    let before = scrape(&lab);
+    for bytes in messages {
+        lab.server.exchange(bytes, Duration::from_millis(200));
+    }
+    let after = scrape(&lab);
+    let grew = |series: &str| after.get(series).unwrap() - before.get(series).unwrap();
+    let rejected = |reason| {
+        grew(&format!(
+            r#"binnacle_requests_rejected_total{{reason="{reason}"}}"#
+        ))
+    };
+    assert!((rejected("malformed") - 3.0).abs() < 0.01);
+    assert!((rejected("not_a_query") - 1.0).abs() < 0.01);
+    assert!(
+        !after
+            .keys()
+            .any(|s| s.starts_with("binnacle_queries_total"))
+    );
+    assert_eq!(lab.net.total(), 0, "{}", lab.net.log());
 }

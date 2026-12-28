@@ -3,14 +3,15 @@
 use std::{collections::BTreeSet, fmt::Write, net::Ipv4Addr, sync::Arc, time::Duration};
 
 use hickory_proto::{
+    dnssec::rdata::DNSSECRData,
     op::{Message, ResponseCode},
-    rr::{Name, RData, Record, RecordType, rdata},
+    rr::{DNSClass, Name, RData, Record, RecordType, rdata},
 };
 
 use crate::{
     ask::{PATIENCE, Want, at_once},
     common::{self, Server, Subject},
-    fake::{Act, Denial, PLAIN, ROOT, Seen, TEST, Zone, ip, lab, name, net},
+    fake::{Act, Denial, NSEC, PLAIN, ROOT, Seen, TEST, Zone, ip, lab, name, net},
 };
 
 const A: RecordType = RecordType::A;
@@ -562,6 +563,53 @@ fn h40_an_ipv6_address_that_has_a_name() {
     lab.check(four, RecordType::PTR, Want::Secure(&["dns.test."]));
 }
 
+/// The same from far away: a 34-label name through every delegation that a real
+/// one has, cold, with a round trip of 50 or 100 ms to each server. The number of
+/// steps one after another decides whether the client still gets its answer.
+#[test]
+fn h40_a_cold_ipv6_reverse_name_over_slow_links() {
+    let name = "8.8.8.8.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.6.8.4.0.6.8.4.1.0.0.2.ip6.arpa.";
+    let mut late = Vec::new();
+    for (holder, want) in [
+        (Denial::Nsec, Want::Secure(&["dns.test."])),
+        (Denial::Unsigned, Want::Insecure(&["dns.test."])),
+    ] {
+        for delay in [50, 100] {
+            let Some(lab) = lab(|plan| {
+                plan.zone("arpa.", &[ip(20)], Denial::Nsec, "");
+                plan.zone("ip6.arpa.", &[ip(21)], Denial::Nsec, "");
+                // The registry's block, the holder's /32, and a /48 inside it.
+                plan.zone("1.0.0.2.ip6.arpa.", &[ip(22)], Denial::Nsec, "");
+                plan.zone("0.6.8.4.1.0.0.2.ip6.arpa.", &[ip(23)], holder, "");
+                plan.zone(
+                    "0.6.8.4.0.6.8.4.1.0.0.2.ip6.arpa.",
+                    &[ip(24)],
+                    holder,
+                    "8.8.8.8.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0 PTR dns.test.",
+                );
+            }) else {
+                return;
+            };
+            for server in [ROOT, ip(20), ip(21), ip(22), ip(23), ip(24)] {
+                lab.net
+                    .behave(server, net::slow(Duration::from_millis(delay)));
+            }
+            let got = lab.ask(name, RecordType::PTR);
+            let result = got.judge(want);
+            let line = format!(
+                "{delay} ms, holder {holder:?}: {} queries upstream, {} ms, {result:?}",
+                lab.net.total(),
+                got.took.as_millis()
+            );
+            eprintln!("{line}");
+            if result.is_err() || !common::in_time(got.took, Duration::from_secs(5)) {
+                late.push(format!("{line}\n{}", lab.net.log()));
+            }
+        }
+    }
+    assert!(late.is_empty(), "{}", late.join("\n"));
+}
+
 #[test]
 fn h41_a_hundred_nested_delegations() {
     let Some(lab) = lab(|plan| {
@@ -640,13 +688,10 @@ fn h43_parents_learn_only_the_next_label() {
 
 /// A broken but common server says NXDOMAIN for `b.ent`, though `a.b.ent` exists.
 ///
-/// Strict minimisation, which security asks for, believes it (RFC 8020). Unbound
-/// goes on to ask for the full name. Pinned so that it cannot change unnoticed.
+/// RFC 8020 would allow believing it. We go on to ask for the full name, as
+/// Unbound does (`QNameMinimization::Relaxed`).
 #[test]
 fn h44_nxdomain_for_an_empty_non_terminal() {
-    if common::not_for_unbound("it goes on to ask for the full name") {
-        return;
-    }
     let Some(lab) = lab(|_| {}) else { return };
     lab.net.behave(
         PLAIN,
@@ -656,7 +701,7 @@ fn h44_nxdomain_for_an_empty_non_terminal() {
             }
         }),
     );
-    lab.check("a.b.ent.plain.test.", A, Want::NxDomain(false));
+    lab.check("a.b.ent.plain.test.", A, Want::Insecure(&["192.0.2.7"]));
 }
 
 #[test]
@@ -731,7 +776,7 @@ fn m10_overrides_need_private_hints_and_a_private_anchor() {
         assert!(!status.success());
         let log = log.join("\n");
         assert!(
-            log.contains("--trust-anchor"),
+            log.contains("needs both --root-hints and --trust-anchor"),
             "does not say what is missing: {log}"
         );
     }
@@ -747,4 +792,171 @@ fn fixture_nsec3_hashes_are_those_of_the_rfc() {
     // H(example) = 0p9mhaveqvm6t7vbl5lop2u3t2rp3tom
     assert!(zone.nsec3_matching(&name("example.")).is_some());
     assert!(zone.nsec3_matching(&name("a.example.")).is_none());
+}
+
+/// Every name in a message, with the letter case it has there.
+fn names(message: &Message) -> Vec<String> {
+    let mut names = Vec::new();
+    for record in message.all_sections() {
+        names.push(record.name.to_ascii());
+        match &record.data {
+            RData::CNAME(target) => names.push(target.0.to_ascii()),
+            RData::NS(target) => names.push(target.0.to_ascii()),
+            RData::PTR(target) => names.push(target.0.to_ascii()),
+            RData::MX(mx) => names.push(mx.exchange.to_ascii()),
+            RData::SOA(soa) => names.extend([soa.mname.to_ascii(), soa.rname.to_ascii()]),
+            RData::DNSSEC(DNSSECRData::RRSIG(sig)) => {
+                names.push(sig.input().signer_name.to_ascii());
+            }
+            RData::DNSSEC(DNSSECRData::NSEC(nsec)) => {
+                names.push(nsec.next_domain_name().to_ascii());
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+/// Gives the labels that `name` shares with the question the question's case. A
+/// server that compresses names without regard to case does this.
+fn compressed(name: &mut Name, question: &Name) {
+    let shared = name
+        .iter()
+        .rev()
+        .zip(question.iter().rev())
+        .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+        .count();
+    let own = usize::from(name.num_labels()) - shared;
+    let labels = name.iter().take(own);
+    let rest = question.iter().skip(question.iter().count() - shared);
+    let mut result = Name::from_labels(labels.chain(rest)).unwrap();
+    result.set_fqdn(true);
+    *name = result;
+}
+
+/// We send names in random letter case, and servers send it back wherever they
+/// compress a name against the question. Clients must not see it.
+#[test]
+fn m9_our_random_letter_case_never_reaches_a_client() {
+    let Some(lab) = lab(|_| {}) else { return };
+    for server in [ROOT, TEST, NSEC, PLAIN] {
+        lab.net.behave(
+            server,
+            net::altered(|seen, reply| {
+                let question = Name::from_ascii(&seen.raw_name).unwrap();
+                let sections = [
+                    &mut reply.answers,
+                    &mut reply.authorities,
+                    &mut reply.additionals,
+                ];
+                for record in sections.into_iter().flatten() {
+                    compressed(&mut record.name, &question);
+                    match &mut record.data {
+                        RData::CNAME(target) => compressed(&mut target.0, &question),
+                        RData::NS(target) => compressed(&mut target.0, &question),
+                        RData::SOA(soa) => {
+                            compressed(&mut soa.mname, &question);
+                            compressed(&mut soa.rname, &question);
+                        }
+                        _ => {}
+                    }
+                }
+            }),
+        );
+    }
+    let mut leaks = Vec::new();
+    for zone in ["nsec", "plain"] {
+        for (owner, kind) in [
+            ("www", A),
+            ("alias", A),
+            ("alias", RecordType::CNAME),
+            ("alias", RecordType::TXT),
+            ("tonx", A),
+            ("missing", A),
+            ("www", RecordType::AAAA),
+        ] {
+            for state in ["cold", "cached"] {
+                let got = lab.ask(&format!("{owner}.{zone}.test."), kind);
+                assert_ne!(got.code(), ResponseCode::ServFail, "{owner}.{zone} {kind}");
+                assert!(!names(&got.message).is_empty(), "{}", got.message);
+                for name in names(&got.message) {
+                    if name != name.to_lowercase() {
+                        leaks.push(format!("{owner}.{zone}.test. {kind} {state}: {name}"));
+                    }
+                }
+            }
+        }
+    }
+    let mixed = |seen: &Seen| seen.raw_name != seen.name;
+    assert!(
+        common::subject() == Subject::Unbound || lab.net.seen().iter().any(mixed),
+        "no name was sent in random case"
+    );
+    assert!(
+        leaks.is_empty(),
+        "{} leaks:\n{}",
+        leaks.len(),
+        leaks.join("\n")
+    );
+}
+
+/// The case that the zone's owner chose is data, and is kept.
+#[test]
+fn m9_letter_case_in_a_zone_is_kept() {
+    let Some(lab) = lab(|plan| {
+        plan.zone(
+            "case.test.",
+            &[ip(20)],
+            Denial::Nsec,
+            "www A 192.0.2.20\n\
+             inside CNAME Www.Case.TEST.\n\
+             outside CNAME Www.Remote.LAB.\n\
+             mail MX 10 Mail.Example.ORG.\n\
+             host PTR MyHost.Case.Test.",
+        );
+    }) else {
+        return;
+    };
+    for (owner, kind, target) in [
+        ("inside", A, "Www.Case.TEST."),
+        ("inside", RecordType::CNAME, "Www.Case.TEST."),
+        ("outside", A, "Www.Remote.LAB."),
+        ("mail", RecordType::MX, "Mail.Example.ORG."),
+        ("host", RecordType::PTR, "MyHost.Case.Test."),
+    ] {
+        for state in ["cold", "cached"] {
+            let got = lab.ask(&format!("{owner}.case.test."), kind);
+            assert!(got.authentic(), "{}", got.message);
+            assert!(
+                names(&got.message).iter().any(|name| name == target),
+                "{owner} {kind} {state}: no {target} in\n{}",
+                got.message
+            );
+        }
+    }
+}
+
+/// Ledger id R5. The record is of no use, whatever becomes of the rest.
+#[test]
+fn a_record_of_another_class_is_not_passed_on() {
+    let Some(lab) = lab(|_| {}) else { return };
+    lab.net.behave(
+        PLAIN,
+        net::altered(|seen, reply| {
+            if seen.kind == A && seen.name.starts_with("www.") {
+                let mut record = a_record(&seen.name, FORGED);
+                record.dns_class = DNSClass::CH;
+                reply.answers.push(record);
+            }
+        }),
+    );
+    for _ in ["cold", "repeated"] {
+        let got = lab.ask("www.plain.test.", A);
+        eprintln!("{}", got.message);
+        assert!(!got.message.to_string().contains(FORGED), "{}", got.message);
+        if got.code() != ResponseCode::ServFail {
+            got.judge(Want::Insecure(&["192.0.2.6"])).unwrap();
+        }
+    }
+    lab.check_control();
 }
