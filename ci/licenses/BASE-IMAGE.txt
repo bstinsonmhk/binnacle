@@ -1,0 +1,12 @@
+This container image is built on Red Hat Universal Base Image 9 Micro
+(registry.access.redhat.com/ubi9/ubi-micro). It contains the C library and a few
+basic tools, which are under their own licences and not under Binnacle's.
+
+Terms of the base image, the Red Hat Universal Base Image End User License Agreement:
+    https://www.redhat.com/en/about/red-hat-end-user-license-agreements#UBI
+Licence texts of its packages:
+    /usr/share/licenses in this image
+Source code of its packages:
+    registry.access.redhat.com/ubi9/ubi-micro, the tags that end in "-source"
+
+Binnacle is not a product of Red Hat, Inc., and is not endorsed or supported by it.
