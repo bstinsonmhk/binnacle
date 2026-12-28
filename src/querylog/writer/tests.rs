@@ -324,3 +324,47 @@ fn measure_the_writer() {
     }
     drop(worker);
 }
+
+/// A device on the network can ask faster than old queries are deleted. The size
+/// cap has to hold meanwhile, or it can fill the disk.
+#[test]
+fn the_size_is_capped_during_a_flood() {
+    const CAP: u64 = 16 << 20;
+    let directory = Directory::new();
+    let metrics = LogMetrics::register(&mut Registry::default());
+    let settings = Settings {
+        path: directory.log(),
+        limits: Limits {
+            retention: Duration::from_secs(30 * 86_400),
+            max_bytes: CAP,
+        },
+        anonymise: false,
+        run: run(),
+    };
+    let (queue, worker) = start(settings, metrics.clone(), worker::QUEUE_CAPACITY).unwrap();
+    let started = Instant::now();
+    let (mut sequence, mut largest) = (0, 0);
+    while started.elapsed() < Duration::from_secs(15) {
+        // As many as a small machine answers from the blocklist: 1,000 every 20 ms.
+        let names = (0..1000_u64).map(|n| {
+            let unique = (sequence + n).to_be_bytes();
+            let filler = [0xff; 63];
+            let labels: [&[u8]; 4] = [&unique, &filler, &filler, &filler];
+            let name = hickory_proto::rr::Name::from_labels(labels).unwrap();
+            crate::querylog::testing::named(name, SystemTime::now())
+        });
+        for event in events(sequence, names) {
+            queue.push(event);
+        }
+        sequence += 1000;
+        largest = largest.max(metrics.size.get());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (written, dropped) = (metrics.written.get(), metrics.dropped.get());
+    drop(worker.stop());
+    eprintln!("{sequence} asked, {written} written, {dropped} dropped, {largest} bytes");
+    assert!(
+        largest <= CAP.cast_signed() * 3 / 2,
+        "{largest} bytes with a cap of {CAP}, after {written} queries"
+    );
+}
