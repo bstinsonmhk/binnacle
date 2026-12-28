@@ -17,6 +17,7 @@
 //! - It ends the question at replies with more than [`MAX_REPLY_RECORDS`] records,
 //!   and at names with more than [`MAX_ZONE_DEPTH`] zones above them.
 //! - It removes records that would send validation astray, see [`prune`].
+//! - It asks about long names in fewer steps than Hickory, see [`super::walk`].
 //! - It accepts odd replies only if nothing better is to be had, see
 //!   [`Usage::try_again`].
 //!
@@ -52,7 +53,10 @@ use hickory_resolver::{
 };
 use tokio::{sync::Notify, time::timeout};
 
-use super::denial::signature;
+use super::{
+    denial::signature,
+    walk::{Settled, Walk},
+};
 
 /// Requests to name servers that one client query may cause.
 ///
@@ -115,20 +119,20 @@ impl Memory {
         locked(&self.silent).remove(&server);
     }
 
-    /// Remembers a referral, if `response` is one.
+    /// Remembers a referral to `zone`, if `response` is one.
     ///
-    /// Only for the very name that was asked for: a server is asked for a zone's
-    /// name servers only if it is responsible for the parent or the zone itself.
-    fn learn(&self, question: &Query, response: &DnsResponse) {
-        let is_referral = question.query_type() == RecordType::NS
-            && !response.authoritative
+    /// `zone` must be the name that was asked for, or on the way from there to a
+    /// longer one: a server is asked for a zone's name servers only if it is
+    /// responsible for the parent or the zone itself.
+    fn learn(&self, zone: &Name, response: &DnsResponse) {
+        let is_referral = !response.authoritative
             && count(response) <= MAX_REFERRAL_RECORDS
-            && (response.authorities.iter()).any(|record| is_ns_of(record, question.name()));
+            && (response.authorities.iter()).any(|record| is_ns_of(record, zone));
         if !is_referral {
             return;
         }
         let mut referrals = locked(&self.referrals);
-        let zone = question.name().to_lowercase();
+        let zone = zone.to_lowercase();
         if referrals.len() >= MAX_REMEMBERED && !referrals.contains_key(&zone) {
             referrals.retain(|_, (since, referral)| remaining_ttl(*since, referral) > 0);
             if let Some(any) = referrals.keys().next().cloned()
@@ -209,6 +213,7 @@ pub(super) struct Usage {
     aliases: Mutex<Vec<Name>>,
     /// Zones whose DS or DNSKEY records were asked for.
     secured: Mutex<Vec<Name>>,
+    walk: Mutex<Walk>,
 }
 
 impl Usage {
@@ -252,7 +257,8 @@ impl Usage {
     /// - Servers that were silent recently are asked all the same.
     /// - A server that rejects EDNS is asked again without it.
     /// - An empty reply that claims no authority counts as "no such records".
-    /// - So does refusing to list name servers.
+    /// - So does refusing to list name servers or DS records. Servers may have a
+    ///   zone but not its parent, and refuse questions about what is in between.
     ///
     /// None of this weakens validation, which sees the result as it would any
     /// other reply.
@@ -282,6 +288,28 @@ impl Usage {
     /// Whether a server answered a question about `name` with a CNAME.
     pub(super) fn saw_alias(&self, name: &Name) -> bool {
         locked(&self.aliases).contains(name)
+    }
+
+    /// Notes which name is about to be asked for.
+    pub(super) fn head_for(&self, name: &Name) {
+        locked(&self.walk).head_for(name);
+    }
+
+    /// The reply to a question about a zone's name servers, if we can tell without
+    /// asking.
+    fn settled(&self, question: &Query, memory: &Memory) -> Option<DnsResponse> {
+        if question.query_type() != RecordType::NS {
+            return None;
+        }
+        let settled = locked(&self.walk).settled(question.name())?;
+        match settled {
+            Settled::Cut => memory.referral(question),
+            Settled::NoCut => {
+                let mut nothing = Message::query().into_response();
+                nothing.queries = vec![question.clone()];
+                DnsResponse::from_message(nothing).ok()
+            }
+        }
     }
 
     /// Counts a request against the limits.
@@ -333,8 +361,8 @@ impl Usage {
             if let Some(referral) = memory.referral(question) {
                 return Ok(referral);
             }
-            let asks_for_servers = question.query_type() == RecordType::NS;
-            let is_bearable = asks_for_servers || matches!(objection, Objection::SaysNothing);
+            let is_about_cuts = matches!(question.query_type(), RecordType::NS | RecordType::DS);
+            let is_bearable = is_about_cuts || matches!(objection, Objection::SaysNothing);
             if !is_bearable || !self.tolerates() {
                 return Err(NetError::from(io::Error::other(objection.to_string())));
             }
@@ -343,7 +371,9 @@ impl Usage {
             response.additionals.clear();
             return Ok(response);
         }
-        memory.learn(question, &response);
+        if question.query_type() == RecordType::NS {
+            memory.learn(question.name(), &response);
+        }
         let is_alias = |record: &Record| {
             record.record_type() == RecordType::CNAME && record.name == *question.name()
         };
@@ -373,6 +403,33 @@ impl Usage {
         let is_empty = response.authorities.is_empty() && !response.authoritative;
         (is_empty && !response.truncation).then_some(Objection::SaysNothing)
     }
+}
+
+/// Removes the random case that we put into the question (`case_randomization`).
+///
+/// The question is compared before we get here. But other names in a reply may be
+/// compressed to a pointer into the question, also those inside of record data, and
+/// so take on its case. Correcting the question in the raw message corrects just
+/// those. Names that a server spells out keep the case that they have in the zone.
+fn undo_random_case(response: DnsResponse) -> DnsResponse {
+    const HEADER: usize = 12;
+
+    let mut buffer = response.as_buffer().to_vec();
+    let mut start = HEADER;
+    let mut changed = false;
+    while let Some(&length @ 1..=63) = buffer.get(start) {
+        let end = start + 1 + usize::from(length);
+        let Some(label) = buffer.get_mut(start + 1..end) else {
+            break;
+        };
+        changed |= label.iter().any(u8::is_ascii_uppercase);
+        label.make_ascii_lowercase();
+        start = end;
+    }
+    if !changed {
+        return response;
+    }
+    DnsResponse::from_buffer(buffer).unwrap_or(response)
 }
 
 /// Why another server might do better.
@@ -421,8 +478,9 @@ fn prune(question: &Query, response: &mut DnsResponse) {
     if !matches!(kind, RecordType::DS | RecordType::DNSKEY) {
         return;
     }
-    let may_sign =
-        |signer: &Name| signer.zone_of(name) && (kind == RecordType::DNSKEY || signer != name);
+    let may_sign = |signer: &Name| {
+        signer.zone_of(name) && (kind == RecordType::DNSKEY || signer != name || name.is_root())
+    };
     let message: &mut Message = response;
     for section in [&mut message.answers, &mut message.authorities] {
         section.retain(|record| {
@@ -522,9 +580,17 @@ impl<H: DnsHandle> DnsHandle for GuardedConnection<H> {
             let (Ok(usage), Some(question)) = (usage, request.queries.first().cloned()) else {
                 return Err(NetError::Message("upstream request outside a client query"));
             };
+            if let Some(settled) = usage.settled(&question, &connection.memory) {
+                return Ok(settled);
+            }
             // As if it had timed out again: the pool moves on to the next server.
             if connection.memory.is_silent(connection.server) && !usage.tolerates() {
                 return Err(NetError::Timeout);
+            }
+            if connection.look_ahead(&usage, &question, &request).await?
+                && let Some(settled) = usage.settled(&question, &connection.memory)
+            {
+                return Ok(settled);
             }
             let mut response = connection
                 .exchange(&usage, &question, request.clone())
@@ -546,6 +612,31 @@ impl<H: DnsHandle> DnsHandle for GuardedConnection<H> {
 }
 
 impl<H: DnsHandle> GuardedConnection<H> {
+    /// Asks about a longer name than `question` does, if [`Walk`] recommends it.
+    /// Returns whether it did.
+    async fn look_ahead(
+        &self,
+        usage: &Usage,
+        question: &Query,
+        request: &DnsRequest,
+    ) -> Result<bool, NetError> {
+        if question.query_type() != RecordType::NS {
+            return Ok(false);
+        }
+        let Some(further) = locked(&usage.walk).probe(question.name()) else {
+            return Ok(false);
+        };
+        let probe = Query::query(further.clone(), RecordType::NS);
+        let request = DnsRequest::from_query(probe.clone(), *request.options());
+        let response = self.exchange(usage, &probe, request).await?;
+        // Whatever is wrong with it, `learn` finds nothing of use in it then.
+        let cut = locked(&usage.walk).learn(question.name(), &further, &response);
+        if let Some(cut) = cut {
+            self.memory.learn(&cut, &response);
+        }
+        Ok(true)
+    }
+
     async fn exchange(
         &self,
         usage: &Usage,
@@ -559,7 +650,7 @@ impl<H: DnsHandle> GuardedConnection<H> {
         match timeout(SERVER_TIMEOUT, replies.next()).await {
             Ok(Some(Ok(response))) => {
                 self.memory.answered(self.server);
-                Ok(response)
+                Ok(undo_random_case(response))
             }
             Ok(Some(Err(NetError::Timeout))) | Err(_) => {
                 self.memory.silent(self.server);

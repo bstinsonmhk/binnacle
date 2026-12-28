@@ -434,6 +434,7 @@ impl Server {
         });
         let has_edns = request.edns.is_some();
         let mut reply = request.into_response();
+        reply.queries[0].set_name(query.name().to_lowercase());
         match &self.mood {
             Mood::Closed => return None,
             Mood::Old if has_edns => {
@@ -460,13 +461,18 @@ impl Server {
                 }
             }
         }
-        // Real servers echo the question's case in the records.
-        for record in &mut reply.answers {
-            if record.name == *query.name() {
-                record.name = query.name().clone();
-            }
-        }
         Some(reply)
+    }
+
+    /// Encodes a reply the way BIND does: names are compressed to pointers into the
+    /// question without regard to case, and the question is echoed as it was sent.
+    fn encode(request: &[u8], reply: &Message) -> Vec<u8> {
+        const QUESTION: usize = 12;
+        let mut bytes = reply.to_vec().unwrap();
+        let length = request[QUESTION..].iter().position(|byte| *byte == 0);
+        let name = QUESTION..QUESTION + length.unwrap();
+        bytes[name.clone()].copy_from_slice(&request[name]);
+        bytes
     }
 
     async fn serve_udp(self, socket: UdpSocket) {
@@ -476,13 +482,13 @@ impl Server {
             let Some(mut reply) = self.reply(&buffer[..length]) else {
                 continue;
             };
-            let mut bytes = reply.to_vec().unwrap();
+            let mut bytes = Self::encode(&buffer[..length], &reply);
             if bytes.len() > 1232 {
                 reply.answers.clear();
                 reply.authorities.clear();
                 reply.additionals.clear();
                 reply.metadata.truncation = true;
-                bytes = reply.to_vec().unwrap();
+                bytes = Self::encode(&buffer[..length], &reply);
             }
             socket.send_to(&bytes, client).await.unwrap();
         }
@@ -497,7 +503,7 @@ impl Server {
                     let mut request = vec![0; length.into()];
                     stream.read_exact(&mut request).await.unwrap();
                     if let Some(reply) = server.reply(&request) {
-                        let bytes = reply.to_vec().unwrap();
+                        let bytes = Self::encode(&request, &reply);
                         let length = u16::try_from(bytes.len()).unwrap();
                         stream.write_u16(length).await.unwrap();
                         stream.write_all(&bytes).await.unwrap();

@@ -15,7 +15,7 @@
 //! [`super::chase`] builds the reply out of these single steps.
 
 use hickory_proto::{
-    dnssec::Proof,
+    dnssec::{Proof, rdata::DNSSECRData},
     op::{Message, ResponseCode},
     rr::{Name, RData, Record, RecordType},
 };
@@ -54,11 +54,16 @@ pub(super) enum Finding {
     Unproven {
         /// Whatever came back, for clients that disabled checking.
         answers: Vec<Record>,
+        /// Likewise, if what came back says that there is nothing.
+        denial: Option<Nothing>,
         /// Whether validation failed, as opposed to a server that sent something
         /// it was not asked for.
         bogus: bool,
     },
 }
+
+/// NXDOMAIN or NODATA (NOERROR), and the authority section that came with it.
+pub(super) type Nothing = (ResponseCode, Vec<Record>);
 
 /// Judges the result of asking for `name` and `kind`.
 ///
@@ -123,6 +128,9 @@ fn rejected(
     message: Message,
     proof: Proof,
 ) -> Result<Finding, ResolveError> {
+    if kind == RecordType::DS && name.is_root() && root_has_no_ds(&message) {
+        return denial(name, message.response_code, None, &message.authorities);
+    }
     if proof != Proof::Insecure {
         return Ok(answer(name, kind, message, Hickory::Rejects));
     }
@@ -132,6 +140,24 @@ fn rejected(
         answer(name, kind, message, Hickory::Accepts)
     };
     Ok(finding.at_best_insecure())
+}
+
+/// Whether the root zone itself proves that it has no DS record.
+///
+/// Hickory rejects that, because a DS record is the parent's business and a denial
+/// by the zone itself proves nothing. The root has no parent.
+fn root_has_no_ds(message: &Message) -> bool {
+    message.response_code == ResponseCode::NoError
+        && message.answers.is_empty()
+        && message.authorities.iter().any(|record| {
+            record.name.is_root()
+                && record.proof.is_secure()
+                && matches!(
+                    &record.data,
+                    RData::DNSSEC(DNSSECRData::NSEC(nsec))
+                        if !nsec.type_set().contains(RecordType::DS)
+                )
+        })
 }
 
 impl Finding {
@@ -167,6 +193,8 @@ fn answer(name: &Name, kind: RecordType, message: Message, hickory: Hickory) -> 
             bogus: status.is_some()
                 || hickory == Hickory::Rejects
                 || weakest(&message.answers) == Some(DnssecStatus::Bogus),
+            denial: (hickory == Hickory::Rejects && message.answers.is_empty())
+                .then(|| nothing(message.response_code, None, &message.authorities)),
             answers: message.answers,
         },
     }
@@ -184,6 +212,13 @@ fn rrset_status(
     hickory: Hickory,
 ) -> Option<(DnssecStatus, bool)> {
     const BOGUS: Option<(DnssecStatus, bool)> = Some((DnssecStatus::Bogus, false));
+    if kind == RecordType::RRSIG {
+        // Signatures are not signed themselves (RFC 4035 section 2.2), so there is
+        // nothing to validate, and never a reason to call them secure.
+        let is_signature = |r: &Record| r.name == *name && r.record_type() == kind;
+        let found = message.answers.iter().any(is_signature);
+        return found.then_some((DnssecStatus::Insecure, false));
+    }
     let records = message
         .answers
         .iter()
@@ -243,17 +278,8 @@ fn denial(
     if !matches!(code, ResponseCode::NoError | ResponseCode::NXDomain) {
         return Err(ResolveError::Upstream(code));
     }
-    let soa = soa.as_ref().or_else(|| {
-        authorities
-            .iter()
-            .find(|record| record.record_type() == RecordType::SOA)
-    });
-    let authorities = lowercase(soa.into_iter().chain(authorities.iter().filter(|record| {
-        is_denial(record)
-            || covers(record, |kind| {
-                kind == RecordType::SOA || is_denial_type(kind)
-            })
-    })));
+    let (code, authorities) = nothing(code, soa, authorities);
+    let soa = (authorities.first()).filter(|record| record.record_type() == RecordType::SOA);
     let dnssec = match weakest(&authorities) {
         Some(DnssecStatus::Secure) => match soa {
             // A signed SOA alone denies nothing.
@@ -273,6 +299,7 @@ fn denial(
     Ok(match dnssec {
         DnssecStatus::Bogus => Finding::Unproven {
             answers: Vec::new(),
+            denial: Some((code, authorities)),
             bogus: true,
         },
         _ => Finding::Denial {
@@ -281,6 +308,22 @@ fn denial(
             dnssec,
         },
     })
+}
+
+/// Picks the records that belong to a denial. The SOA record comes first.
+fn nothing(code: ResponseCode, soa: Option<Record>, authorities: &[Record]) -> Nothing {
+    let soa = soa.as_ref().or_else(|| {
+        authorities
+            .iter()
+            .find(|record| record.record_type() == RecordType::SOA)
+    });
+    let authorities = soa.into_iter().chain(authorities.iter().filter(|record| {
+        is_denial(record)
+            || covers(record, |kind| {
+                kind == RecordType::SOA || is_denial_type(kind)
+            })
+    }));
+    (code, lowercase(authorities))
 }
 
 /// The status of the least trustworthy record, or `None` if there is none.
@@ -313,14 +356,14 @@ fn rrset_with_signatures<'a>(
 }
 
 /// The records that a client would read as the answer to `name` and `kind`,
-/// following aliases without regard to validity. `None` if they lead nowhere.
+/// following aliases without regard to validity, and whether they get there.
 ///
 /// Only for clients that disabled checking.
 pub(super) fn unchecked_chain(
     records: &[Record],
     name: &Name,
     kind: RecordType,
-) -> Option<Vec<Record>> {
+) -> (Vec<Record>, bool) {
     let mut name = name.clone();
     let mut chain = Vec::new();
     // Each step uses up a CNAME, so this ends even if the chain loops.
@@ -332,13 +375,16 @@ pub(super) fn unchecked_chain(
         };
         if has(kind) {
             chain.extend(lowercase(rrset_with_signatures(records, &name, kind)));
-            return Some(chain);
+            return (chain, true);
         }
         let step = lowercase(rrset_with_signatures(records, &name, RecordType::CNAME));
-        name = alias_target(&step)?;
+        let Some(target) = alias_target(&step) else {
+            break;
+        };
+        name = target;
         chain.extend(step);
     }
-    None
+    (chain, false)
 }
 
 /// Where a CNAME record set points. `None` unless it holds exactly one CNAME.
@@ -351,8 +397,7 @@ pub(super) fn alias_target(records: &[Record]) -> Option<Name> {
     targets.next().is_none().then(|| target.to_lowercase())
 }
 
-/// Copies records with lowercase owner names. Servers echo the random case that
-/// we put into questions, and that must not reach the cache or the clients.
+/// Copies records with lowercase owner names, whatever case a server prefers.
 fn lowercase<'a>(records: impl IntoIterator<Item = &'a Record>) -> Vec<Record> {
     records
         .into_iter()
@@ -435,6 +480,10 @@ fn from_text(text: &str, usage: &Usage) -> ResolveError {
         if text.contains(phrase) {
             return ResolveError::LimitExceeded(limit.into());
         }
+    }
+    // Hickory gives up on a whole message for one record of another class.
+    if text.contains("foreign class record") {
+        return ResolveError::Upstream(ResponseCode::FormErr);
     }
     if let Some(cause) = from_usage(usage) {
         return cause;
@@ -774,10 +823,14 @@ mod tests {
     #[test]
     fn unchecked_chains_follow_aliases_and_end() {
         let records = [cname("a.", "b."), a("b.", 1), cname("l.", "l."), a("z.", 2)];
-        let chain = unchecked_chain(&records, &name("a."), A).unwrap();
+        let (chain, is_complete) = unchecked_chain(&records, &name("a."), A);
+        assert!(is_complete);
         assert_eq!(chain, records[..2]);
-        assert_eq!(unchecked_chain(&records, &name("l."), A), None);
-        assert_eq!(unchecked_chain(&records, &name("other."), A), None);
+        assert!(!unchecked_chain(&records, &name("l."), A).1);
+        assert_eq!(
+            unchecked_chain(&records, &name("other."), A),
+            (vec![], false)
+        );
         assert_eq!(alias_target(&[cname("a.", "b."), cname("a.", "c.")]), None);
         assert_eq!(alias_target(&[cname("a.", "B.")]), Some(name("b.")));
     }

@@ -166,6 +166,7 @@ impl<P: ConnectionProvider> HickoryResolver<P> {
         record_type: RecordType,
         usage: &Arc<Usage>,
     ) -> Result<Message, RecursorError> {
+        usage.head_for(&name);
         let query = Query::query(name, record_type);
         // DNSSEC records are always asked for; the server removes them for
         // clients that did not.

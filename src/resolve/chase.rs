@@ -22,7 +22,7 @@ use hickory_resolver::recursor::RecursorError;
 use super::{
     ResolveError,
     guard::Usage,
-    outcome::{self, Finding},
+    outcome::{self, Finding, Nothing},
 };
 use crate::dns::{DnssecStatus, Reply};
 
@@ -48,6 +48,7 @@ where
         let result = ask(name.clone(), kind).await;
         let from_cache = usage.queries() == sent;
         chain.remember(&result);
+        let mut rejected = None;
         let (answers, bogus, denial) = match outcome::examine(&name, kind, result, usage)? {
             Finding::Answer {
                 records,
@@ -75,12 +76,20 @@ where
                 chain.add(Vec::new(), authorities, dnssec);
                 return Ok(chain.finish(code));
             }
-            Finding::Unproven { answers, bogus } => (answers, bogus, None),
+            Finding::Unproven {
+                answers,
+                denial,
+                bogus,
+            } => {
+                rejected = denial;
+                (answers, bogus, None)
+            }
         };
 
         let alias = if kind == RecordType::CNAME {
             Finding::Unproven {
                 answers: Vec::new(),
+                denial: None,
                 bogus,
             }
         } else {
@@ -103,7 +112,7 @@ where
                     chain.add(Vec::new(), authorities, DnssecStatus::Insecure);
                     return Ok(chain.finish(code));
                 }
-                return chain.give_up(&answers, &name, kind, bogus);
+                return chain.give_up(&answers, rejected, &name, kind, bogus);
             }
         };
 
@@ -181,21 +190,29 @@ impl Chain {
     fn give_up(
         mut self,
         answers: &[Record],
+        rejected: Option<Nothing>,
         name: &Name,
         kind: RecordType,
         bogus: bool,
     ) -> Result<Reply, ResolveError> {
         if !bogus {
-            return Err(ResolveError::Internal(
-                "the reply does not answer the question".into(),
-            ));
+            // Such as records of another class, or about something else. The server
+            // is at fault, not the zone's signatures and not us.
+            return Err(ResolveError::Upstream(ResponseCode::FormErr));
         }
-        let rest = outcome::unchecked_chain(answers, name, kind).ok_or(ResolveError::Bogus)?;
+        let (rest, is_complete) = outcome::unchecked_chain(answers, name, kind);
+        // An alias without what it leads to would look like "no such records".
+        let (code, authorities) = match rejected {
+            _ if is_complete => (ResponseCode::NoError, Vec::new()),
+            Some(nothing) => nothing,
+            None => return Err(ResolveError::Bogus),
+        };
         self.answers.extend(rest);
         Ok(Reply {
             answers: self.answers,
+            authorities,
             dnssec: DnssecStatus::Bogus,
-            ..Reply::empty(ResponseCode::NoError)
+            ..Reply::empty(code)
         })
     }
 }

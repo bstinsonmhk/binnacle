@@ -15,6 +15,7 @@ mod recursor;
 mod recursor_tests;
 mod roots;
 mod upstream_port;
+mod walk;
 
 use std::sync::Arc;
 
