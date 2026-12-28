@@ -3,8 +3,9 @@
 //! [`CachingResolver`] is what the pipeline calls. It answers from memory when it
 //! can. When it cannot, it asks the [`Resolver`](crate::resolve::Resolver),
 //! and this is where the work that causes is limited: one resolution per
-//! question however many clients ask, [`MAX_RESOLUTIONS`] at once, each for at
-//! most [`RESOLVE_DEADLINE`].
+//! question however many clients ask, [`MAX_RESOLUTIONS`] at once, of which
+//! [`MAX_RESOLUTIONS_PER_CLIENT`] for one client, each for at most
+//! [`RESOLVE_DEADLINE`].
 //!
 //! Entries are keyed by [`Question`](crate::dns::Question) alone. The DO and CD
 //! bits are not part of the key because a [`Reply`](crate::dns::Reply) always
@@ -33,6 +34,8 @@
 //!   We then see the full MINIMUM again and start a new period. The negative cap
 //!   here, and the one given to Hickory, bound how long that can go on.
 
+#[cfg(test)]
+mod properties;
 mod resolver;
 mod store;
 #[cfg(test)]
@@ -41,13 +44,20 @@ mod weight;
 
 use std::time::Duration;
 
-pub use self::resolver::{Answer, AnswerError, CachingResolver};
+pub use self::resolver::{Answer, AnswerError, CacheLookup, CachingResolver};
 
 /// Memory for stored replies.
 pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
 /// Resolutions in progress before new questions are refused. Clients waiting
 /// for the same resolution count once; cached answers do not count at all.
 pub const MAX_RESOLUTIONS: usize = 256;
+/// Resolutions that one client may have in progress. Without this, a device that
+/// asks for 52 slow names a second keeps everybody else out. Whoever starts a
+/// resolution is charged until it ends, even if they leave; joining is free.
+pub const MAX_RESOLUTIONS_PER_CLIENT: usize = 64;
+/// Clients waiting for resolutions before new ones are refused. One resolution
+/// can have any number of clients, and each costs memory.
+pub const MAX_WAITING: usize = 4096;
 /// The longest a resolution may run, and the longest a client waits for one.
 pub const RESOLVE_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -85,8 +95,9 @@ impl Default for CachePolicy {
 
 /// Counters since start, and current sizes. For `/metrics`.
 ///
-/// `hits + stale + misses` is the number of finished
-/// [`answer`](CachingResolver::answer) calls.
+/// `hits + stale + misses + remembered_failures` is the number of finished
+/// [`answer`](CachingResolver::answer) calls. The names mean what they mean in
+/// [`CacheLookup`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CacheStats {
     /// Replies stored now.
@@ -99,18 +110,40 @@ pub struct CacheStats {
     pub hits: u64,
     /// Questions answered with an expired reply.
     pub stale: u64,
-    /// All other questions, including those that failed.
+    /// Questions that the cache did not know, including those that were shed.
     pub misses: u64,
-    /// Misses failed at once because the question failed moments ago.
+    /// Questions failed at once because the same question failed moments ago.
     pub remembered_failures: u64,
     /// Misses that joined a resolution already in progress.
     pub coalesced: u64,
-    /// Misses refused because too many resolutions were in progress.
+    /// Questions refused because too many were being resolved or waiting.
     pub shed: u64,
+    /// The part of `shed` that was refused because of
+    /// [`MAX_RESOLUTIONS_PER_CLIENT`]: a sign of one device misbehaving.
+    pub shed_over_share: u64,
     /// Resolutions abandoned at [`RESOLVE_DEADLINE`].
     pub deadline_timeouts: u64,
     /// Early refreshes started.
     pub prefetches: u64,
     /// Replies removed, or refused, for lack of space.
     pub evictions: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// These are deliberate. The other tests mostly use the constants themselves,
+    /// so they would follow a slip of the finger instead of catching it.
+    #[test]
+    fn the_limits_are_the_agreed_ones() {
+        assert_eq!(MAX_BYTES, 33_554_432);
+        assert_eq!(MAX_RESOLUTIONS, 256);
+        assert_eq!(MAX_RESOLUTIONS_PER_CLIENT, 64);
+        assert_eq!(MAX_WAITING, 4_096);
+        assert_eq!(RESOLVE_DEADLINE.as_millis(), 5_000);
+        let policy = CachePolicy::default();
+        assert_eq!(policy.max_bytes, MAX_BYTES);
+        assert!(policy.serve_stale_for.is_zero() && !policy.prefetch && policy.min_ttl.is_zero());
+    }
 }

@@ -21,13 +21,13 @@ pub use self::{
     allowlist::Allowlist,
     blocklist::Blocklist,
     context::{
-        CacheLookup, Origin, Outcome, PolicyMatch, QueryContext, QueryRecord, Rule, Source, Stage,
-        Transport, Verdict,
+        Origin, Outcome, PolicyMatch, QueryContext, QueryRecord, Rule, Source, Stage, Transport,
+        Verdict,
     },
     local_zone::LocalZone,
 };
 use crate::{
-    cache::CachingResolver,
+    cache::{CacheLookup, CachingResolver},
     dns::{DnssecStatus, Reply},
     resolve::{ResolveError, ResolveRequest},
 };
@@ -101,12 +101,15 @@ impl Pipeline {
             question: context.question.clone(),
             flags: context.flags,
         };
-        let answer = self.answers.answer(&request, Instant::now()).await;
-        context.cache = answer.cache;
+        let answer = self
+            .answers
+            .answer(&request, context.client.into(), Instant::now())
+            .await;
+        context.cache = Some(answer.cache);
         context.upstream = answer.upstream;
         let stage = match answer.cache {
             CacheLookup::Hit | CacheLookup::Stale | CacheLookup::RememberedFailure => Stage::Cache,
-            CacheLookup::Miss | CacheLookup::NotConsulted => Stage::Resolver,
+            CacheLookup::Miss => Stage::Resolver,
         };
         let reply = answer.reply.unwrap_or_else(|error| {
             tracing::debug!(
@@ -242,7 +245,7 @@ mod tests {
         assert_eq!(reply.response_code, ResponseCode::ServFail);
         assert_eq!(record.outcome, Outcome::Failed);
         assert_eq!(record.stage, Stage::Resolver);
-        assert_eq!(record.cache, CacheLookup::Miss);
+        assert_eq!(record.cache, Some(CacheLookup::Miss));
         assert!(record.upstream.is_some_and(|time| time <= record.total));
         assert!(matches!(
             record.error,
@@ -265,13 +268,13 @@ mod tests {
         let (_, record) = pipeline.run(context(false)).await;
         assert_eq!(record.outcome, Outcome::Answered);
         assert_eq!(record.stage, Stage::Resolver);
-        assert_eq!(record.cache, CacheLookup::Miss);
+        assert_eq!(record.cache, Some(CacheLookup::Miss));
         assert!(record.upstream.is_some());
 
         let (_, record) = pipeline.run(context(false)).await;
         assert_eq!(record.outcome, Outcome::Cached);
         assert_eq!(record.stage, Stage::Cache);
-        assert_eq!(record.cache, CacheLookup::Hit);
+        assert_eq!(record.cache, Some(CacheLookup::Hit));
         assert_eq!(record.upstream, None);
         assert_eq!(record.dnssec, DnssecStatus::Insecure);
     }
@@ -290,7 +293,7 @@ mod tests {
     async fn a_remembered_failure_says_so_and_has_no_upstream_time() {
         let pipeline = pipeline(Arc::new(crate::resolve::Unimplemented));
         let (first, fresh) = pipeline.run(context(false)).await;
-        assert_eq!(fresh.cache, CacheLookup::Miss);
+        assert_eq!(fresh.cache, Some(CacheLookup::Miss));
         assert!(fresh.upstream.is_some());
 
         let (second, remembered) = pipeline.run(context(false)).await;
@@ -298,7 +301,7 @@ mod tests {
         assert_eq!(remembered.outcome, Outcome::Failed);
         assert_eq!(remembered.stage, Stage::Cache);
         assert_eq!(remembered.source, Source::Cache);
-        assert_eq!(remembered.cache, CacheLookup::RememberedFailure);
+        assert_eq!(remembered.cache, Some(CacheLookup::RememberedFailure));
         assert_eq!(remembered.upstream, None);
         // The cause is the same, whoever asks and whenever.
         assert_eq!(remembered.error, fresh.error);
@@ -311,6 +314,8 @@ mod tests {
         let pipeline = Arc::new(pipeline(Arc::new(Stuck)));
         let ask = |index: usize| {
             let mut context = context(false);
+            // 64 questions each, so that nobody goes over their share.
+            context.client = IpAddr::from([10, 0, 0, u8::try_from(index / 64).unwrap()]);
             context.question.name = format!("x{index}.test.").parse().unwrap();
             let pipeline = Arc::clone(&pipeline);
             tokio::spawn(async move { pipeline.run(context).await })
@@ -321,7 +326,7 @@ mod tests {
         let (reply, shed) = ask(MAX_RESOLUTIONS).await.unwrap();
         assert_eq!(shed.error, Some(AnswerError::Shed));
         assert_eq!(shed.failure_reason(), Some("shed"));
-        assert_eq!((shed.cache, shed.upstream), (CacheLookup::Miss, None));
+        assert_eq!((shed.cache, shed.upstream), (Some(CacheLookup::Miss), None));
         assert_eq!(reply.extended_error, Some(ExtendedError::Other));
 
         for query in running {
@@ -340,7 +345,7 @@ mod tests {
         pipeline.blocklist = Box::new(Always(reply(DnssecStatus::Unchecked)));
         let (_, record) = pipeline.run(context(false)).await;
         assert_eq!(record.outcome, Outcome::Blocked);
-        assert_eq!(record.cache, CacheLookup::NotConsulted);
+        assert_eq!(record.cache, None);
 
         pipeline.allowlist = Box::new(AllowEverything);
         let (_, record) = pipeline.run(context(false)).await;
@@ -369,11 +374,11 @@ mod tests {
                 assert_eq!(reply.dnssec, DnssecStatus::Bogus);
                 assert_eq!(
                     record.cache,
-                    if turn == 0 {
+                    Some(if turn == 0 {
                         CacheLookup::Miss
                     } else {
                         CacheLookup::Hit
-                    }
+                    })
                 );
                 if checking_disabled {
                     assert_eq!(reply.response_code, ResponseCode::NoError);

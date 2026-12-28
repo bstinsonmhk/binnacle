@@ -7,7 +7,10 @@ use binnacle_dns::{
     PROJECT_NAME, app,
     config::{self, Config, Invocation},
 };
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::{
+    runtime::{self, Handle, Runtime},
+    signal::unix::{SignalKind, signal},
+};
 use tracing_subscriber::{
     filter::{LevelFilter, ParseError, Targets},
     layer::SubscriberExt,
@@ -26,6 +29,19 @@ const CRATES_THAT_LOG_NAMES: [&str; 3] = ["hickory_net", "hickory_proto", "hicko
 /// The most worker threads to start unless told otherwise. A home needs no more,
 /// and a node with 32 cores should not get 32 threads that do nothing.
 const MAX_WORKER_THREADS: usize = 4;
+
+/// Threads that resolve names, on a runtime of their own because checking
+/// signatures can keep a thread busy for a long time.
+///
+/// Two, so that one long computation leaves a thread for the next name, and so
+/// that a small node with four cores keeps two for cached answers whatever name
+/// servers send. A home does not have enough new names to need more.
+const RESOLUTION_THREADS: usize = 2;
+
+/// Stack for each thread of both runtimes. Validation recurses, and a forged
+/// reply can drive it past Tokio's 2 MiB in a debug build. The memory is used
+/// only when it is touched.
+const THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 fn main() -> ExitCode {
     let invocation = config::load(env::args().skip(1), |name| env::var(name).ok());
@@ -63,12 +79,14 @@ fn serve(config: Config) -> ExitCode {
         },
         NonZeroUsize::get,
     );
-    let result = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(threads)
-        .enable_all()
-        .build()
+    let result = start_runtimes(threads)
         .map_err(|error| format!("cannot start the async runtime: {error}"))
-        .and_then(|runtime| runtime.block_on(run(config)));
+        .and_then(|(main, resolutions)| {
+            let result = main.block_on(run(config, resolutions.handle().clone()));
+            // Do not wait for a resolution that is in the middle of computing.
+            resolutions.shutdown_background();
+            result
+        });
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -78,7 +96,23 @@ fn serve(config: Config) -> ExitCode {
     }
 }
 
-async fn run(config: Config) -> Result<(), String> {
+/// The runtime for everything but resolutions, and the one for those.
+fn start_runtimes(threads: usize) -> std::io::Result<(Runtime, Runtime)> {
+    let start = |name, threads| {
+        runtime::Builder::new_multi_thread()
+            .thread_name(name)
+            .worker_threads(threads)
+            .thread_stack_size(THREAD_STACK_BYTES)
+            .enable_all()
+            .build()
+    };
+    Ok((
+        start("serve", threads)?,
+        start("resolve", RESOLUTION_THREADS)?,
+    ))
+}
+
+async fn run(config: Config, resolutions: Handle) -> Result<(), String> {
     let handler = |kind| signal(kind).map_err(|error| format!("cannot handle signals: {error}"));
     let mut terminate = handler(SignalKind::terminate())?;
     let mut interrupt = handler(SignalKind::interrupt())?;
@@ -88,7 +122,7 @@ async fn run(config: Config) -> Result<(), String> {
             _ = interrupt.recv() => {}
         }
     };
-    app::run(config, shutdown)
+    app::run(config, resolutions, shutdown)
         .await
         .map_err(|error| error.to_string())
 }

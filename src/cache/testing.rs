@@ -1,5 +1,7 @@
 //! Questions, records and replies for the tests of this module.
 
+use std::net::{IpAddr, Ipv4Addr};
+
 use hickory_proto::{
     op::ResponseCode,
     rr::{
@@ -8,7 +10,19 @@ use hickory_proto::{
     },
 };
 
-use crate::dns::{DnssecStatus, Question, Reply};
+use crate::{
+    client::ClientGroup,
+    dns::{DnssecStatus, Question, Reply},
+};
+
+/// The client of tests that need only one.
+pub(super) const ME: ClientGroup = ClientGroup::LOCAL;
+
+/// One client out of many.
+pub(super) fn client(number: usize) -> ClientGroup {
+    let number = u32::try_from(number).unwrap();
+    IpAddr::from(Ipv4Addr::from_bits(number)).into()
+}
 
 pub(super) fn question(name: &str) -> Question {
     Question {
