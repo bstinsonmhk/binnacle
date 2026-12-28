@@ -42,9 +42,13 @@ const PRUNE_ROWS: i64 = 500;
 const VACUUM_PAGES: i64 = 256;
 
 /// The part of the size limit that is left for the write-ahead log. It grows to
-/// about 4 MiB before SQLite moves it into the database, and further while a slow
-/// reader is in the way.
+/// about 4 MiB before SQLite moves it into the database, and up to this while a slow
+/// reader is in the way. One batch of queries fits as well.
 const WAL_ALLOWANCE: u64 = 8 * 1024 * 1024;
+
+/// How far ahead of the clock a query may be. More means that the clock was wrong
+/// when it was stored.
+const AHEAD: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// When to delete old queries.
 #[derive(Clone, Copy, Debug)]
@@ -138,12 +142,16 @@ pub struct Usage {
     /// Bytes of the main file. More than `database_bytes` while the write-ahead log
     /// holds the news that the database has shrunk.
     main_bytes: u64,
+    /// Bytes of the write-ahead log.
+    wal_bytes: u64,
     /// Bytes of the database that hold something.
     live_bytes: u64,
     /// Bytes of the database, free pages included.
     database_bytes: u64,
     /// When the oldest query arrived.
     pub oldest: Option<SystemTime>,
+    /// When the newest one did.
+    newest: Option<SystemTime>,
 }
 
 /// What one round of [`Store::maintain`] did.
@@ -153,6 +161,8 @@ pub struct Maintained {
     pub pruned: Option<(Pruned, u64)>,
     /// Whether there is more to do.
     pub more: bool,
+    /// Whether there is no room for new queries.
+    pub full: bool,
 }
 
 /// The open database.
@@ -213,21 +223,28 @@ impl Store {
         };
         let page = number("page_size")?;
         let (pages, free) = (number("page_count")?, number("freelist_count")?);
-        let oldest: Option<i64> =
+        // Two statements, because SQLite finds only one end of the table at a time.
+        let end = |sql| {
             self.connection
-                .query_row("SELECT min(id) FROM queries", (), |row| row.get(0))?;
+                .query_row(sql, (), |row| row.get::<_, Option<i64>>(0))
+        };
+        let oldest = end("SELECT min(id) FROM queries")?;
+        let newest = end("SELECT max(id) FROM queries")?;
         let size = |path: &Path| fs::metadata(path).map_or(0, |file| file.len());
         let aside = schema::aside(&self.path);
         let aside_bytes = size(&aside) + size(&beside(&aside, "-wal"));
         let main_bytes = size(&self.path);
-        let extra = ["-wal", "-shm"].map(|end| size(&beside(&self.path, end)));
+        let wal_bytes = size(&beside(&self.path, "-wal"));
+        let shm_bytes = size(&beside(&self.path, "-shm"));
         Ok(Usage {
-            file_bytes: main_bytes + extra.iter().sum::<u64>() + aside_bytes,
+            file_bytes: main_bytes + wal_bytes + shm_bytes + aside_bytes,
             aside_bytes,
             main_bytes,
+            wal_bytes,
             live_bytes: pages.saturating_sub(free) * page,
             database_bytes: pages * page,
             oldest: oldest.map(time_of),
+            newest: newest.map(time_of),
         })
     }
 
@@ -244,11 +261,37 @@ impl Store {
         if usage.aside_bytes > 0 && self.forget_aside(&usage, now, trust, limits)? {
             usage = self.usage()?;
         }
+        if usage.file_bytes > limits.max_bytes {
+            let blocked = !self.checkpoint()?;
+            usage = self.usage()?;
+            if blocked && usage.wal_bytes > WAL_ALLOWANCE {
+                // Deleting would only make it longer.
+                return Ok(Maintained {
+                    full: true,
+                    ..Maintained::default()
+                });
+            }
+        }
         let expiry = |age| now.checked_sub(age).unwrap_or(SystemTime::UNIX_EPOCH);
         let cutoff = expiry(limits.retention);
         let older_than = |time| usage.oldest.is_some_and(|oldest| oldest < time);
         let (start, stop) = limits.sizes();
 
+        // Until there is room, nothing may be added: somebody who asks faster than we
+        // delete could otherwise fill the disk.
+        let full = |pruning| {
+            pruning == Some(Pruned::Size)
+                || usage.live_bytes > start
+                || usage.file_bytes > limits.max_bytes
+        };
+        if trust && usage.newest.is_some_and(|newest| newest > now + AHEAD) {
+            let rows = self.delete_oldest(first_id(now + AHEAD), i64::MAX)?;
+            return Ok(Maintained {
+                pruned: Some((Pruned::Age, rows)),
+                more: rows > 0,
+                full: full(None),
+            });
+        }
         let continuing = self.pruning;
         self.pruning = if trust
             && (older_than(expiry(limits.retention + limits.grace()))
@@ -267,10 +310,11 @@ impl Store {
                 Pruned::Age => first_id(cutoff),
                 Pruned::Size => i64::MAX,
             };
-            let rows = self.delete_oldest(before)?;
+            let rows = self.delete_oldest(0, before)?;
             return Ok(Maintained {
                 pruned: Some((reason, rows)),
                 more: rows > 0,
+                full: full(Some(reason)),
             });
         }
 
@@ -282,13 +326,15 @@ impl Store {
             usage = self.usage()?;
             usage.database_bytes < before
         };
-        // Deleting more queries would not help here: that makes the write-ahead log
-        // longer still.
-        if !more && (usage.main_bytes > usage.database_bytes || usage.file_bytes > limits.max_bytes)
-        {
+        if !more && usage.main_bytes > usage.database_bytes {
             self.checkpoint()?;
+            usage = self.usage()?;
         }
-        Ok(Maintained { pruned: None, more })
+        Ok(Maintained {
+            pruned: None,
+            more,
+            full: usage.file_bytes > limits.max_bytes,
+        })
     }
 
     /// Deletes a damaged log that was set aside, if it is too old or takes space that
@@ -323,17 +369,19 @@ impl Store {
         Ok(true)
     }
 
-    fn delete_oldest(&mut self, before: i64) -> Result<u64, StoreError> {
+    /// Deletes the oldest queries with ids in this range, as many as one transaction
+    /// should.
+    fn delete_oldest(&mut self, from: i64, before: i64) -> Result<u64, StoreError> {
         let transaction = self.connection.transaction()?;
         let mut rows = 0;
         {
             let (mut clients, mut names) = (BTreeSet::new(), BTreeSet::new());
             let mut delete = transaction.prepare(
                 "DELETE FROM queries WHERE id IN
-                     (SELECT id FROM queries WHERE id < ?1 ORDER BY id LIMIT ?2)
+                     (SELECT id FROM queries WHERE id >= ?1 AND id < ?2 ORDER BY id LIMIT ?3)
                  RETURNING client, name",
             )?;
-            let mut deleted = delete.query(params![before, PRUNE_ROWS])?;
+            let mut deleted = delete.query(params![from, before, PRUNE_ROWS])?;
             while let Some(row) = deleted.next()? {
                 rows += 1;
                 clients.insert(row.get::<_, i64>(0)?);
@@ -362,8 +410,8 @@ impl Store {
     /// the files smaller; SQLite does it by itself only after another 4 MiB.
     ///
     /// Does not wait for readers. If one is in the way, SQLite moves what it can, and
-    /// the next round of maintenance tries again.
-    fn checkpoint(&self) -> Result<(), StoreError> {
+    /// the next round of maintenance tries again. Returns whether it is empty now.
+    fn checkpoint(&self) -> Result<bool, StoreError> {
         self.connection.busy_timeout(Duration::ZERO)?;
         let blocked = self
             .connection
@@ -371,10 +419,11 @@ impl Store {
                 row.get::<_, bool>(0)
             });
         self.connection.busy_timeout(BUSY_TIMEOUT)?;
-        if blocked? {
+        let blocked = blocked?;
+        if blocked {
             tracing::debug!("a reader keeps the query log from giving back disk space");
         }
-        Ok(())
+        Ok(!blocked)
     }
 
     /// Gives some free pages up. The files shrink at the next checkpoint.
@@ -440,11 +489,11 @@ impl<'t> Insert<'t> {
     fn event(&mut self, event: &Event, anonymise: bool) -> rusqlite::Result<()> {
         let record = &event.record;
         let client = self.client(text::client(record.client, anonymise))?;
-        let reversed = text::reversed(&record.question.name);
+        let reversed = text::stored_reversed(&record.question.name);
         let name = match find(&mut self.find_name, &reversed)? {
             Some(id) => id,
             None => {
-                let name = text::presentation(&record.question.name);
+                let name = text::stored(&record.question.name);
                 self.add_name
                     .query_row([&reversed, &name], |row| row.get(0))?
             }

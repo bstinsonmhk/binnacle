@@ -64,6 +64,7 @@ pub fn start(
             store: None,
             batch: Vec::new(),
             failures: 0,
+            full: false,
             reported_drops: 0,
             next_notice: Instant::now(),
         }
@@ -91,6 +92,9 @@ struct Writer {
     batch: Vec<Arc<Event>>,
     /// In a row.
     failures: u32,
+    /// Whether there is no room for new queries. The batch then waits, the queue fills
+    /// up, and what does not fit into it is dropped and counted.
+    full: bool,
     reported_drops: u64,
     next_notice: Instant,
 }
@@ -136,9 +140,14 @@ impl Writer {
             if self.batch.is_empty() {
                 return;
             }
-            if let Err(error) = self.write() {
-                self.failed(&error);
-                break;
+            let written = if self.full { Ok(()) } else { self.write() };
+            match written.and_then(|()| self.maintain()) {
+                Ok(more) if self.full && !more => break,
+                Ok(_) => {}
+                Err(error) => {
+                    self.failed(&error);
+                    break;
+                }
             }
         }
         self.metrics.dropped.inc_by(self.batch.len() as u64);
@@ -148,10 +157,19 @@ impl Writer {
     /// Stores the batch if asked to, and deletes some old queries. Returns whether
     /// to come back at once. After a failure, waits before it returns.
     fn round(&mut self, intake: &Intake, write: bool) -> bool {
-        let result = if write { self.write() } else { Ok(()) };
+        let result = if write && !self.full {
+            self.write()
+        } else {
+            Ok(())
+        };
         let error = match result.and_then(|()| self.maintain()) {
             Ok(more) => {
                 self.worked();
+                if self.full && !more {
+                    // Only a reader can be in the way.
+                    intake.sleep(Instant::now() + RETRY);
+                    return true;
+                }
                 return more;
             }
             Err(error) => error,
@@ -201,6 +219,7 @@ impl Writer {
         let now = SystemTime::now();
         let trust = self.clock.trusts(now, Instant::now());
         let done = store.maintain(now, trust, &self.settings.limits)?;
+        self.full = done.full;
         if let Some((reason, rows)) = done.pruned {
             self.metrics.prune(reason, rows);
         }

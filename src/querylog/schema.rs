@@ -1,8 +1,9 @@
 //! The database file: opening it, its settings, and its tables.
 //!
 //! **Layout.** Names, client addresses and list names repeat all the time, so each
-//! is stored once and `queries` holds numbers. That makes a query about 100 bytes
-//! on disk, indexes included. For people and scripts there is the view
+//! is stored once and `queries` holds numbers. That makes a query 90 bytes on
+//! disk if its name is known, indexes included, about 240 if the name is new, and
+//! about 820 if it is new and as long as names can be. For people and scripts there is the view
 //! `query_log`, which shows everything as text; its columns are an interface, the
 //! tables are not.
 //!
@@ -54,6 +55,11 @@ const MIGRATIONS: &[&str] = &[include_str!("schema_v1.sql")];
 /// How much the write-ahead log keeps of the disk after it was moved into the
 /// database. Keeping it means that a full disk does not stop the log at once.
 const WAL_KEEP_BYTES: i64 = 4 * 1024 * 1024;
+
+/// Overwrites deleted queries with zeros, whole pages that become free included. "FAST"
+/// would leave those as they are, and most queries are deleted by the page. The cost
+/// is lost in the noise of the measurements.
+const SECURE_DELETE: &str = "ON";
 
 /// Memory for pages of the database, in KiB (the sign tells SQLite so).
 const PAGE_CACHE: i64 = -4 * 1024;
@@ -160,6 +166,7 @@ pub fn open(path: &Path) -> Result<Connection, StoreError> {
     }
     connection.pragma_update(None, "synchronous", "NORMAL")?;
     connection.pragma_update_and_check(None, "journal_size_limit", WAL_KEEP_BYTES, |_| Ok(()))?;
+    connection.pragma_update_and_check(None, "secure_delete", SECURE_DELETE, |_| Ok(()))?;
     settings(&connection)?;
     migrate(&mut connection, version, MIGRATIONS)?;
     Ok(connection)
@@ -278,6 +285,7 @@ mod tests {
         assert_eq!(number("user_version").unwrap(), 1);
         assert_eq!(number("auto_vacuum").unwrap(), 2, "incremental");
         assert_eq!(number("synchronous").unwrap(), 1, "normal");
+        assert_eq!(number("secure_delete").unwrap(), 1, "on, not fast");
         assert_eq!(number("temp_store").unwrap(), 2, "memory");
         drop(log);
         // Opening it again changes nothing, and it is still a WAL database.
