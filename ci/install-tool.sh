@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs a pinned release binary into ~/.local/bin after checking its SHA-256.
-# Usage: install-tool.sh cargo-deny|actionlint
+# Usage: install-tool.sh cargo-deny|actionlint|cargo-llvm-cov|cargo-mutants
 set -euo pipefail
 
 case "${1:-}" in
@@ -17,8 +17,20 @@ case "${1:-}" in
         url=https://github.com/rhysd/actionlint/releases/download/v$version/actionlint_${version}_linux_amd64.tar.gz
         member=actionlint
         ;;
+    cargo-llvm-cov)
+        version=0.9.4
+        sha256=bbb821cd0a04d712d80a667724b86139373fdf534e51cdbf158ece6d90613267
+        url=https://github.com/taiki-e/cargo-llvm-cov/releases/download/v$version/cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz
+        member=cargo-llvm-cov
+        ;;
+    cargo-mutants)
+        version=27.1.0
+        sha256=dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e
+        url=https://github.com/sourcefrog/cargo-mutants/releases/download/v$version/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz
+        member=cargo-mutants
+        ;;
     *)
-        echo "usage: $0 cargo-deny|actionlint" >&2
+        echo "usage: $0 cargo-deny|actionlint|cargo-llvm-cov|cargo-mutants" >&2
         exit 2
         ;;
 esac
