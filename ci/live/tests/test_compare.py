@@ -6,6 +6,7 @@ A comparator that cannot say WRONG is worse than none, so every verdict and ever
 rule that can turn a job red has a test that makes it do so.
 """
 
+import errno
 import json
 import os
 import socket
@@ -687,10 +688,18 @@ class FakeResolver:
 
     def __init__(self, bad=False):
         self.bad = bad
-        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.udp.bind(("127.0.0.1", 0))
-        self.port = self.udp.getsockname()[1]
-        self.tcp = socket.create_server(("127.0.0.1", self.port))
+        while True:
+            self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.udp.bind(("127.0.0.1", 0))
+            self.port = self.udp.getsockname()[1]
+            try:
+                self.tcp = socket.create_server(("127.0.0.1", self.port))
+                break
+            except OSError as error:
+                self.udp.close()
+                # A port that is free for UDP may be taken for TCP.
+                if error.errno != errno.EADDRINUSE:
+                    raise
         threading.Thread(target=self.serve_udp, daemon=True).start()
         threading.Thread(target=self.serve_tcp, daemon=True).start()
 

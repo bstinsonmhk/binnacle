@@ -198,6 +198,16 @@ jobs:
           curl --silent --output out/metrics.txt http://127.0.0.1:8080/metrics || true
           sudo pkill -INT tcpdump || true
           sudo chown -R "$USER" out
+      # The job log is the only evidence that everyone can read. This cannot change
+      # the verdict: the comparison above has already been judged.
+      - name: Explain the rows that are WRONG
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 12
+        run: |
+          docker stop dns >/dev/null || true
+          ci/live/explain-wrong.sh binnacle-dns:ci out/results.json out/explain
+          sudo chown -R "$USER" out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
