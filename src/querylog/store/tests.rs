@@ -333,29 +333,35 @@ fn a_lower_limit_shrinks_the_file() {
     }
     let small = limits(30, 16 * 1024 * 1024);
     assert!(store.usage().unwrap().database_bytes > small.max_bytes);
-    // Somebody who is reading keeps the write-ahead log in use, but costs nothing
-    // else, neither time nor queries.
+    // Somebody who is reading keeps the write-ahead log in use. It must not grow
+    // without end meanwhile, and nobody waits.
     let reader = schema::open_read_only(&directory.log()).unwrap();
     reader
         .execute_batch("BEGIN; SELECT count(*) FROM names")
         .unwrap();
     maintain(&mut store, at(150_000), &small);
-    let kept = count(&store, "SELECT count(*) FROM queries");
-    assert!(store.usage().unwrap().file_bytes > small.max_bytes);
     let started = std::time::Instant::now();
-    assert_eq!(maintain(&mut store, at(150_000), &small), []);
+    let blocked = Maintained {
+        full: true,
+        ..Maintained::default()
+    };
+    let done = store.maintain(at(150_000), true, &small).unwrap();
+    assert_eq!(done, blocked);
     assert!(started.elapsed() < BUSY_TIMEOUT, "waits for the reader");
+    let wal = store.usage().unwrap().wal_bytes;
+    assert!(wal < WAL_ALLOWANCE * 3 / 2, "{wal}");
 
-    // The next round after that gives the space back, while the log stays open.
+    // The next rounds after that give the space back, while the log stays open.
     reader.execute_batch("COMMIT").unwrap();
-    assert_eq!(maintain(&mut store, at(150_000), &small), []);
+    maintain(&mut store, at(150_000), &small);
+    assert!(!store.maintain(at(150_000), true, &small).unwrap().full);
+    let kept = count(&store, "SELECT count(*) FROM queries");
     let mut size = 0;
     for end in ["", "-wal", "-shm"] {
         size += fs::metadata(beside(&directory.log(), end)).unwrap().len();
     }
     assert_eq!(size, store.usage().unwrap().file_bytes);
     assert!(size <= small.max_bytes, "{size}");
-    assert_eq!(count(&store, "SELECT count(*) FROM queries"), kept);
     assert!(kept > 20_000, "{kept}");
 }
 
@@ -497,4 +503,21 @@ fn measure_hostile_names() {
     }
     let bytes = store.usage().unwrap().live_bytes;
     eprintln!("{} bytes for each query", bytes / 50_000);
+}
+
+/// Most queries are deleted together with the pages they are on, which then lie
+/// unused in the file.
+#[test]
+fn deleted_queries_are_not_in_free_pages_either() {
+    let directory = Directory::new();
+    let mut store = Store::open(&directory.log()).unwrap();
+    let old = (0..5000).map(|n| record(&format!("private-{n}.test."), at(0)));
+    store.write(&run(), &events(0, old), false).unwrap();
+    let new = record("new.test.", at(40 * DAY));
+    store.write(&run(), &events(5000, [new]), false).unwrap();
+    maintain(&mut store, at(40 * DAY), &limits(30, PLENTY));
+    assert!(count(&store, "PRAGMA freelist_count") > 50);
+    drop(store);
+    let content = fs::read(directory.log()).unwrap();
+    assert!(!content.windows(8).any(|window| window == b"private-"));
 }

@@ -2,8 +2,10 @@
 //!
 //! Many small machines have no battery for their clock. One that starts far in the
 //! future makes every stored query look too old, and deleting them cannot be undone
-//! once the time is corrected. So after a leap forward nothing is deleted for its
-//! age until the new time has lasted for a while. The size limit always applies.
+//! once the time is corrected. One that starts in the past makes them look as if they
+//! came from the future, and those are deleted too. So after a leap either way nothing
+//! is deleted for its age until the new time has lasted for a while. The size limit
+//! always applies.
 
 use std::{
     fs,
@@ -47,7 +49,7 @@ impl Clock {
             }
         } else if leapt(last, now) {
             tracing::info!(
-                "the clock is more than a day ahead of the last use of the query log; for one \
+                "the clock is more than a day away from the last use of the query log; for one \
                  day, no queries are deleted for their age, in case the clock is wrong"
             );
             self.leap = Some((last, uptime));
@@ -57,7 +59,11 @@ impl Clock {
 }
 
 fn leapt(from: SystemTime, to: SystemTime) -> bool {
-    to.duration_since(from).is_ok_and(|ahead| ahead > DOUBT)
+    let distance = match to.duration_since(from) {
+        Ok(ahead) => ahead,
+        Err(behind) => behind.duration(),
+    };
+    distance > DOUBT
 }
 
 #[cfg(test)]
@@ -96,8 +102,15 @@ mod tests {
         assert!(!clock.trusts(at(900 * DAY), start));
         assert!(!clock.trusts(at(900 * DAY + HOUR), after(HOUR)));
         assert!(clock.trusts(at(2 * HOUR), after(2 * HOUR)));
-        // Backwards deletes nothing, so it needs no doubt.
-        assert!(clock.trusts(at(0), after(2 * HOUR + 1)));
+
+        // The same the other way: a start in the past, until the time is known.
+        let mut clock = Clock {
+            last: Some(at(900 * DAY)),
+            leap: None,
+        };
+        assert!(!clock.trusts(at(0), start));
+        assert!(!clock.trusts(at(60), after(60)));
+        assert!(clock.trusts(at(900 * DAY + 90), after(90)));
     }
 
     #[test]

@@ -72,6 +72,56 @@ pub fn outcome(outcome: Outcome) -> &'static str {
     }
 }
 
+/// The longest name to store. Host names have at most 253 characters, so they are
+/// always stored whole. Only names full of odd bytes are longer, up to four times,
+/// and nobody should be able to push everybody else's queries out of the log at that
+/// rate.
+const MAX_STORED: usize = 255;
+
+/// Stands for the labels that were left out. No name can look like this, because a
+/// real parenthesis gets a backslash.
+const CUT: &str = "(cut)";
+
+/// [`presentation`] for the database: without the first labels if it is too long.
+pub fn stored(name: &Name) -> String {
+    let text = presentation(name);
+    if text.len() <= MAX_STORED {
+        return text;
+    }
+    let mut labels = kept(name);
+    labels.push(CUT.to_owned());
+    labels.reverse();
+    labels.join(".")
+}
+
+/// [`reversed`] for the database, with the same labels as [`stored`]. What is kept is
+/// the end of the name, so searching for everything under a domain still works.
+pub fn stored_reversed(name: &Name) -> String {
+    let text = reversed(name);
+    if text.len() <= MAX_STORED {
+        return text;
+    }
+    let mut labels = kept(name);
+    labels.push(CUT.to_owned());
+    labels.join(".")
+}
+
+/// The last labels, as many as fit, the last one first.
+fn kept(name: &Name) -> Vec<String> {
+    let mut left = MAX_STORED - CUT.len();
+    name.iter()
+        .rev()
+        .map(|label| join(std::iter::once(label)))
+        .take_while(|label| match left.checked_sub(label.len() + 1) {
+            Some(rest) => {
+                left = rest;
+                true
+            }
+            None => false,
+        })
+        .collect()
+}
+
 /// The address to record: as it is, or shortened to its network.
 pub fn client(address: IpAddr, anonymise: bool) -> IpAddr {
     match address.to_canonical() {
@@ -173,6 +223,29 @@ mod tests {
         let text = presentation(&name);
         assert_eq!(text.len(), 250 * 4 + 3);
         assert!(text.bytes().all(|byte| byte.is_ascii_graphic()));
+    }
+
+    #[test]
+    fn only_names_that_are_no_host_names_are_cut() {
+        // As long as a host name can be.
+        let (plain, short) = ([b'a'; 63], [b'b'; 61]);
+        let longest = name(&[&short, &plain, &plain, &plain]);
+        assert_eq!(stored(&longest).len(), 253);
+        assert_eq!(stored(&longest), presentation(&longest));
+        assert_eq!(stored_reversed(&longest), reversed(&longest));
+
+        let odd = [0xff; 40];
+        let hostile = name(&[b"1", &odd, &odd, b"ads", b"com"]);
+        let label = r"\255".repeat(40);
+        assert_eq!(stored(&hostile), format!("(cut).{label}.ads.com"));
+        assert_eq!(stored_reversed(&hostile), format!("com.ads.{label}.(cut)"));
+        // Not even the last label fits.
+        let label = [0; 63];
+        let hostile = name(&[&label, &label, &label]);
+        assert_eq!(stored(&hostile), "(cut)");
+        assert_eq!(stored_reversed(&hostile), "(cut)");
+        // Somebody who asks for the marker does not get it.
+        assert_eq!(stored(&name(&[b"(cut)", b"com"])), r"\(cut\).com");
     }
 
     #[test]

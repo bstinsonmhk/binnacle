@@ -153,7 +153,7 @@ sqlite3 -readonly query-log.sqlite3 \
 | `event_id`, `instance` | The id is unique among all instances, and the same as `event.id` in the JSON events |
 | `time` | Arrival, in UTC, to the millisecond |
 | `client`, `protocol` | Address; `udp` or `tcp` |
-| `name`, `type` | What was asked. Odd bytes in names are escaped as `\DDD`. |
+| `name`, `type` | What was asked. Odd bytes in names are escaped as `\DDD`. If that makes a name longer than 255 characters, its first labels are left out and it begins with `(cut)`. No host name is that long. |
 | `rcode` | `NOERROR`, `NXDOMAIN`, `SERVFAIL`, ... |
 | `outcome` | `answered`, `blocked`, `allowed` (an allow rule matched, then answered; `cache` says from where), `cached`, `failed` |
 | `list`, `allow` | [Label](#blocking) of the first blocklist that has the name, and the allow rule that matched, or NULL. An allowed name can have both, so look at `outcome` to see what was blocked. |
@@ -168,9 +168,13 @@ Requests that are refused without a lookup are not in the log, only in `binnacle
 
 **What can be lost.** A crash loses the last 5 seconds. A power failure usually loses the last half minute, but does not damage the file. That is a choice in favour of SD cards, which wear out if every batch is forced to the disk.
 
-**Limits.** The oldest queries are deleted once they are older than the retention, up to an hour late, or once the log is too large. The size includes SQLite's extra files, and the file does shrink if you lower the limit. If another program is reading the log for a long time, SQLite's `-wal` file grows until it is done. The space comes back within about 10 seconds after that.
+**Limits.** The oldest queries are deleted once they are older than the retention, up to an hour late, or once the log is too large. The size includes SQLite's extra files, and the file does shrink if you lower the limit. The limit also holds if somebody asks faster than old queries can be deleted. New ones then go missing, and are counted in `binnacle_query_log_dropped_total`. The same happens if the log is full and another program reads it for a long time. The files can then exceed the limit by a few megabytes until that is done.
 
-**If the clock leaps** more than a day ahead of when the log was last used, nothing is deleted for its age during the next 24 hours. So a machine that starts with a clock far in the future keeps its log, if the time is corrected within a day and Binnacle is not restarted meanwhile. The same delay applies after the server was off for more than a day. The size limit always applies.
+**How much fits.** A query takes about 90 bytes if its name is in the log already, 240 if the name is new, and at most about 820. So 1 GiB holds at least 1.2 million queries, and usually about ten times as many. A device that asks for new names as fast as it can still pushes out everything older within minutes.
+
+**What is deleted** is overwritten in the database. The last few megabytes can remain in the `-wal` file for a while, and an SD card or SSD may keep old copies that no program can reach. Copies you made are yours to delete.
+
+**If the clock leaps** more than a day away from when the log was last used, in either direction, nothing is deleted for its age during the next 24 hours. So a machine that starts with a clock far in the future keeps its log, if the time is corrected within a day and Binnacle is not restarted meanwhile. The same delay applies after the server was off for more than a day. After that, queries dated more than a day in the future are deleted too: they were stored while the clock was wrong. The size limit always applies.
 
 | Problem | What happens |
 | --- | --- |
@@ -205,6 +209,8 @@ With `--query-events`, stdout gets one line of JSON per query. Messages about th
 | `ecs.version` | `8.11.0` |
 
 If nobody reads stdout fast enough, events are dropped and counted. DNS does not wait.
+
+**Binnacle does not limit how much it prints.** One device can cause thousands of events a second, up to about 2 KB each. If stdout ends up in a file, as with Docker's default log driver, limit and rotate that file (`--log-opt max-size=10m --log-opt max-file=3`). Kubernetes rotates container logs by itself.
 
 ## What is not answered
 

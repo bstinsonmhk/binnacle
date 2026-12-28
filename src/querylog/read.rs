@@ -390,12 +390,12 @@ impl LogReader {
             Some(NameFilter::Suffix(name)) if name.is_root() => {}
             Some(NameFilter::Exact(name)) => {
                 conditions.add("q.name = (SELECT id FROM names WHERE reversed = :name)");
-                conditions.with(":name", text::reversed(&LowerName::new(name)));
+                conditions.with(":name", text::stored_reversed(&LowerName::new(name)));
             }
             Some(NameFilter::Suffix(name)) => {
                 // Everything under com.example starts with "com.example.", and "/"
                 // is the character after ".".
-                let name = text::reversed(&LowerName::new(name));
+                let name = text::stored_reversed(&LowerName::new(name));
                 let (low, high) = (format!("{name}."), format!("{name}/"));
                 let names: i64 = self.connection.query_row(
                     "SELECT count(*) FROM (SELECT 1 FROM names

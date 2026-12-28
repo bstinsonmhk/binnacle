@@ -259,16 +259,40 @@ fn a_full_disk_stops_the_log_and_loses_nothing_stored() {
 #[allow(clippy::cast_precision_loss)]
 fn measure_the_writer() {
     let mut out = std::io::stderr();
-    for (what, distinct) in [("2,000 names", 2_000), ("every name new", u64::MAX)] {
+    let long = "x".repeat(60);
+    let long = format!("{long}.{long}.{long}.example.com");
+    let small = 64 << 20;
+    for (what, distinct, domain, max_bytes) in [
+        ("2,000 names", 2_000, "some-service.example.com", 1 << 40),
+        ("new names", u64::MAX, "some-service.example.com", 1 << 40),
+        (
+            "new names, full",
+            u64::MAX,
+            "some-service.example.com",
+            small,
+        ),
+        ("long new names, full", u64::MAX, &long, small),
+    ] {
+        let limits = Limits {
+            retention: Duration::from_secs(30 * 86_400),
+            max_bytes,
+        };
         let directory = Directory::new();
         let mut store = Store::open(&directory.log()).unwrap();
         let mut took = Duration::ZERO;
         let mut slowest = Duration::ZERO;
-        let rows = 1_000_000;
+        // What the program wrote to files so far, the few lines of this test included.
+        let bytes_written = || -> u64 {
+            let io = fs::read_to_string("/proc/self/io").unwrap();
+            let line = io.lines().find_map(|line| line.strip_prefix("wchar: "));
+            line.unwrap().parse().unwrap()
+        };
+        let written = bytes_written();
+        let rows = 400_000;
         for first in (0..rows).step_by(BATCH_ROWS) {
             let names = (first..first + BATCH_ROWS as u64).map(|n| {
                 let mut record = record(
-                    &format!("host-{}.some-service.example.com.", (n * 7919) % distinct),
+                    &format!("host-{}.{domain}.", (n * 7919) % distinct),
                     SystemTime::now(),
                 );
                 record.client = std::net::Ipv4Addr::from_bits(0xc0a8_0100 + (n % 40) as u32).into();
@@ -277,17 +301,24 @@ fn measure_the_writer() {
             let batch = events(first, names);
             let started = Instant::now();
             store.write(&run(), &batch, false).unwrap();
+            while store
+                .maintain(SystemTime::now(), true, &limits)
+                .unwrap()
+                .more
+            {}
             let time = started.elapsed();
             took += time;
             slowest = slowest.max(time);
         }
         let rate = rows as f64 / took.as_secs_f64();
+        let kept = count(&store, "SELECT count(*) FROM queries");
         drop(store);
         let bytes = fs::metadata(directory.log()).unwrap().len();
         writeln!(
             out,
-            "{what}: {rate:.0} rows/s, slowest batch {slowest:?}, {} bytes per row",
-            bytes / rows
+            "{what}: {rate:.0} rows/s, slowest batch {slowest:?}, {} bytes per row, {} written",
+            bytes / kept.cast_unsigned(),
+            (bytes_written() - written) / rows
         )
         .unwrap();
     }
@@ -367,4 +398,61 @@ fn the_size_is_capped_during_a_flood() {
         largest <= CAP.cast_signed() * 3 / 2,
         "{largest} bytes with a cap of {CAP}, after {written} queries"
     );
+}
+
+/// The same with the longest host names, which are stored whole, and with somebody
+/// who reads all the time, so that the write-ahead log cannot be emptied.
+#[test]
+fn the_size_is_capped_although_somebody_reads() {
+    const CAP: u64 = 16 << 20;
+    let directory = Directory::new();
+    let path = directory.log();
+    let settings = Settings {
+        path: path.clone(),
+        limits: Limits {
+            retention: Duration::from_secs(30 * 86_400),
+            max_bytes: CAP,
+        },
+        anonymise: false,
+        run: run(),
+    };
+    let metrics = LogMetrics::register(&mut Registry::default());
+    let (queue, worker) = start(settings, metrics.clone(), worker::QUEUE_CAPACITY).unwrap();
+    let long = "x".repeat(61);
+    let mut sequence = 0;
+    let mut flood = |time| {
+        let started = Instant::now();
+        let mut largest = 0;
+        while started.elapsed() < time {
+            let names = (0..1000_u64).map(|n| {
+                let name = format!("n{}.{long}.{long}.{long}.example.", sequence + n);
+                record(&name, SystemTime::now())
+            });
+            for event in events(sequence, names) {
+                queue.push(event);
+            }
+            sequence += 1000;
+            let size = |end| fs::metadata(schema::beside(&path, end)).map_or(0, |file| file.len());
+            largest = largest.max(["", "-wal", "-shm"].map(size).iter().sum());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        largest
+    };
+    let alone = flood(Duration::from_secs(4));
+    assert!(alone <= CAP, "{alone}");
+    let reader = schema::open_read_only(&path).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM queries")
+        .unwrap();
+    let blocked = flood(Duration::from_secs(4));
+    assert!(blocked <= CAP * 5 / 4, "{blocked}");
+
+    // It goes on once the reader is done.
+    let written = metrics.written.get();
+    reader.execute_batch("COMMIT").unwrap();
+    let after = flood(Duration::from_secs(4));
+    assert!(after <= CAP * 5 / 4, "{after}");
+    assert!(metrics.written.get() > written + 10_000);
+    eprintln!("{alone} alone, {blocked} with a reader, {after} afterwards");
+    drop(worker.stop());
 }
