@@ -30,6 +30,9 @@ use crate::dns::{DnssecStatus, Reply};
 /// seven.
 const MAX_ALIASES: usize = 12;
 
+/// Zones above a bogus name to look at.
+const MAX_PARENTS: usize = 8;
+
 /// Resolves `name` and `kind`, with `ask` putting single questions to Hickory.
 pub(super) async fn resolve<F>(
     question: Name,
@@ -43,13 +46,17 @@ where
     let mut name = question;
     let mut visited = Vec::new();
     let mut chain = Chain::default();
+    // The last name found to be below an insecure zone.
+    let mut insecure: Option<Name> = None;
     loop {
         let sent = usage.queries();
         let result = ask(name.clone(), kind).await;
         let from_cache = usage.queries() == sent;
         chain.remember(&result);
         let mut rejected = None;
-        let (answers, bogus, denial) = match outcome::examine(&name, kind, result, usage)? {
+        let finding = outcome::examine(&name, kind, result, usage)?;
+        let finding = reconsider(finding, &name, kind, usage, &ask, &mut insecure).await;
+        let (answers, bogus, denial) = match finding {
             Finding::Answer {
                 records,
                 wildcard_proof,
@@ -95,7 +102,8 @@ where
         } else {
             let result = ask(name.clone(), RecordType::CNAME).await;
             chain.remember(&result);
-            outcome::examine(&name, RecordType::CNAME, result, usage)?
+            let alias = outcome::examine(&name, RecordType::CNAME, result, usage)?;
+            reconsider(alias, &name, RecordType::CNAME, usage, &ask, &mut insecure).await
         };
         let (target, records, wildcard_proof, dnssec) = match alias {
             Finding::Answer {
@@ -128,6 +136,68 @@ where
         // With everything cached, nothing else on the way gives other tasks a turn.
         tokio::task::yield_now().await;
     }
+}
+
+/// Corrects a finding that is only bogus because Hickory lost track of an insecure
+/// zone. Everything below such a zone is insecure (RFC 4035 section 5.2), but
+/// Hickory calls a zone bogus if its DS record is in an insecure zone.
+async fn reconsider<F>(
+    finding: Finding,
+    name: &Name,
+    kind: RecordType,
+    usage: &Usage,
+    ask: &impl Fn(Name, RecordType) -> F,
+    insecure: &mut Option<Name>,
+) -> Finding
+where
+    F: Future<Output = Result<Message, RecursorError>>,
+{
+    if !matches!(finding, Finding::Unproven { bogus: true, .. }) {
+        return finding;
+    }
+    // Not remembered if it is not: other records may give better directions.
+    if insecure.as_ref() != Some(name) {
+        if !is_below_insecure_zone(name, finding.apex(name), usage, ask).await {
+            return finding;
+        }
+        *insecure = Some(name.clone());
+    }
+    finding.without_validation(name, kind)
+}
+
+/// Whether `name` is in or below a zone that is proven to be insecure.
+///
+/// Goes from zone to parent zone. `apex` and the records on the way only say where
+/// to look next. What counts is Hickory's verdict on the SOA record of a zone above
+/// `name`: the first that is secure or insecure settles it.
+async fn is_below_insecure_zone<F>(
+    name: &Name,
+    apex: Option<Name>,
+    usage: &Usage,
+    ask: &impl Fn(Name, RecordType) -> F,
+) -> bool
+where
+    F: Future<Output = Result<Message, RecursorError>>,
+{
+    let mut below = apex.unwrap_or_else(|| name.clone());
+    for _ in 0..MAX_PARENTS {
+        // This name is in the zone above, if `below` is where a zone begins.
+        let above = below.base_name();
+        if above.is_root() {
+            return false;
+        }
+        let result = ask(above.clone(), RecordType::SOA).await;
+        let Ok(finding) = outcome::examine(&above, RecordType::SOA, result, usage) else {
+            return false;
+        };
+        match finding.zone_status(&above) {
+            Some(DnssecStatus::Secure) => return false,
+            Some(DnssecStatus::Insecure) => return true,
+            _ => {}
+        }
+        below = finding.apex(&above).unwrap_or(above);
+    }
+    false
 }
 
 /// The reply as collected so far.

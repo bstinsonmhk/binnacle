@@ -195,7 +195,7 @@ impl<P: ConnectionProvider> Resolver for HickoryResolver<P> {
         let mut name = Name::from(&question.name);
         name.set_fqdn(true);
 
-        let usage = Arc::new(Usage::default());
+        let usage = Arc::new(Usage::new(request.stats.clone()));
         let ask = |name, kind| self.ask(name, kind, &usage);
         let mut reply = chase::resolve(name.clone(), question.record_type, &usage, ask).await;
         let failed = !matches!(&reply, Ok(reply) if reply.dnssec != DnssecStatus::Bogus);

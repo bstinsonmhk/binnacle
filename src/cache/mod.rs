@@ -45,6 +45,7 @@ mod weight;
 use std::time::Duration;
 
 pub use self::resolver::{Answer, AnswerError, CacheLookup, CachingResolver};
+use crate::resolve::ResolveCounts;
 
 /// Memory for stored replies.
 pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
@@ -127,6 +128,8 @@ pub struct CacheStats {
     pub prefetches: u64,
     /// Replies removed, or refused, for lack of space.
     pub evictions: u64,
+    /// What the resolver did in all resolutions that have ended.
+    pub resolver: ResolveCounts,
 }
 
 #[cfg(test)]
