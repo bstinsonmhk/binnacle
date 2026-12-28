@@ -28,7 +28,7 @@ Even once Binnacle is finished, these remain the better choice if one server is 
 
 ## Quick start
 
-You need Rust (`Cargo.toml` asks for 1.88 or later) and a C compiler. Binnacle must be able to reach the internet on port 53, over UDP and TCP.
+You need a current stable Rust and a C compiler. Binnacle must be able to reach the internet on port 53, over UDP and TCP.
 
 ```sh
 cargo build --release
@@ -65,9 +65,11 @@ Replace `192.168.1.10` with the address of your machine. Inside the container Bi
 | --- | --- | --- |
 | `BINNACLE_DNS_LISTEN` | Comma-separated `ip:port` list for DNS, on UDP and TCP | `0.0.0.0:53`; the image sets `0.0.0.0:1053` |
 | `BINNACLE_HTTP_LISTEN` | `ip:port` for metrics and health | `127.0.0.1:8080`; the image sets `0.0.0.0:8080` |
+| `BINNACLE_STATE_DIR` | Directory for what outlives a restart: the query log. The same as `--state-dir`. | none: nothing is stored |
+| `BINNACLE_INSTANCE_NAME` | Name of this instance in the query log. The same as `--instance-name`. | the host name |
 | `RUST_LOG` | What to log, to stderr | `info` |
 
-The one flag for normal use is `--allow-client NET`. `binnacle-dns --help` lists the rest, which are for testing against private name servers. Every flag, limit and metric is in [docs/reference.md](docs/reference.md).
+The flags for normal use are `--allow-client NET` and those of the query log. `binnacle-dns --help` lists all, including some for testing against private name servers. Every flag, limit and metric is in [docs/reference.md](docs/reference.md).
 
 The default DNS address is IPv4 only. For IPv6, list an IPv6 address as well, such as `192.168.1.10:53,[fd00::10]:53`.
 
@@ -103,7 +105,22 @@ This listener has no authentication, and the client list does not apply to it. I
 
 ### Logs and privacy
 
-By default, Binnacle does not log who asks or what they ask for. Debug logging does both: `RUST_LOG=debug` and `RUST_LOG=info,binnacle_dns=debug` write names that are looked up and some client addresses. So can naming a Hickory library, as in `hickory_resolver=warn`, but a general level such as `debug` leaves those libraries silent.
+By default, Binnacle does not record who asks or what they ask for. Two options do:
+
+- **`--state-dir DIR` turns on the query log**, an SQLite file with every query and the address of the client. It keeps 30 days and at most 1 GiB; `--query-log-days` and `--query-log-max-mib` change that. Only the user that runs Binnacle can read the file. `--no-query-log` keeps it off.
+- **`--query-events` prints every query as JSON** on stdout, where container platforms collect it.
+
+`--anonymise-clients` shortens the addresses in both to their network. If the log cannot be written, DNS goes on without it. [docs/reference.md](docs/reference.md#query-log) has the columns and what happens when the disk is full.
+
+In a container, give it a volume. The image has a directory `/state` that its user may write to:
+
+```sh
+docker run ... -v binnacle-state:/state -e BINNACLE_STATE_DIR=/state binnacle-dns
+```
+
+A directory of the host in its place has to belong to user 65532.
+
+Debug logging does both: `RUST_LOG=debug` and `RUST_LOG=info,binnacle_dns=debug` write names that are looked up and some client addresses. So can naming a Hickory library, as in `hickory_resolver=warn`, but a general level such as `debug` leaves those libraries silent.
 
 Resolving names shows them to others. Name servers on the internet see the names you ask them for, unencrypted. Binnacle sends servers near the root only the part of the name they need.
 

@@ -29,6 +29,7 @@ use crate::{
     dns::{DnssecStatus, ExtendedError, QueryFlags, Question, Reply},
     metrics::{Metrics, Rejection},
     pipeline::{Pipeline, QueryContext, Transport},
+    querylog::{NoSink, QuerySink},
 };
 
 /// The largest UDP message we send, and what we tell clients we can receive.
@@ -58,6 +59,7 @@ pub struct Edge {
     access: AccessList,
     pipeline: Arc<Pipeline>,
     metrics: Arc<Metrics>,
+    log: Arc<dyn QuerySink>,
     refusal_logged: AtomicBool,
 }
 
@@ -68,8 +70,15 @@ impl Edge {
             access,
             pipeline,
             metrics,
+            log: Arc::new(NoSink),
             refusal_logged: AtomicBool::new(false),
         }
+    }
+
+    /// Hands every finished query to `log` as well.
+    pub fn with_query_sink(mut self, log: Arc<dyn QuerySink>) -> Self {
+        self.log = log;
+        self
     }
 
     /// The metrics that rejected requests are counted in.
@@ -168,6 +177,7 @@ impl Edge {
                 // Before sending, so that a client holding an answer can rely on
                 // the metrics including it.
                 self.metrics.observe(&record);
+                self.log.record(record);
                 reply
             }
             Err((rejection, reply)) => {

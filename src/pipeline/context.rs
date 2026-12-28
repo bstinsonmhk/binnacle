@@ -105,13 +105,16 @@ pub enum Origin {
     Runtime,
 }
 
-/// How a query ended. The labels appear in metrics and later in events.
+/// How a query ended. The labels appear in metrics, the query log and events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Outcome {
     /// Answered from the local zone or by resolving, NXDOMAIN included.
     Answered,
     /// Answered by the blocklist.
     Blocked,
+    /// The allowlist exempted the name, and it was then answered, whether from the
+    /// cache or by resolving.
+    Allowed,
     /// Answered from the cache.
     Cached,
     /// No useful answer: any response code but NOERROR and NXDOMAIN.
@@ -187,6 +190,11 @@ impl QueryContext {
                 Stage::Cache => Source::Cache,
                 Stage::Resolver => Source::Recursion,
             },
+            list: self.policy.lists.first().cloned(),
+            allow: match (self.policy.verdict, &self.policy.rule) {
+                (Verdict::Allowed, Some(rule)) => Some(Arc::clone(&rule.id)),
+                _ => None,
+            },
             policy: self.policy,
             outcome,
             cache: self.cache,
@@ -226,6 +234,10 @@ pub struct QueryRecord {
     pub source: Source,
     /// What the allowlist and blocklist found.
     pub policy: PolicyMatch,
+    /// The blocklist source that matched, even if the name was then allowed.
+    pub list: Option<Arc<str>>,
+    /// The allow rule that matched.
+    pub allow: Option<Arc<str>>,
     /// How the query ended.
     pub outcome: Outcome,
     /// What the cache did, or `None` if an earlier stage answered: then the query

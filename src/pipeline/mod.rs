@@ -70,8 +70,10 @@ impl Pipeline {
         if reply.extended_error.is_none() {
             reply.extended_error = context.error.as_ref().map(Into::into);
         }
+        let allowed = context.policy.verdict == Verdict::Allowed;
         let outcome = match (stage, reply.response_code) {
             (Stage::Blocklist, _) => Outcome::Blocked,
+            (_, ResponseCode::NoError | ResponseCode::NXDomain) if allowed => Outcome::Allowed,
             (Stage::Cache, ResponseCode::NoError | ResponseCode::NXDomain) => Outcome::Cached,
             (_, ResponseCode::NoError | ResponseCode::NXDomain) => Outcome::Answered,
             _ => Outcome::Failed,
@@ -357,7 +359,7 @@ mod tests {
 
         pipeline.allowlist = Box::new(AllowEverything);
         let (_, record) = pipeline.run(context(false)).await;
-        assert_eq!(record.outcome, Outcome::Answered);
+        assert_eq!(record.outcome, Outcome::Allowed);
     }
 
     #[tokio::test]

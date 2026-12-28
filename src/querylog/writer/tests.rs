@@ -1,0 +1,316 @@
+use std::{fs, io::Write as _};
+
+use prometheus_client::registry::Registry;
+use rusqlite::Connection;
+
+use super::*;
+use crate::querylog::testing::{Directory, count, events, record, run};
+
+const PATIENCE: Duration = Duration::from_secs(20);
+
+struct Running {
+    queue: Queue,
+    worker: Worker,
+    metrics: LogMetrics,
+    next: u64,
+}
+
+impl Running {
+    fn start(path: &Path, capacity: usize) -> Self {
+        let metrics = LogMetrics::register(&mut Registry::default());
+        let settings = Settings {
+            path: path.to_owned(),
+            limits: Limits {
+                retention: Duration::from_secs(30 * 86_400),
+                max_bytes: 1 << 30,
+            },
+            anonymise: false,
+            run: run(),
+        };
+        let (queue, worker) = start(settings, metrics.clone(), capacity).unwrap();
+        Self {
+            queue,
+            worker,
+            metrics,
+            next: 0,
+        }
+    }
+
+    fn push(&mut self, queries: u64) {
+        let names = (0..queries).map(|n| record(&format!("n{n}.test."), SystemTime::now()));
+        for event in events(self.next, names) {
+            self.queue.push(event);
+        }
+        self.next += queries;
+    }
+
+    fn wait(&self, what: &str, done: impl Fn(&LogMetrics) -> bool) {
+        let deadline = Instant::now() + PATIENCE;
+        while !done(&self.metrics) {
+            assert!(Instant::now() < deadline, "never happened: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn stop(self) -> LogMetrics {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (_, done) = self.worker.stop();
+            let _ = tokio::time::timeout(PATIENCE, done).await.expect("hangs");
+        });
+        self.metrics
+    }
+}
+
+fn rows(path: &Path) -> i64 {
+    count(
+        &Store::open(path).unwrap(),
+        "SELECT count(*) FROM query_log",
+    )
+}
+
+#[test]
+fn a_full_batch_is_stored_at_once_and_a_small_one_after_a_while() {
+    let directory = Directory::new();
+    let mut log = Running::start(&directory.log(), 5000);
+    log.wait("open", |metrics| metrics.up.get() == 1);
+
+    let started = Instant::now();
+    log.push(BATCH_ROWS as u64 + 10);
+    log.wait("full batch", |metrics| metrics.written.get() > 0);
+    assert_eq!(log.metrics.written.get(), BATCH_ROWS as u64);
+    assert!(started.elapsed() < BATCH_TIME / 2);
+
+    log.wait("the rest", |metrics| metrics.written.get() == 1010);
+    let took = started.elapsed();
+    assert!(took >= BATCH_TIME && took < BATCH_TIME * 2, "{took:?}");
+    assert!(log.metrics.size.get() > 0);
+    log.stop();
+    assert_eq!(rows(&directory.log()), 1010);
+}
+
+/// Another process that holds the lock stalls the writer just as a dead disk does.
+#[test]
+fn a_stalled_writer_costs_queries_but_no_time() {
+    let directory = Directory::new();
+    let mut log = Running::start(&directory.log(), 100);
+    log.wait("open", |metrics| metrics.up.get() == 1);
+    let lock = Connection::open(directory.log()).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    // The first batch gets stuck, and then the queue fills up behind it.
+    let slowest = (0..5000)
+        .map(|_| {
+            let started = Instant::now();
+            log.push(1);
+            started.elapsed()
+        })
+        .max()
+        .unwrap();
+    assert!(slowest < Duration::from_millis(500), "{slowest:?}");
+    let dropped = log.metrics.dropped.get();
+    // The thread takes up to a batch out of the queue before it gets stuck.
+    assert!(dropped >= 5000 - 100 - 2 * BATCH_ROWS as u64, "{dropped}");
+
+    log.wait("the lock is noticed", |metrics| metrics.up.get() == 0);
+    lock.execute_batch("ROLLBACK").unwrap();
+    log.wait("it works again", |metrics| metrics.up.get() == 1);
+    let metrics = log.stop();
+    assert!(metrics.errors.get() >= 1);
+    // Every query is accounted for.
+    assert_eq!(metrics.written.get() + metrics.dropped.get(), 5000);
+    let stored = u64::try_from(rows(&directory.log())).unwrap();
+    assert_eq!(stored, metrics.written.get());
+}
+
+#[test]
+fn a_damaged_file_is_moved_away_and_replaced() {
+    for damage in ["not a database", "a broken page"] {
+        let directory = Directory::new();
+        let path = directory.log();
+        if damage == "not a database" {
+            fs::write(
+                &path,
+                b"something else entirely, and longer than a header".repeat(9),
+            )
+            .unwrap();
+        } else {
+            let mut log = Running::start(&path, 5000);
+            log.push(3000);
+            log.stop();
+            let mut bytes = fs::read(&path).unwrap();
+            // The header survives, so that opening works and reading does not.
+            bytes[4096..].fill(0xa5);
+            fs::write(&path, bytes).unwrap();
+        }
+        let damaged = fs::read(&path).unwrap();
+
+        let mut log = Running::start(&path, 100);
+        log.push(10);
+        let metrics = log.stop();
+        assert_eq!(metrics.written.get(), 10, "{damage}");
+        assert_eq!(metrics.dropped.get(), 0, "{damage}");
+        assert!(metrics.errors.get() >= 1, "{damage}");
+        assert_eq!(rows(&path), 10, "{damage}");
+        let aside = schema::beside(&path, ".corrupt");
+        assert_eq!(fs::read(aside).unwrap(), damaged, "{damage}");
+    }
+}
+
+#[test]
+fn an_unusable_directory_only_costs_the_log() {
+    let directory = Directory::new();
+    // A file where the directory should be. Permissions would not stop root, as
+    // whom the tests may run.
+    let blocker = directory.path().join("state");
+    fs::write(&blocker, "").unwrap();
+    let mut log = Running::start(&blocker.join("query-log.sqlite3"), 100);
+    log.wait("the first failure", |metrics| metrics.errors.get() > 0);
+    log.push(10);
+    assert_eq!(log.metrics.up.get(), 0);
+
+    // It is tried again, so fixing the problem is enough.
+    fs::remove_file(&blocker).unwrap();
+    log.wait("recovery", |metrics| metrics.up.get() == 1);
+    let metrics = log.stop();
+    assert_eq!((metrics.written.get(), metrics.dropped.get()), (10, 0));
+}
+
+/// Stopping does not wait for a log that does not work, and counts what is lost.
+#[test]
+fn stopping_gives_up_on_a_log_that_does_not_work() {
+    let directory = Directory::new();
+    let blocker = directory.path().join("state");
+    fs::write(&blocker, "").unwrap();
+    let mut log = Running::start(&blocker.join("query-log.sqlite3"), 100);
+    log.push(10);
+    let started = Instant::now();
+    let metrics = log.stop();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!((metrics.written.get(), metrics.dropped.get()), (0, 10));
+}
+
+#[test]
+fn a_deleted_log_is_started_again() {
+    let directory = Directory::new();
+    let path = directory.log();
+    let mut log = Running::start(&path, 5000);
+    log.push(1000);
+    log.wait("the first batch", |metrics| metrics.written.get() == 1000);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(schema::beside(&path, suffix));
+    }
+    // Noticed after the next batch at the latest, which is lost with the file.
+    log.push(1000);
+    log.wait("the second batch", |metrics| metrics.written.get() == 2000);
+    log.push(1000);
+    log.wait("the third batch", |metrics| metrics.written.get() == 3000);
+    log.stop();
+    assert_eq!(rows(&path), 1000);
+}
+
+/// SQLite reports a database that may not grow as it does a full disk.
+#[test]
+fn a_full_disk_stops_the_log_and_loses_nothing_stored() {
+    let directory = Directory::new();
+    let mut store = Store::open(&directory.log()).unwrap();
+    let batch = |number: u64| {
+        let names =
+            (0..1000).map(move |n| record(&format!("n{n}-{number}.test."), SystemTime::now()));
+        events(number * 1000, names)
+    };
+    store.write(&run(), &batch(0), false).unwrap();
+    let pages: i64 = store
+        .connection()
+        .query_row("PRAGMA page_count", (), |row| row.get(0))
+        .unwrap();
+    store
+        .connection()
+        .pragma_update_and_check(None, "max_page_count", pages, |_| Ok(()))
+        .unwrap();
+    let error = store.write(&run(), &batch(1), false).unwrap_err();
+    assert!(error.to_string().contains("full"), "{error}");
+    assert!(error.may_pass() && !error.is_corrupt());
+    assert_eq!(count(&store, "SELECT count(*) FROM queries"), 1000);
+    // Once there is room, the same batch goes in.
+    drop(store);
+    let mut store = Store::open(&directory.log()).unwrap();
+    store.write(&run(), &batch(1), false).unwrap();
+    assert_eq!(count(&store, "SELECT count(*) FROM queries"), 2000);
+}
+
+/// A measurement, not a check: `cargo test --release --lib measure -- --ignored
+/// --nocapture --test-threads=1`.
+#[test]
+#[ignore = "a measurement"]
+#[allow(clippy::cast_precision_loss)]
+fn measure_the_writer() {
+    let mut out = std::io::stderr();
+    for (what, distinct) in [("2,000 names", 2_000), ("every name new", u64::MAX)] {
+        let directory = Directory::new();
+        let mut store = Store::open(&directory.log()).unwrap();
+        let mut took = Duration::ZERO;
+        let mut slowest = Duration::ZERO;
+        let rows = 1_000_000;
+        for first in (0..rows).step_by(BATCH_ROWS) {
+            let names = (first..first + BATCH_ROWS as u64).map(|n| {
+                let mut record = record(
+                    &format!("host-{}.some-service.example.com.", (n * 7919) % distinct),
+                    SystemTime::now(),
+                );
+                record.client = std::net::Ipv4Addr::from_bits(0xc0a8_0100 + (n % 40) as u32).into();
+                record
+            });
+            let batch = events(first, names);
+            let started = Instant::now();
+            store.write(&run(), &batch, false).unwrap();
+            let time = started.elapsed();
+            took += time;
+            slowest = slowest.max(time);
+        }
+        let rate = rows as f64 / took.as_secs_f64();
+        drop(store);
+        let bytes = fs::metadata(directory.log()).unwrap().len();
+        writeln!(
+            out,
+            "{what}: {rate:.0} rows/s, slowest batch {slowest:?}, {} bytes per row",
+            bytes / rows
+        )
+        .unwrap();
+    }
+
+    // What a query pays: numbering, allocating and queueing the record.
+    let (queue, worker) = worker::spawn(
+        "drain",
+        8192,
+        prometheus_client::metrics::counter::Counter::default(),
+        |intake| {
+            let mut batch = Vec::new();
+            while !intake.stopping() {
+                intake.collect(&mut batch, 8192, Instant::now() + Duration::from_millis(50));
+                batch.clear();
+            }
+        },
+    )
+    .unwrap();
+    for (what, count) in [("with room", 4000_u32), ("queue full", 1_000_000)] {
+        let records: Vec<_> = (0..count)
+            .map(|_| record("www.some-service.example.com.", SystemTime::now()))
+            .collect();
+        std::thread::sleep(Duration::from_millis(200));
+        let started = Instant::now();
+        for (sequence, record) in (0..).zip(records) {
+            queue.push(Arc::new(Event { sequence, record }));
+        }
+        writeln!(
+            out,
+            "on the DNS path, {what}: {:?} per query",
+            started.elapsed() / count
+        )
+        .unwrap();
+    }
+    drop(worker);
+}

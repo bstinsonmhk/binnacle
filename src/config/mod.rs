@@ -2,9 +2,10 @@
 //!
 //! Two sources, kept apart on purpose:
 //!
-//! - **Environment variables** hold listener addresses and nothing else.
+//! - **Environment variables** hold listener addresses, the instance name and the
+//!   state directory: what depends on where the server runs.
 //! - **Command-line flags** hold the client access list, which belongs to an
-//!   instance as its listen addresses do, and the recursion overrides in
+//!   instance as its listen addresses do, what the query log keeps, and the recursion overrides in
 //!   [`RecursionConfig`]. The overrides exist so that tests can run against fake root
 //!   servers on loopback. Some of them weaken security, so they are flags rather
 //!   than environment variables: a flag is visible in the process list and the
@@ -18,6 +19,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     num::NonZeroUsize,
     path::PathBuf,
+    time::Duration,
 };
 
 use ipnet::IpNet;
@@ -33,6 +35,8 @@ Environment:
                          [default: 0.0.0.0:53]
   BINNACLE_HTTP_LISTEN   ip:port for /metrics, /livez and /readyz, which anybody
                          who can reach it may read [default: 127.0.0.1:8080]
+  BINNACLE_INSTANCE_NAME The same as --instance-name, which wins if both are set
+  BINNACLE_STATE_DIR     The same as --state-dir, which wins if both are set
   RUST_LOG               Log filter, for example info,binnacle_dns=debug. Libraries
                          that log query names are silent unless named, for
                          example with hickory_resolver=warn.
@@ -43,6 +47,19 @@ Options:
                          (100.64.0.0/10) and link-local networks]. Devices with
                          global IPv6 addresses need this; name your private
                          networks too, because the default no longer applies.
+
+  --state-dir DIR        Directory for what outlives a restart, such as the query log.
+                         Without it nothing is stored and the query log is off.
+  --instance-name NAME   What to call this instance in the query log and in events
+                         [default: the host name]
+  --no-query-log         Do not keep a query log, even with a state directory
+  --query-log-days N     Delete queries from the log after N days [default: 30]
+  --query-log-max-mib N  Delete the oldest queries once the log takes N MiB; at
+                         least 16 [default: 1024]
+  --query-events         Print one JSON object per query on stdout. Off by default,
+                         because it shows who looks up what.
+  --anonymise-clients    Shorten client addresses in the query log and in events to
+                         their network: /24 for IPv4, /48 for IPv6
 
 Options, for testing against private DNS servers:
   --root-hints FILE           Zone file of root server addresses to start from
@@ -70,9 +87,54 @@ pub struct Config {
     /// Set by `--worker-threads`, which is for benchmarks and therefore not in
     /// the usage text.
     pub worker_threads: Option<NonZeroUsize>,
+    /// What to call this instance where the logs of several are put together.
+    /// `None` means the host name.
+    pub instance: Option<String>,
+    /// Directory for everything that outlives a restart. `None` means that nothing
+    /// is stored. It may not exist yet, or not be writable: whoever stores
+    /// something there has to cope, because DNS must work regardless.
+    pub state_dir: Option<PathBuf>,
+    /// What to keep about each query, and where to report it.
+    pub query_log: QueryLogConfig,
     /// Overrides for recursive resolution.
     pub recursion: RecursionConfig,
 }
+
+/// The query log, which needs [`Config::state_dir`], and the events on stdout,
+/// which do not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryLogConfig {
+    /// Whether to keep a query log if there is a state directory.
+    pub enabled: bool,
+    /// How long to keep queries.
+    pub retention: Duration,
+    /// How much disk space the log may take, in bytes.
+    pub max_bytes: u64,
+    /// Whether to shorten client addresses to their network, in the log and in the
+    /// events.
+    pub anonymise: bool,
+    /// Whether to print one JSON event per query on stdout.
+    pub events: bool,
+}
+
+impl Default for QueryLogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            retention: 30 * DAY,
+            max_bytes: 1024 * MIB,
+            anonymise: false,
+            events: false,
+        }
+    }
+}
+
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+const MIB: u64 = 1024 * 1024;
+
+/// The smallest query log. Below this, SQLite's write-ahead log would leave no
+/// room for queries.
+const MIN_QUERY_LOG_MIB: u64 = 16;
 
 /// Overrides for recursive resolution. The default is normal internet operation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -92,6 +154,7 @@ pub struct RecursionConfig {
 }
 
 /// What the command line asked for.
+#[allow(clippy::large_enum_variant)] // There is only ever one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Invocation {
     /// Run the server.
@@ -118,6 +181,9 @@ pub enum ConfigError {
     /// A flag that needs a value has none.
     #[error("{0} needs a value")]
     MissingValue(String),
+    /// A flag that takes no value was given one.
+    #[error("{0} takes no value")]
+    UnexpectedValue(String),
     /// A flag we do not know.
     #[error("unknown argument {0:?}; --help lists those there are")]
     UnknownArgument(String),
@@ -155,6 +221,7 @@ impl RecursionConfig {
 
 /// Builds the configuration from command-line arguments (without the program
 /// name) and an environment lookup.
+#[allow(clippy::too_many_lines)] // One step per setting.
 pub fn load<A, V>(
     args: impl IntoIterator<Item = A>,
     env: impl Fn(&str) -> Option<V>,
@@ -166,6 +233,9 @@ where
     let mut recursion = RecursionConfig::default();
     let mut allow_clients = Vec::new();
     let mut worker_threads = None;
+    let mut instance = None;
+    let mut state_dir: Option<PathBuf> = None;
+    let mut query_log = QueryLogConfig::default();
     // Before anything else, so that a bad argument is never taken for a missing
     // value.
     let args = args
@@ -202,6 +272,40 @@ where
                 let value = value()?;
                 worker_threads = Some(parse(&flag, &value)?);
             }
+            "--instance-name" => {
+                let value = value()?;
+                instance = Some(parse_instance(&flag, &value)?);
+            }
+            "--state-dir" => state_dir = Some(value()?.into()),
+            "--no-query-log" | "--query-events" | "--anonymise-clients" => {
+                // `--query-events=false` must not turn it on.
+                if inline.is_some() {
+                    return Err(ConfigError::UnexpectedValue(flag));
+                }
+                match flag.as_str() {
+                    "--no-query-log" => query_log.enabled = false,
+                    "--query-events" => query_log.events = true,
+                    _ => query_log.anonymise = true,
+                }
+            }
+            "--query-log-days" => {
+                let value = value()?;
+                let days: u16 = parse(&flag, &value)?;
+                if days == 0 {
+                    let advice = "to keep no log, use --no-query-log";
+                    return Err(invalid(&flag, &value, advice));
+                }
+                query_log.retention = u32::from(days) * DAY;
+            }
+            "--query-log-max-mib" => {
+                let value = value()?;
+                let mib: u32 = parse(&flag, &value)?;
+                if u64::from(mib) < MIN_QUERY_LOG_MIB {
+                    let least = format!("it has to be at least {MIN_QUERY_LOG_MIB}");
+                    return Err(invalid(&flag, &value, least));
+                }
+                query_log.max_bytes = u64::from(mib) * MIB;
+            }
             "--root-hints" => recursion.root_hints = Some(value()?.into()),
             "--trust-anchor" => recursion.trust_anchor = Some(value()?.into()),
             "--upstream-port" => {
@@ -236,6 +340,21 @@ where
         None => SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)),
     };
 
+    let instance_var = env_name("INSTANCE_NAME");
+    let instance = match (instance, env(&instance_var)?) {
+        (Some(flag), _) => Some(flag),
+        (None, Some(value)) => Some(parse_instance(&instance_var, &value)?),
+        (None, None) => None,
+    };
+    let state_var = env_name("STATE_DIR");
+    let state_dir = match (state_dir, env(&state_var)?) {
+        (Some(flag), _) => Some(flag),
+        (None, Some(value)) if value.is_empty() => {
+            return Err(invalid(&state_var, &value, "it has to be a directory"));
+        }
+        (None, value) => value.map(PathBuf::from),
+    };
+
     if allow_clients.is_empty() {
         for network in DEFAULT_ALLOWED {
             allow_clients.push(parse("--allow-client", network)?);
@@ -247,6 +366,9 @@ where
         http_listen,
         allow_clients,
         worker_threads,
+        instance,
+        state_dir,
+        query_log,
         recursion,
     }))
 }
@@ -265,6 +387,15 @@ fn parse_listen(name: &str, value: &str) -> Result<SocketAddr, ConfigError> {
         let form = "it has to be ip:port, such as 192.168.1.1:53, 0.0.0.0:53 or [fd00::1]:53";
         invalid(name, value, form)
     })
+}
+
+/// Reads the name of this instance, which ends up in logs and tables.
+fn parse_instance(name: &str, value: &str) -> Result<String, ConfigError> {
+    if (1..=253).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Ok(value.to_owned());
+    }
+    let form = "it has to be 1 to 253 ASCII characters without spaces";
+    Err(invalid(name, value, form))
 }
 
 /// Reads a network, or a single address as the network that holds just that.
@@ -351,6 +482,70 @@ mod tests {
     fn the_number_of_threads_can_be_set() {
         let config = config(&["--worker-threads", "2"], &[]);
         assert_eq!(config.worker_threads, NonZeroUsize::new(2));
+    }
+
+    #[test]
+    fn the_state_directory_comes_from_a_flag_or_the_environment() {
+        const ENV: &[(&str, &str)] = &[("BINNACLE_STATE_DIR", "/env")];
+        assert_eq!(config(&[], &[]).state_dir, None);
+        assert_eq!(config(&[], ENV).state_dir, Some("/env".into()));
+        let both = config(&["--state-dir=/flag"], ENV);
+        assert_eq!(both.state_dir, Some("/flag".into()));
+        for (args, env) in [
+            (&["--state-dir="][..], &[][..]),
+            (&[], &[("BINNACLE_STATE_DIR", "")]),
+        ] {
+            let error = load_with(args, env).unwrap_err().to_string();
+            assert!(error.to_lowercase().contains("state"), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_instance_can_be_named() {
+        const ENV: &[(&str, &str)] = &[("BINNACLE_INSTANCE_NAME", "node-1")];
+        assert_eq!(config(&[], &[]).instance, None);
+        assert_eq!(config(&[], ENV).instance.as_deref(), Some("node-1"));
+        let both = config(&["--instance-name=node-2"], ENV);
+        assert_eq!(both.instance.as_deref(), Some("node-2"));
+        for bad in ["", "two words", "é", &"x".repeat(254)] {
+            let error = load_with(&[], &[("BINNACLE_INSTANCE_NAME", bad)]).unwrap_err();
+            assert!(error.to_string().contains("INSTANCE_NAME"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_query_log_is_private_and_bounded_unless_told_otherwise() {
+        let log = config(&[], &[]).query_log;
+        assert!(log.enabled && !log.events && !log.anonymise);
+        assert_eq!(log.retention, Duration::from_secs(2_592_000));
+        assert_eq!(log.max_bytes, 1_073_741_824);
+
+        let args = [
+            "--no-query-log",
+            "--query-events",
+            "--anonymise-clients",
+            "--query-log-days=7",
+            "--query-log-max-mib",
+            "16",
+        ];
+        let expected = QueryLogConfig {
+            enabled: false,
+            retention: Duration::from_secs(604_800),
+            max_bytes: 16_777_216,
+            anonymise: true,
+            events: true,
+        };
+        assert_eq!(config(&args, &[]).query_log, expected);
+
+        for (arg, reason) in [
+            ("--query-events=false", "takes no value"),
+            ("--query-log-days=0", "--no-query-log"),
+            ("--query-log-days=65536", "--query-log-days"),
+            ("--query-log-max-mib=15", "at least 16"),
+        ] {
+            let error = load_with(&[arg], &[]).unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+        }
     }
 
     #[test]
@@ -472,5 +667,7 @@ mod tests {
     fn usage_names_the_real_environment_variables() {
         assert!(USAGE.contains(&env_name("DNS_LISTEN")));
         assert!(USAGE.contains(&env_name("HTTP_LISTEN")));
+        assert!(USAGE.contains(&env_name("STATE_DIR")));
+        assert!(USAGE.contains(&env_name("INSTANCE_NAME")));
     }
 }

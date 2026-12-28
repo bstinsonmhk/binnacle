@@ -9,7 +9,7 @@ use crate::{
     config::Config,
     metrics::Metrics,
     pipeline::Pipeline,
-    resolve,
+    querylog, resolve,
     server::{
         AccessList, DnsServer, DnsSockets, Edge, explain_bind,
         http::{self, LimitedListener, Readiness},
@@ -24,6 +24,9 @@ pub const LISTENING: &str = "listening";
 /// that a client waits, and far below the 30 seconds after which Kubernetes kills
 /// a pod.
 const DNS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// How long the query log may take to write what it still holds after that.
+const LOG_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long HTTP requests may take to finish after that.
 const HTTP_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -62,25 +65,9 @@ pub async fn run(
     resolutions: Handle,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), AppError> {
-    if config.recursion.is_overridden() {
-        tracing::warn!(
-            overrides = ?config.recursion,
-            "recursion overrides are active; they are meant for testing"
-        );
-    }
-    for network in config
-        .allow_clients
-        .iter()
-        .filter(|net| net.prefix_len() == 0)
-    {
-        tracing::warn!(
-            %network,
-            "everybody may use this server; if it can be reached from the internet, it will be \
-             abused to attack others"
-        );
-    }
+    warn_about(&config);
     let answers = CachingResolver::with_runtime(resolve::build(&config.recursion)?, resolutions);
-    let metrics = Arc::new(Metrics::new(answers.clone()));
+    let mut metrics = Metrics::new(answers.clone());
     let pipeline = Arc::new(Pipeline::new(answers));
 
     // Bind everything before serving anything, so that a taken port is a clean
@@ -109,11 +96,19 @@ pub async fn run(
     }
     tracing::info!(service = "http", address = %http_address, "{LISTENING}");
 
+    let logs = querylog::start(
+        config.instance.as_deref(),
+        config.state_dir.as_deref(),
+        &config.query_log,
+        metrics.registry_mut(),
+    );
+    let metrics = Arc::new(metrics);
     let edge = Edge::new(
         AccessList::new(config.allow_clients),
         pipeline,
         metrics.clone(),
-    );
+    )
+    .with_query_sink(logs.sink());
     let mut dns = DnsServer::start(sockets, edge);
     let readiness = Arc::new(Readiness::default());
     let (stop_http, http_stopping) = oneshot::channel::<()>();
@@ -133,13 +128,17 @@ pub async fn run(
 
     tokio::select! {
         () = shutdown => {}
-        reason = dns.failed() => return Err(AppError::DnsStopped(reason)),
+        reason = dns.failed() => {
+            logs.stop(LOG_SHUTDOWN_TIMEOUT).await;
+            return Err(AppError::DnsStopped(reason));
+        }
         Some(result) = http_task.join_next() => {
             let reason = match result {
                 Ok(Ok(())) => "no error reported".to_owned(),
                 Ok(Err(error)) => error.to_string(),
                 Err(error) => error.to_string(),
             };
+            logs.stop(LOG_SHUTDOWN_TIMEOUT).await;
             return Err(AppError::HttpStopped(reason));
         }
     }
@@ -150,6 +149,7 @@ pub async fn run(
     if !dns.stop(DNS_SHUTDOWN_TIMEOUT).await {
         tracing::warn!("some queries took too long to finish and were dropped");
     }
+    logs.stop(LOG_SHUTDOWN_TIMEOUT).await;
     let _ = stop_http.send(());
     if timeout(HTTP_SHUTDOWN_TIMEOUT, http_task.join_next())
         .await
@@ -158,6 +158,27 @@ pub async fn run(
         tracing::debug!("dropped open HTTP connections");
     }
     Ok(())
+}
+
+/// Mentions settings that are dangerous in the wrong place.
+fn warn_about(config: &Config) {
+    if config.recursion.is_overridden() {
+        tracing::warn!(
+            overrides = ?config.recursion,
+            "recursion overrides are active; they are meant for testing"
+        );
+    }
+    for network in config
+        .allow_clients
+        .iter()
+        .filter(|net| net.prefix_len() == 0)
+    {
+        tracing::warn!(
+            %network,
+            "everybody may use this server; if it can be reached from the internet, it will be \
+             abused to attack others"
+        );
+    }
 }
 
 async fn bind_http(address: SocketAddr) -> std::io::Result<(TcpListener, SocketAddr)> {

@@ -364,6 +364,11 @@ impl Metrics {
         }
     }
 
+    /// For parts of the server that register metrics of their own at startup.
+    pub fn registry_mut(&mut self) -> &mut Registry {
+        &mut self.registry
+    }
+
     /// Counts one finished query.
     pub fn observe(&self, record: &QueryRecord) {
         let outcome = outcome_label(record.outcome);
@@ -457,10 +462,12 @@ fn new_histogram() -> Histogram {
     Histogram::new(LATENCY_BUCKETS)
 }
 
-fn outcome_label(outcome: Outcome) -> &'static str {
+/// The word for an outcome in metrics, the query log and events.
+pub(crate) fn outcome_label(outcome: Outcome) -> &'static str {
     match outcome {
         Outcome::Answered => "answered",
         Outcome::Blocked => "blocked",
+        Outcome::Allowed => "allowed",
         Outcome::Cached => "cached",
         Outcome::Failed => "failed",
     }
@@ -537,6 +544,8 @@ mod tests {
             stage: Stage::Resolver,
             source: Source::Recursion,
             policy: PolicyMatch::default(),
+            list: None,
+            allow: None,
             outcome: Outcome::Failed,
             cache: Some(CacheLookup::Miss),
             total: Duration::from_millis(3),
@@ -731,6 +740,7 @@ mod tests {
         for (outcome, label) in [
             (Outcome::Answered, "answered"),
             (Outcome::Blocked, "blocked"),
+            (Outcome::Allowed, "allowed"),
             (Outcome::Cached, "cached"),
             (Outcome::Failed, "failed"),
         ] {

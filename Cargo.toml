@@ -6,7 +6,6 @@ resolver = "3"
 name = "binnacle-dns"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
 license = "MIT"
 description = "Homelab DNS server for k3s: recursive resolving, ad blocking and a small local zone"
 repository = "https://github.com/bstinsonmhk/binnacle"
@@ -36,6 +35,9 @@ moka = { version = "0.12", default-features = false, features = ["sync"] }
 # leaves it to somebody else to turn on "std"; without it the binary does not link.
 once_cell = { version = "1.20", default-features = false, features = ["std"] }
 prometheus-client = "0.26"
+# The query log. "bundled" compiles SQLite into the binary, "hooks" lets a slow
+# read be cut short. The default features only add crates.
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "hooks"] }
 serde_json = "1"
 socket2 = "0.6"
 thiserror = "2"
@@ -74,6 +76,7 @@ struct_excessive_bools = "allow"
 assert_is_empty = "allow"
 cast_possible_truncation = "allow"
 doc_markdown = "allow"
+duration_suboptimal_units = "allow"
 explicit_iter_loop = "allow"
 format_collect = "allow"
 items_after_statements = "allow"

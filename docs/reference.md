@@ -9,6 +9,13 @@ What the binary accepts, limits and reports today. For how to use it, start with
 | Flag | Meaning |
 | --- | --- |
 | `--allow-client NET` | Answer clients in this network, or at this one address. Repeatable. Replaces the default list. |
+| `--state-dir DIR` | Directory for what outlives a restart, such as the query log. Created if missing. Also `BINNACLE_STATE_DIR`; the flag wins. Without it nothing is stored. |
+| `--instance-name NAME` | What to call this instance in the query log and in events. Also `BINNACLE_INSTANCE_NAME`; the flag wins. Default: the host name. |
+| `--no-query-log` | Keep no query log, even with a state directory |
+| `--query-log-days N` | Delete queries from the log after N days. Default 30, at most 65,535. |
+| `--query-log-max-mib N` | Largest size of the log on disk. Default 1024, at least 16. |
+| `--query-events` | Print one JSON object per query on stdout. Off by default. |
+| `--anonymise-clients` | Shorten client addresses in the log and in events to their network: `/24` for IPv4, `/48` for IPv6 |
 | `--root-hints FILE` | Testing: zone file with the addresses of the root servers to start from |
 | `--trust-anchor FILE` | Testing: DNSKEY records to trust instead of the built-in root keys |
 | `--upstream-port PORT` | Testing: port of every authoritative server. Needs both flags above. |
@@ -60,6 +67,74 @@ Otherwise answers are kept for as long as their TTL says. Remembered failures ha
 
 Using expired answers and refreshing answers early are implemented but switched off.
 
+## Query log
+
+With a state directory, every query is stored in `query-log.sqlite3` in it. Read it with any SQLite tool, also while the server runs:
+
+```sh
+sqlite3 -readonly query-log.sqlite3 \
+  "SELECT time, client, name, outcome FROM query_log ORDER BY id DESC LIMIT 20"
+```
+
+**Use the view `query_log`.** The tables behind it may change.
+
+| Column | Content |
+| --- | --- |
+| `id` | Sorts by time of arrival. Only unique within this file. |
+| `event_id`, `instance` | The id is unique among all instances, and the same as `event.id` in the JSON events |
+| `time` | Arrival, in UTC, to the millisecond |
+| `client`, `protocol` | Address; `udp` or `tcp` |
+| `name`, `type` | What was asked. Odd bytes in names are escaped as `\DDD`. |
+| `rcode` | `NOERROR`, `NXDOMAIN`, `SERVFAIL`, ... |
+| `outcome` | `answered`, `blocked`, `allowed` (exempted from blocking, then answered or cached), `cached`, `failed` |
+| `list`, `allow` | The blocklist and the allow rule that matched, or NULL |
+| `cache` | `hit`, `stale`, `miss`, `remembered_failure`, or NULL if the cache was not asked |
+| `dnssec` | `secure`, `insecure`, `bogus`, `unchecked` |
+| `total_ms`, `upstream_ms` | Time to answer, and the part spent resolving |
+| `failure` | Why it failed, with the words of `binnacle_query_failures_total` |
+
+Requests that are refused without a lookup are not in the log, only in `binnacle_requests_rejected_total`.
+
+**DNS never waits for the log.** Queries are written in batches, at the latest after 5 seconds. If the disk cannot keep up, up to 8,192 queries wait in memory, and those beyond that are missing from the log and counted in `binnacle_query_log_dropped_total`.
+
+**What can be lost.** A crash loses the last 5 seconds. A power failure usually loses the last half minute, but does not damage the file. That is a choice in favour of SD cards, which wear out if every batch is forced to the disk.
+
+**Limits.** The oldest queries are deleted once they are older than the retention, up to an hour late, or once the log is too large. The size includes SQLite's extra files.
+
+| Problem | What happens |
+| --- | --- |
+| The directory cannot be written, or the disk is full | One error in the log, `binnacle_query_log_up` is 0, and it is tried again, at least once a minute |
+| The file is damaged | It is renamed to `query-log.sqlite3.corrupt`, replacing an earlier one, and a new log starts. The renamed file is not deleted by itself and does not count towards the size limit. |
+| The file is from a newer version, or not a query log | It is left alone, and there is no log until you move it away |
+| The file is deleted while the server runs | A new one starts within about 10 seconds |
+
+The directory must be on a local file system: SQLite's write-ahead log does not work over NFS or SMB. `--anonymise-clients` applies to new queries. It does not change what is already stored.
+
+## JSON events
+
+With `--query-events`, stdout gets one line of JSON per query. Messages about the server itself go to stderr. The field names follow the [Elastic Common Schema](https://www.elastic.co/docs/reference/ecs), version 8.11, and `binnacle` holds what it has no name for. Fields may be added, but these stay:
+
+| Field | Content |
+| --- | --- |
+| `@timestamp` | Arrival, in UTC, to the millisecond |
+| `event.id` | Unique among all instances |
+| `event.kind`, `event.category`, `event.action` | Always `event`, `["network"]`, `dns_query` |
+| `event.type` | `["protocol"]`, or `["protocol", "denied"]` if blocked |
+| `event.outcome` | `failure` if the outcome is `failed`, otherwise `success` |
+| `event.duration` | Time to answer, in nanoseconds |
+| `service.name`, `service.node.name` | `binnacle`, and the instance name |
+| `client.ip` | |
+| `network.protocol`, `network.transport` | `dns`; `udp` or `tcp` |
+| `dns.type` | Always `answer` |
+| `dns.question.name`, `dns.question.type`, `dns.question.class` | Odd bytes in names are escaped as `\DDD` |
+| `dns.response_code` | |
+| `binnacle.outcome`, `binnacle.dnssec` | As in the query log |
+| `binnacle.list`, `binnacle.allow`, `binnacle.cache`, `binnacle.failure` | As in the query log. Left out if they do not apply. |
+| `binnacle.upstream_duration` | Time spent resolving, in nanoseconds. Left out if nothing was resolved. |
+| `ecs.version` | `8.11.0` |
+
+If nobody reads stdout fast enough, events are dropped and counted. DNS does not wait.
+
 ## What is not answered
 
 | Query | Response |
@@ -99,9 +174,23 @@ Every DNS request that is read is counted once: in `binnacle_queries_total` if i
 | `binnacle_upstream_timeouts_total` | counter | |
 | `binnacle_upstream_refusals_total` | counter | |
 | `binnacle_upstream_servers_skipped_total` | counter | |
+| `binnacle_query_log_up` | gauge | |
+| `binnacle_query_log_rows_written_total` | counter | |
+| `binnacle_query_log_dropped_total` | counter | |
+| `binnacle_query_log_write_errors_total` | counter | |
+| `binnacle_query_log_batch_duration_seconds` | histogram | |
+| `binnacle_query_log_size_bytes` | gauge | |
+| `binnacle_query_log_oldest_row_age_seconds` | gauge | |
+| `binnacle_query_log_pruned_rows_total` | counter | `reason`: `age`, `size` |
+| `binnacle_query_events_written_total` | counter | |
+| `binnacle_query_events_dropped_total` | counter | |
+| `binnacle_query_events_write_errors_total` | counter | |
 
-`/metrics` itself explains each one. Three to watch:
+The `outcome` labels are `answered`, `blocked`, `allowed`, `cached` and `failed`. The metrics of the query log and of events exist only while those are turned on.
+
+`/metrics` itself explains each one. Some to watch:
 
 - `binnacle_requests_rejected_total{reason="client_not_allowed"}` grows if one of your devices is not in an allowed network.
 - `binnacle_resolutions_shed_over_share_total` grows if one client, or a forwarder, has used up its share of lookups.
 - `binnacle_query_failures_total{reason="dnssec_bogus"}` grows if answers fail validation. A sudden jump for all names points to intercepted DNS.
+- `binnacle_query_log_up` is 0 if the query log does not work, for example because the disk is full.
