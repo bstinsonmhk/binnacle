@@ -45,7 +45,10 @@ use hickory_proto::{
     op::{Edns, Message, OpCode, ResponseCode},
     rr::{
         DNSClass, RData, Record, RecordType,
-        rdata::{A, TXT},
+        rdata::{
+            A, TXT,
+            opt::{EdnsCode, EdnsOption},
+        },
     },
 };
 use socket2::{Domain, Socket, Type};
@@ -546,6 +549,35 @@ impl Drop for HostileRoot {
     fn drop(&mut self) {
         for file in &self.files {
             let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
+/// From what a name server does to what the client and the metrics say about it,
+/// for a failure that just happened and for one that is remembered.
+#[test]
+fn failed_lookups_say_why() {
+    let root = HostileRoot::start();
+    let arguments = root.arguments();
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    let server = Observed::start("127.0.0.1:0", &arguments);
+    let client = udp_client([127, 0, 0, 1], server.dns);
+    for (kind, code, reason) in [
+        ("bogus", 6, "dnssec_bogus"),
+        ("silent", 22, "timeout"),
+        ("refused", 23, "upstream_refused"),
+    ] {
+        let mut request = question(&format!("{kind}.example."), RecordType::A);
+        request.edns = Some(Edns::new());
+        for turn in 1..=2 {
+            let response = exchange(&client, &request);
+            assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+            assert!(!response.metadata.authentic_data);
+            let edns = response.edns.unwrap();
+            let error = edns.option(EdnsCode::Unknown(15)).unwrap();
+            assert_eq!(*error, EdnsOption::Unknown(15, vec![0, code]), "{kind}");
+            let series = format!("binnacle_query_failures_total{{reason=\"{reason}\"}}");
+            assert_eq!(value(&server.metrics(), &series), turn, "{kind}");
         }
     }
 }
