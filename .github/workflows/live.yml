@@ -271,3 +271,22 @@ jobs:
             ${{ needs.compare.outputs.negative-and-algorithms || 'none' }}
             ${{ needs.compare.outputs.bogus || 'none' }}
         run: ci/live/release-gate.sh
+
+  # Fails only if Binnacle gave a wrong answer. Then release.yml does not publish,
+  # even if another run was green. It finds this job by its name.
+  no-red:
+    name: No wrong answers
+    needs: compare
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Look for exit code 1
+        env:
+          CODES: >-
+            ${{ needs.compare.outputs.positive || 'none' }}
+            ${{ needs.compare.outputs.negative-and-algorithms || 'none' }}
+            ${{ needs.compare.outputs.bogus || 'none' }}
+        run: |
+          echo "Exit codes: $CODES"
+          [[ " $CODES " != *" 1 "* ]]

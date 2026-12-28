@@ -2,24 +2,24 @@
 # Waits until a workflow has succeeded on a commit. Never takes "skipped",
 # "cancelled" or no run at all for success.
 #
-# Usage: wait-for-run.sh [--accept-job NAME] WORKFLOW_FILE MINUTES EVENT|any COMMIT...
+# Usage: wait-for-run.sh [--judge GOOD_JOB NO_RED_JOB] WORKFLOW_FILE MINUTES EVENT|any COMMIT...
 #
 # With several commits, success on one is enough. EVENT leaves out runs that were
 # started by something else, such as the pull request run that is waiting here.
 #
-# --accept-job: if no run succeeded, a failed run in which the job NAME succeeded
-# will do, with a warning on the page of this run. But only once nothing is running
-# any more, and only if NAME succeeded in every run that failed: another failed run
-# may have found something.
+# --judge: waits until no run is going on any more, and then looks at two jobs in
+# them. If NO_RED_JOB found something in any run, this fails, even if another run
+# succeeded. If no run succeeded, a run in which GOOD_JOB did will do, with a warning
+# on the page of this run.
 #
 # Needs GH_TOKEN with actions: read, and GITHUB_REPOSITORY.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-accept=
-if [ "$1" = --accept-job ]; then
-    accept=$2
-    shift 2
+good_job='' no_red_job=''
+if [ "$1" = --judge ]; then
+    good_job=$2 no_red_job=$3
+    shift 3
 fi
 workflow=$1 minutes=$2 event=$3
 shift 3
@@ -28,15 +28,32 @@ deadline=$((SECONDS + minutes * 60))
 # A run can take a while to be registered after the push.
 patience=$((SECONDS + ${WAIT_PATIENCE:-300}))
 
-# accepted RUN_ID...: whether the job named by --accept-job succeeded in all of them.
-accepted() {
-    local run found
-    [ -n "$accept" ] && [ $# -gt 0 ] || return 1
-    for run in "$@"; do
-        found=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?filter=latest&per_page=100" |
-            jq -r --arg name "$accept" '[.jobs[] | select(.name == $name) | .conclusion] | join(" ")') || return 1
-        [ "$found" = success ] || return 1
-    done
+# job_result RUN_ID NAME: how that job ended, or nothing if there is no such job.
+job_result() {
+    gh api "repos/$GITHUB_REPOSITORY/actions/runs/$1/jobs?filter=latest&per_page=100" |
+        jq -r --arg name "$2" '[.jobs[] | select(.name == $name) | .conclusion] | join(" ")'
+}
+
+# Prints the first run that is red, or might be: only a cancelled run may lack an answer.
+find_red() {
+    local ending url id result
+    while read -r ending url id; do
+        case "$ending" in "" | success) continue ;; esac
+        result=$(job_result "$id" "$no_red_job") || result=unknown
+        case "$ending/$result" in
+            */success | cancelled/ | cancelled/cancelled | cancelled/skipped | skipped/ | skipped/skipped) ;;
+            *) echo "$url" && return ;;
+        esac
+    done <<<"$1"
+}
+
+# Prints the first run in which GOOD_JOB succeeded, although the run failed.
+find_good() {
+    local ending url id
+    while read -r ending url id; do
+        [ "$ending" = failure ] || continue
+        [ "$(job_result "$id" "$good_job")" != success ] || { echo "$url" && return; }
+    done <<<"$1"
 }
 
 while true; do
@@ -50,15 +67,23 @@ while true; do
                 | "\(if .status == "completed" then .conclusion else "running" end) \(.html_url) \(.id)"' || echo "running (GitHub did not answer)")
         states+=$'\n'
     done
-    if grep -q '^success ' <<<"$states"; then
+    running=$(grep '^running ' <<<"$states" || true)
+    if [ -n "$no_red_job" ] && [ -z "$running" ]; then
+        red=$(find_red "$states")
+        if [ -n "$red" ]; then
+            annotate error "$workflow found something" "The job \"$no_red_job\" did not succeed: $red"
+            exit 1
+        fi
+    fi
+    if { [ -z "$no_red_job" ] || [ -z "$running" ]; } && grep -q '^success ' <<<"$states"; then
         echo "$workflow: $(grep -m 1 '^success ' <<<"$states")"
         exit 0
     fi
-    if ! grep -q '^running ' <<<"$states"; then
-        mapfile -t failed < <(sed -n 's/^failure .* \([0-9]*\)$/\1/p' <<<"$states")
-        # A cancelled run says nothing. Any other ending, such as a timeout, counts.
-        if ! grep -qvE '^(failure|cancelled|skipped) |^[[:space:]]*$' <<<"$states" && accepted "${failed[@]}"; then
-            message="$workflow is not green, but its job \"$accept\" succeeded: $(sed -n 's/^failure \(.*\) [0-9]*$/\1/p' <<<"$states" | paste -sd ' ')"
+    if [ -z "$running" ]; then
+        good=''
+        [ -z "$good_job" ] || good=$(find_good "$states")
+        if [ -n "$good" ]; then
+            message="$workflow is not green, but its job \"$good_job\" succeeded: $good"
             annotate warning "Released without a green $workflow" "$message"
             [ -z "${GITHUB_STEP_SUMMARY:-}" ] || printf '**Warning.** %s\n\n' "$message" >>"$GITHUB_STEP_SUMMARY"
             [ -z "${GITHUB_OUTPUT:-}" ] || echo "warning=$message" >>"$GITHUB_OUTPUT"

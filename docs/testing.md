@@ -41,7 +41,7 @@ A run ends in one of these ways:
 | INCONCLUSIVE | The network kept us from judging. The job fails, because this is not a pass. |
 | NOT JUDGED, NOT ACCEPTED | Another part of the run failed, so there is no verdict |
 
-Each run also compares two Unbounds with each other. If they are too slow to agree, the run is INCONCLUSIVE, although Binnacle was not involved. **A release may go on after that, with a warning,** but only if all three comparisons of Binnacle succeeded, and the comparison was shown to notice a resolver that does not validate. The job "Good enough for a release" decides this.
+Each run also compares two Unbounds with each other. If they are too slow to agree, the run is INCONCLUSIVE, although Binnacle was not involved. **A release may go on after that, with a warning,** but only if all three comparisons of Binnacle succeeded, and the comparison was shown to notice a resolver that does not validate. The job "Good enough for a release" decides this. A wrong answer from Binnacle stops the release, even if a second run was green. The runs on the merge commit and on the last commit of the pull request both count.
 
 You can compare any two resolvers at home. It needs Python with `dnspython` and `PyYAML`:
 

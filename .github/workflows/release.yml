@@ -89,9 +89,12 @@ jobs:
       - run: ci/wait-for-run.sh ci.yml 60 push "$GITHUB_SHA"
       - run: ci/wait-for-run.sh supply-chain.yml 20 push "$GITHUB_SHA"
       # Every comparison of Binnacle must have succeeded. If only two Unbounds were
-      # too slow to agree with each other, this goes on with a warning.
+      # too slow to agree with each other, this goes on with a warning. A wrong answer
+      # on either commit stops it.
       - id: live
-        run: ci/wait-for-run.sh --accept-job "Good enough for a release" live.yml 60 any "$GITHUB_SHA" "$TIP"
+        run: >-
+          ci/wait-for-run.sh --judge "Good enough for a release" "No wrong answers"
+          live.yml 60 any "$GITHUB_SHA" "$TIP"
 
   image:
     name: Publish the image

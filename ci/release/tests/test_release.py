@@ -267,17 +267,17 @@ class WaitForRun(unittest.TestCase):
         self.assertEqual(self.wait([("push", "completed", "failure"), done]), 0)
 
     def accept(self, runs, jobs):
-        """Like `wait` with --accept-job, for runs that have ended. `jobs` has the
-        conclusion of the gate job in each, or None if there is no such job."""
+        """Like `wait` with --judge. `runs` has the conclusion of each run, or None while
+        it goes on. `jobs` has those of its jobs "Good" and "No red", None for no such job."""
         with tempfile.TemporaryDirectory() as folder:
             items = [
                 {"id": n, "event": "push", "status": "completed" if c else "in_progress", "conclusion": c, "html_url": f"u{n}"}
                 for n, c in enumerate(runs)
             ]
             Path(folder, "runs.json").write_text(json.dumps({"workflow_runs": items}))
-            for n, conclusion in enumerate(jobs):
+            for n, conclusions in enumerate(jobs):
                 found = [{"name": "Live DNS verdict", "conclusion": "failure"}]
-                found += [{"name": "Gate", "conclusion": conclusion}] if conclusion else []
+                found += [{"name": k, "conclusion": c} for k, c in zip(("Good", "No red"), conclusions, strict=True) if c]
                 Path(folder, f"jobs{n}.json").write_text(json.dumps({"jobs": found}))
             gh = Path(folder, "gh")
             gh.write_text(
@@ -289,29 +289,45 @@ class WaitForRun(unittest.TestCase):
             env = {"PATH": f"{folder}:{os.environ['PATH']}", "GITHUB_REPOSITORY": "o/r", "WAIT_PAUSE": "0.05",
                    "WAIT_PATIENCE": "1", "GITHUB_STEP_SUMMARY": str(summary), "GITHUB_OUTPUT": str(output)}  # fmt: skip
             # No minutes at all, so that a run that goes on is given up at once.
-            command = [RELEASE.parent / "wait-for-run.sh", "--accept-job", "Gate", "live.yml", "0", "any", self.SHA]
+            command = [RELEASE.parent / "wait-for-run.sh", "--judge", "Good", "No red", "live.yml", "0", "any", self.SHA]
             code = subprocess.run(command, env=env, capture_output=True, text=True, timeout=50).returncode
             warned = summary.exists() and "not green" in summary.read_text() and "warning=" in output.read_text()
             return code, warned
 
-    def test_a_failed_run_is_accepted_with_a_warning_if_its_gate_passed(self):
-        self.assertEqual(self.accept(["success"], []), (0, False))
-        self.assertEqual(self.accept(["failure"], ["success"]), (0, True))
-        self.assertEqual(self.accept(["failure", "cancelled"], ["success"]), (0, True))
-        self.assertEqual(self.accept(["failure", "success"], ["failure"]), (0, False))
+    # What the two jobs say after each kind of run.
+    GREEN = SLOW = ("success", "success")  # SLOW: only two Unbounds did not agree.
+    UNSURE = ("failure", "success")
+    RED = ("failure", "failure")
+    NONE = (None, None)
 
-    def test_the_gate_excuses_nothing_else(self):
+    def test_one_good_run_is_enough(self):
+        self.assertEqual(self.accept(["success"], [self.GREEN]), (0, False))
+        self.assertEqual(self.accept(["failure"], [self.SLOW]), (0, True))
+        for other, jobs in (("failure", self.UNSURE), ("cancelled", self.NONE), ("cancelled", ("cancelled", "cancelled"))):
+            with self.subTest(other=other, jobs=jobs):
+                self.assertEqual(self.accept(["success", other], [self.GREEN, jobs]), (0, False))
+                self.assertEqual(self.accept([other, "failure"], [jobs, self.SLOW]), (0, True))
+
+    def test_a_wrong_answer_on_either_commit_stops_it(self):
+        for good, jobs in (("success", self.GREEN), ("failure", self.SLOW)):
+            for bad in ("failure", "cancelled", "timed_out"):
+                with self.subTest(good=good, bad=bad):
+                    self.assertEqual(self.accept([good, bad], [jobs, self.RED]), (1, False))
+                    self.assertEqual(self.accept([bad, good], [self.RED, jobs]), (1, False))
+            # No answer from a run that failed, or not yet, might be a wrong one.
+            self.assertEqual(self.accept([good, "failure"], [jobs, self.NONE]), (1, False))
+            self.assertEqual(self.accept([good, "failure"], [jobs]), (1, False))
+            self.assertEqual(self.accept([good, None], [jobs]), (1, False))
+
+    def test_nothing_good_is_not_enough(self):
         for runs, jobs in (
             ([], []),
-            (["failure"], ["failure"]),
-            (["failure"], ["skipped"]),
-            (["failure"], ["cancelled"]),
-            (["failure"], [None]),
-            (["failure", "failure"], ["success", "failure"]),
-            (["cancelled"], ["success"]),
-            (["timed_out"], ["success"]),
-            (["failure", "timed_out"], ["success", "success"]),
-            (["failure", None], ["success"]),
+            (["failure"], [self.UNSURE]),
+            (["failure"], [("skipped", "success")]),
+            (["failure"], [("cancelled", "success")]),
+            (["failure"], [(None, "success")]),
+            (["cancelled"], [self.GREEN]),
+            (["timed_out"], [self.GREEN]),
         ):
             with self.subTest(runs=runs, jobs=jobs):
                 self.assertEqual(self.accept(runs, jobs), (1, False))
