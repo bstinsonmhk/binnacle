@@ -27,6 +27,7 @@ mod common;
 mod ask;
 mod fake;
 
+mod attack2;
 mod attacks;
 mod cache;
 mod canary;
