@@ -197,14 +197,24 @@ pub fn wait_blocked_for(server: &Server, name: &str, limit: Duration) -> Duratio
 
 /// Waits until something holds, trying again and again.
 #[track_caller]
-pub fn eventually<T>(what: &str, mut check: impl FnMut() -> Result<T, String>) -> T {
+pub fn eventually<T>(what: &str, check: impl FnMut() -> Result<T, String>) -> T {
+    eventually_within(EVENTUALLY, what, check)
+}
+
+/// The same with another limit.
+#[track_caller]
+pub fn eventually_within<T>(
+    limit: Duration,
+    what: &str,
+    mut check: impl FnMut() -> Result<T, String>,
+) -> T {
     let start = Instant::now();
     loop {
         match check() {
             Ok(value) => return value,
             Err(error) => assert!(
-                start.elapsed() < EVENTUALLY,
-                "{what}: still wrong after {EVENTUALLY:?}: {error}"
+                start.elapsed() < limit,
+                "{what}: still wrong after {limit:?}: {error}"
             ),
         }
         sleep(Duration::from_millis(50));

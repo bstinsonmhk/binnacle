@@ -95,6 +95,9 @@ fn j02_one_line_per_query() {
     assert_eq!((&*fresh.outcome, &*fresh.protocol), ("answered", "tcp"));
     assert_eq!((&*cached.outcome, &*cached.protocol), ("cached", "udp"));
     assert_eq!(cached.dnssec.as_deref(), Some("secure"));
+    let ids: std::collections::BTreeSet<_> = events.iter().map(|event| &event.id).collect();
+    assert_eq!(ids.len(), events.len(), "an id is missing or there twice");
+    assert!(!ids.contains(&None), "an event without an id");
     let hostile_events = events.iter().filter(|e| e.name.ends_with(".nsec.test"));
     assert_eq!(hostile_events.count(), hostile.len() + 2);
 }

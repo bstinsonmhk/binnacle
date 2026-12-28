@@ -2,8 +2,7 @@
 //! event fields, words and metrics. The tests use only what is defined here, so a
 //! renamed flag or column is one edit in this file.
 //!
-//! `ASSUMED` marks what no agreed document fixes. Such a line is a question to
-//! whoever builds that part, not a requirement.
+//! `ASSUMED` marks what no document fixes.
 
 use std::{
     fs,
@@ -14,6 +13,11 @@ use std::{
 use rusqlite::{Connection, OpenFlags, types::Value};
 
 use crate::common::{Launch, Server, Stdout};
+
+/// What turns the query log on, besides a state directory. Nothing at present. If
+/// that is to take a flag, put it here, and in `log_flags` in
+/// `ci/container/blocking.sh`.
+const LOG_ON: [&str; 0] = [];
 
 /// How a list's entries match, set per source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,32 +121,41 @@ impl Settings {
         self.arg(format!("--block-ttl={seconds}"))
     }
 
-    /// Agreed, ruling 7.
+    /// Keeps lists and the query log here.
     pub fn state(self, directory: &Path) -> Self {
+        let settings = self.state_without_log_flag(directory);
+        LOG_ON.iter().fold(settings, |all, flag| all.arg(*flag))
+    }
+
+    pub fn state_without_log_flag(self, directory: &Path) -> Self {
         self.arg(format!("--state-dir={}", directory.display()))
     }
 
-    /// ASSUMED: the three names, and their units.
-    pub fn retention_days(self, days: u32) -> Self {
-        self.arg(format!("--query-log-retention={days}d"))
+    pub fn no_log(self) -> Self {
+        self.arg("--no-query-log")
     }
 
-    pub fn log_max_bytes(self, bytes: u64) -> Self {
-        self.arg(format!("--query-log-max-bytes={bytes}"))
+    pub fn retention_days(self, days: u32) -> Self {
+        self.arg(format!("--query-log-days={days}"))
+    }
+
+    /// At least 16.
+    pub fn log_max_mib(self, mib: u64) -> Self {
+        self.arg(format!("--query-log-max-mib={mib}"))
     }
 
     pub fn anonymise(self) -> Self {
         self.arg("--anonymise-clients")
     }
 
-    /// What the log calls this instance. ASSUMED: the name.
+    /// What the log and the events call this instance.
     pub fn instance(self, name: &str) -> Self {
         self.arg(format!("--instance-name={name}"))
     }
 
-    /// JSON events on stdout. ASSUMED: the name.
+    /// JSON events on stdout.
     pub fn events(self) -> Self {
-        self.arg("--json-events")
+        self.arg("--query-events")
     }
 
     pub fn stdout(mut self, stdout: Stdout) -> Self {
@@ -160,9 +173,7 @@ impl Settings {
     }
 }
 
-/// How a query ended, in the log and in events. Agreed in ruling 2, except the
-/// exact words. ASSUMED: "allowed" is for a name that an allow rule matched and
-/// that was then resolved, not for one that came from the cache.
+/// How a query ended, in the log and in events.
 pub mod outcome {
     pub const ANSWERED: &str = "answered";
     pub const BLOCKED: &str = "blocked";
@@ -201,33 +212,14 @@ pub struct Row {
     pub id: Option<String>,
 }
 
-/// ASSUMED, all of it.
+/// The view that is meant for others. [`age_log`] and [`multiply_log`] also know
+/// the table behind it, which is not.
 pub mod schema {
-    pub const TABLE: &str = "queries";
-    /// In the order of the fields of [`super::Row`].
-    pub const COLUMNS: [&str; 15] = [
-        "time",
-        "client",
-        "protocol",
-        "qname",
-        "qtype",
-        "rcode",
-        "outcome",
-        "list",
-        "allow",
-        "cache",
-        "total_us",
-        "upstream_us",
-        "dnssec",
-        "instance",
-        ID,
-    ];
-    /// Must be new in every row.
-    pub const ID: &str = "event_id";
-    /// Units of the `time` column in a second.
-    pub const TIME_UNITS: f64 = 1e3;
-    /// Units of the two durations in a second.
-    pub const DURATION_UNITS: f64 = 1e6;
+    pub const VIEW: &str = "query_log";
+    /// In the order of the fields of [`super::Row`], times in seconds.
+    pub const COLUMNS: &str = "unixepoch(time, 'subsec'), client, protocol, name, type, rcode, \
+         outcome, list, allow, cache, total_ms / 1e3, upstream_ms / 1e3, dnssec, instance, \
+         event_id";
 }
 
 /// The SQLite file in a state directory, found by its first bytes and not by its
@@ -264,10 +256,10 @@ pub fn open_log(state: &Path) -> Option<Connection> {
 /// Everything in the log, oldest first, or an error if there is no such table.
 pub fn read_log(state: &Path) -> Result<Vec<Row>, String> {
     let log = open_log(state).ok_or("no SQLite file in the state directory")?;
-    let columns = schema::COLUMNS.join(", ");
     let sql = format!(
-        "SELECT {columns} FROM {} ORDER BY time, rowid",
-        schema::TABLE
+        "SELECT {} FROM {} ORDER BY id",
+        schema::COLUMNS,
+        schema::VIEW
     );
     let mut statement = log.prepare(&sql).map_err(|error| error.to_string())?;
     let rows = statement
@@ -277,7 +269,7 @@ pub fn read_log(state: &Path) -> Result<Vec<Row>, String> {
             let optional = |index| value(index).map(text);
             let required = |index| optional(index).map(Option::unwrap_or_default);
             Ok(Row {
-                time: number(0)?.unwrap_or_default() / schema::TIME_UNITS,
+                time: number(0)?.unwrap_or_default(),
                 client: required(1)?,
                 protocol: required(2)?,
                 name: required(3)?,
@@ -287,17 +279,11 @@ pub fn read_log(state: &Path) -> Result<Vec<Row>, String> {
                 list: optional(7)?,
                 allow: optional(8)?,
                 cache: optional(9)?,
-                total: number(10)?.unwrap_or(f64::NAN) / schema::DURATION_UNITS,
-                upstream: number(11)?.map(|time| time / schema::DURATION_UNITS),
+                total: number(10)?.unwrap_or(f64::NAN),
+                upstream: number(11)?,
                 dnssec: optional(12)?,
                 instance: optional(13)?,
-                // In hexadecimal, in case it is binary.
-                id: value(14).map(|value| match value {
-                    Value::Blob(bytes) => {
-                        Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
-                    }
-                    other => text(other),
-                })?,
+                id: optional(14)?,
             })
         })
         .map_err(|error| error.to_string())?;
@@ -330,51 +316,34 @@ fn number(value: Value) -> Option<f64> {
     }
 }
 
-/// Makes every logged query look this much older.
+/// Bits of the key of a query below its time in milliseconds.
+const COUNTER_BITS: u32 = 20;
+
+/// Makes every logged query look this much older. The time is in the key.
 pub fn age_log(state: &Path, by: Duration) {
     let log = open_log(state).unwrap();
-    let sql = format!("UPDATE {} SET time = time - ?1", schema::TABLE);
-    #[allow(clippy::cast_possible_truncation)]
-    let units = (by.as_secs_f64() * schema::TIME_UNITS) as i64;
-    log.execute(&sql, [units]).unwrap();
+    let by = i64::try_from(by.as_millis()).unwrap() << COUNTER_BITS;
+    let changed = log.execute("UPDATE queries SET id = id - ?1", [by]);
+    assert!(changed.unwrap() > 0, "an empty log");
 }
 
-/// Doubles the log `times` times over, with copies a little newer than what is
-/// there.
+/// Doubles the log `times` times over, at most ten, with copies from the same
+/// milliseconds as what is there.
 pub fn multiply_log(state: &Path, times: u32) {
     let log = open_log(state).unwrap();
-    let table = schema::TABLE;
-    let key = "SELECT name FROM pragma_table_info(?1) WHERE pk = 0 OR name = ?2";
-    let columns: Vec<String> = log
-        .prepare(key)
-        .unwrap()
-        .query_map([table, schema::ID], |row| row.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    let to = columns.join(", ");
-    let id = schema::ID;
-    let new_id = format!(
-        "CASE typeof({id}) WHEN 'integer' THEN random() WHEN 'blob' THEN randomblob(16) \
-         ELSE lower(hex(randomblob(16))) END"
-    );
-    let from: Vec<_> = columns
-        .iter()
-        .map(|column| match column.as_str() {
-            "time" => "time + 1".to_owned(),
-            name if name == id => new_id.clone(),
-            name => name.to_owned(),
-        })
-        .collect();
-    let from = from.join(", ");
-    for _ in 0..times {
-        let sql = format!("INSERT INTO {table} ({to}) SELECT {from} FROM {table}");
+    let columns = "run, sequence, client, name, outcome, protocol, type, rcode, dnssec, cache, \
+                   list, allow, total, upstream, failure";
+    for round in 0..times {
+        // Beyond every counter in use, if no millisecond had over 1,024 queries.
+        let shift = 1024_i64 << round;
+        let sql = format!(
+            "INSERT INTO queries (id, {columns}) SELECT id + {shift}, {columns} FROM queries"
+        );
         log.execute(&sql, []).unwrap();
     }
 }
 
-/// An event as a [`Row`]. ASSUMED: the field names, which follow the Elastic
-/// Common Schema because the brief wants that of the later sinks. A dotted name
+/// An event as a [`Row`]. The names follow the Elastic Common Schema. A dotted name
 /// can be one key or nested objects.
 pub fn event(line: &str) -> Result<Row, String> {
     let event: serde_json::Value =
@@ -412,14 +381,14 @@ pub fn event(line: &str) -> Result<Row, String> {
         allow: optional("binnacle.allow"),
         cache: optional("binnacle.cache"),
         total: duration("event.duration").ok_or(format!("no event.duration in {line}"))?,
-        upstream: duration("binnacle.upstream.duration"),
+        upstream: duration("binnacle.upstream_duration"),
         dnssec: optional("binnacle.dnssec"),
         instance: None,
-        id: None,
+        id: optional("event.id"),
     })
 }
 
-/// Metric names. ASSUMED: the last two.
+/// Metric names.
 pub mod metric {
     /// Agreed, ruling 3.
     pub const DROPPED: &str = "binnacle_query_log_dropped_total";
@@ -437,8 +406,10 @@ pub mod metric {
     pub const UNUSED: [&str; 2] = [r#"result="failed""#, r#"result="refused""#];
     /// Label: the list, by its URL.
     pub const BLOCKED: &str = "binnacle_blocked_queries_total";
-    pub const WRITTEN: &str = "binnacle_query_log_written_total";
-    pub const EVENTS_DROPPED: &str = "binnacle_events_dropped_total";
+    /// Attempts to write that failed.
+    pub const WRITE_ERRORS: &str = "binnacle_query_log_write_errors_total";
+    pub const WRITTEN: &str = "binnacle_query_log_rows_written_total";
+    pub const EVENTS_DROPPED: &str = "binnacle_query_events_dropped_total";
 }
 
 /// The sum of a metric over all label sets that contain `with`, or `None` if

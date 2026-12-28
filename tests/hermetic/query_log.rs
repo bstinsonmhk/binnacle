@@ -24,8 +24,8 @@ use crate::{
         net,
     },
     filtering::{
-        EVENTUALLY, ask_from, burst, check_blocked, check_resolves, eventually, raw_question,
-        start, wait_blocked,
+        EVENTUALLY, ask_from, burst, check_blocked, check_resolves, eventually, eventually_within,
+        raw_question, start, wait_blocked,
     },
     interface::{
         Row, Settings, age_log, log_file, metric, multiply_log, now, open_log, outcome, read_log,
@@ -36,6 +36,9 @@ use crate::{
 const A: RecordType = RecordType::A;
 const TXT: RecordType = RecordType::TXT;
 const MIB: u64 = 1 << 20;
+/// The longest pause between two attempts to write is a minute. The rest is for the
+/// attempt and for the batch to fill.
+const RECOVERY: Duration = Duration::from_secs(75);
 const DAY: Duration = Duration::from_secs(86_400);
 
 /// Waits until this many rows match, and returns them. Fails on more.
@@ -290,7 +293,7 @@ fn log_size(state: &Path) -> u64 {
 /// The oldest rows go first, and the disk space comes back.
 #[test]
 fn q05_the_size_is_capped() {
-    const CAP: u64 = 4 * MIB;
+    const CAP: u64 = 16 * MIB;
     let files = Files::new();
     let state = files.directory("state");
     let settings = Settings::new().state(&state);
@@ -301,25 +304,28 @@ fn q05_the_size_is_capped() {
     lab.server.query("www.plain.test.", A);
     wait_rows(&state, 1_001, |_| true);
     assert!(lab.server.stop().success());
-    multiply_log(&state, 7);
+    multiply_log(&state, 9);
     let before = log_size(&state);
-    assert!(before > 3 * CAP, "only {before} bytes; add more rows");
+    assert!(before > 2 * CAP, "only {before} bytes; add more rows");
 
-    let started = lab.try_another(settings.log_max_bytes(CAP).launch());
+    let started = lab.try_another(settings.log_max_mib(CAP / MIB).launch());
     lab.server = started.unwrap_or_else(|(status, log)| panic!("{status}: {}", log.join("\n")));
     lab.server.query("www.nsec.test.", A);
-    // SQLite needs some room for its journal on top.
-    let rows = eventually(
-        "the log shrinks to its cap and keeps the newest row",
-        || {
-            let size = log_size(&state);
-            let rows = read_log(&state)?;
-            let newest = rows.last().map(|row| row.name.clone());
-            let good = size <= CAP * 2 && newest.as_deref() == Some("www.nsec.test");
-            good.then_some(rows.len())
-                .ok_or(format!("{size} bytes, newest {newest:?}"))
-        },
-    );
+    // Looks at the size alone at first, because a reader keeps SQLite from
+    // giving space back. The write-ahead log may keep some on top.
+    eventually("the log shrinks to its cap", || {
+        let size = log_size(&state);
+        (size <= CAP * 3 / 2)
+            .then_some(())
+            .ok_or(format!("{size} bytes"))
+    });
+    let rows = eventually("the newest row is kept", || {
+        let rows = read_log(&state)?;
+        let newest = rows.last().map(|row| row.name.clone());
+        (newest.as_deref() == Some("www.nsec.test"))
+            .then_some(rows.len())
+            .ok_or(format!("newest {newest:?}"))
+    });
     assert!(rows > 1_000, "deleted nearly all: {rows} left");
 }
 
@@ -501,14 +507,23 @@ fn q08_dns_works_with_a_full_disk() {
     assert_complains(&lab);
     assert!(lab.server.is_running());
 
-    // Somebody makes room. It logs again without a restart.
+    // The pause between attempts grows with every failure.
+    eventually("several attempts", || {
+        let failures = read_metric(&lab.server, metric::WRITE_ERRORS, "").unwrap_or(0.0);
+        (failures >= 4.0)
+            .then_some(())
+            .ok_or(format!("{failures} attempts"))
+    });
+
+    // Somebody makes room. It logs again without a restart, and soon enough that
+    // nobody gives up on it.
     let raised = Command::new("prlimit")
         .arg(format!("--pid={}", lab.server.process_id()))
         .arg("--fsize=unlimited:unlimited")
         .status()
         .unwrap();
     assert!(raised.success());
-    eventually("logs again", || {
+    eventually_within(RECOVERY, "logs again", || {
         lab.server.query("www.nsec.test.", A);
         let rows = read_log(&state)?;
         let found = rows.iter().any(|row| row.name == "www.nsec.test");
@@ -649,4 +664,42 @@ fn q13_metrics_and_log_agree() {
         sleep(Duration::from_millis(50));
     }
     panic!("{} does not reach 300", metric::WRITTEN);
+}
+
+/// Who looks up what is private: the files are for their user alone, and there is
+/// a way to have none at all while lists are still kept.
+#[test]
+fn q14_the_log_is_private_and_can_be_turned_off() {
+    let files = Files::new();
+    let state = files.directory("state");
+    let web = ListServer::with("/ads", hosts(&["canary.invalid"]));
+    let settings = Settings::new().list(&web.url("/ads"));
+    let Some(mut lab) = start(settings.clone().state(&state).launch()) else {
+        return;
+    };
+    lab.server.query("www.plain.test.", A);
+    wait_rows(&state, 1, |row| row.name == "www.plain.test");
+    let log = log_file(&state).unwrap();
+    for end in ["", "-wal", "-shm"] {
+        let file = format!("{}{end}", log.display());
+        let mode = fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{file} has mode {mode:o}");
+    }
+
+    let quiet = files.directory("quiet");
+    lab.restart(settings.state_without_log_flag(&quiet).no_log().launch());
+    wait_blocked(&lab.server, "canary.invalid.");
+    lab.server.query("www.plain.test.", A);
+    assert!(lab.server.stop().success());
+    let kept = crate::interface::files(&quiet);
+    assert_eq!(log_file(&quiet), None, "{kept:?}");
+    assert!(!kept.is_empty(), "the list was not kept");
+    let name = b"plain\x04test";
+    for file in kept {
+        let bytes = fs::read(&file).unwrap();
+        let found = bytes
+            .windows(10)
+            .any(|part| part == b"plain.test" || part == name);
+        assert!(!found, "a query in {}", file.display());
+    }
 }
