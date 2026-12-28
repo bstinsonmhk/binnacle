@@ -123,6 +123,22 @@ where
     (CachingResolver::with_policy(fake, policy), seen)
 }
 
+/// Waits for something that other threads do. A fixed sleep would be too short
+/// on a busy machine.
+async fn until(what: &str, happened: impl Fn() -> bool) {
+    let begin = Instant::now();
+    while !happened() {
+        assert!(begin.elapsed() < 20 * S, "still waiting until {what}");
+        tokio::time::sleep(MS).await;
+    }
+}
+
+/// Waits for resolutions that no client waits for. Each is registered before the
+/// client that started it gets an answer, and removed when all is counted.
+async fn settled(resolver: &CachingResolver) {
+    until("nothing is in flight", || resolver.stats().in_flight == 0).await;
+}
+
 fn prefetching() -> CachePolicy {
     CachePolicy {
         prefetch: true,
@@ -202,7 +218,6 @@ mod fixed {
     /// Hits that race start one refresh, and count one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_prefetch_counter_counts_refreshes() {
-        let mut extra = 0;
         for _ in 0..200 {
             let (resolver, seen) = rig(prefetching(), |_, _| {
                 Act::Give(Duration::ZERO, Ok(positive(300)))
@@ -224,11 +239,10 @@ mod fixed {
             for client in clients {
                 client.await.unwrap().reply.unwrap();
             }
-            tokio::time::sleep(MS).await;
-            let refreshes = seen.calls.load(SeqCst) as u64 - 1;
-            extra += resolver.stats().prefetches - refreshes;
+            settled(&resolver).await;
+            let calls = seen.calls.load(SeqCst);
+            assert_eq!((calls, resolver.stats().prefetches), (2, 1));
         }
-        assert_eq!(extra, 0, "refreshes counted that never ran");
     }
 
     /// Validation can compute for a long time. Even when it occupies every thread
@@ -244,8 +258,9 @@ mod fixed {
                 .unwrap()
         };
         let (main, resolutions) = (build(4), build(2));
+        let seen = Arc::new(Seen::default());
         let fake = Arc::new(Fake {
-            seen: Arc::new(Seen::default()),
+            seen: seen.clone(),
             f: |name: &str, _| match name {
                 "cpu1.test." | "cpu2.test." => Act::Compute(2 * S),
                 "slow.test." => Act::Hops(3, 20 * MS),
@@ -253,10 +268,10 @@ mod fixed {
             },
         });
         let resolver = CachingResolver::with_runtime(fake, resolutions.handle().clone());
-        main.block_on(main_test(resolver));
+        main.block_on(main_test(resolver, seen));
         resolutions.shutdown_background();
 
-        async fn main_test(resolver: CachingResolver) {
+        async fn main_test(resolver: CachingResolver, seen: Arc<Seen>) {
             let hot = question("hot.test.");
             assert!(resolver.answer(&hot, ME, now()).await.reply.is_ok());
             let begin = Instant::now();
@@ -268,7 +283,7 @@ mod fixed {
                     (answer.reply.unwrap_err(), begin.elapsed())
                 })
             });
-            tokio::time::sleep(20 * MS).await;
+            until("both threads compute", || seen.running.load(SeqCst) == 2).await;
             let other = {
                 let resolver = resolver.clone();
                 tokio::spawn(async move {
@@ -401,7 +416,7 @@ mod holds {
         for client in clients {
             client.await.unwrap();
         }
-        tokio::time::sleep(S / 5).await;
+        settled(&resolver).await;
         assert!(!seen.doubled.load(SeqCst));
         assert!(seen.most.load(SeqCst) <= MAX_RESOLUTIONS);
         assert_eq!(seen.running.load(SeqCst), 0);
@@ -492,9 +507,9 @@ mod holds {
             (result, begin.elapsed())
         };
         first.spawn(ask(resolver.clone()));
-        std::thread::sleep(50 * MS);
+        second.block_on(until("it runs", || seen.running.load(SeqCst) == 1));
         let waiter = second.spawn(ask(resolver.clone()));
-        std::thread::sleep(50 * MS);
+        second.block_on(until("a client joined", || resolver.stats().coalesced == 1));
         let handle = first.handle().clone();
         drop(first);
         let (result, took) = second.block_on(waiter).unwrap();
