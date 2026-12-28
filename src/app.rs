@@ -70,7 +70,11 @@ pub async fn run(
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), AppError> {
     warn_about(&config);
-    let answers = CachingResolver::with_runtime(resolve::build(&config.recursion)?, resolutions);
+    let answers = CachingResolver::with_runtime(
+        resolve::build(&config.recursion)?,
+        resolutions,
+        config.cache,
+    );
     // Before the listeners, so that nothing gets past a list that was saved.
     let (lists, refresher) = load_blocklists(&config).await?;
     let fetcher = Fetcher::new(config.blocking.fetch, answers.clone())

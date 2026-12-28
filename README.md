@@ -113,9 +113,11 @@ There is no Helm chart yet.
 | `BINNACLE_STATE_DIR` | Directory for copies of blocklists, and for the query log if it is on; `--state-dir` wins | none: nothing is stored |
 | `BINNACLE_QUERY_LOG` | `true` keeps a log of all queries, like `--query-log`. Needs a state directory. | `false` |
 | `BINNACLE_INSTANCE_NAME` | Name of this instance in the query log; `--instance-name` wins | the host name |
+| `BINNACLE_SERVE_STALE` | For how many seconds after it expires an answer may still be used if name servers fail; `0` never does. `--serve-stale` wins. | `86400`, one day |
+| `BINNACLE_PREFETCH` | `true` looks up a name again when it is asked for shortly before its answer expires, like `--prefetch` | `false` |
 | `RUST_LOG` | What to log, to stderr | `info` |
 
-The flags for normal use are `--allow-client` (see [Exposing it safely](#exposing-it-safely)) and those for [blocking](#blocking) and the [query log](#logs-and-privacy). `binnacle-dns --help` lists them all. The ones it calls "for testing" are not for home use. Every flag, limit and metric is in [docs/reference.md](docs/reference.md).
+The flags for normal use are `--allow-client` (see [Exposing it safely](#exposing-it-safely)) `--serve-stale` and `--prefetch` (see [the cache](docs/reference.md#cache)), and those for [blocking](#blocking) and the [query log](#logs-and-privacy). `binnacle-dns --help` lists them all. The ones it calls "for testing" are not for home use. Every flag, limit and metric is in [docs/reference.md](docs/reference.md).
 
 The default DNS address is IPv4 only. For IPv6, list an IPv6 address as well, such as `192.168.1.10:53,[fd00::10]:53`.
 
@@ -217,7 +219,7 @@ Known limits:
 - DNAME records, which redirect a whole subtree, are not supported. Names that depend on one can fail.
 - A name nested under more than 10 signed zones fails. Real names have at most about seven.
 - Signatures made only with Ed448 are not checked. Such a zone counts as unsigned.
-- When name servers cannot be reached, expired answers are not used in their place ("serve stale"). The code exists but is off.
+- When name servers fail or are slow, answers that expired up to a day ago are used in their place ("serve stale"). They are marked as stale and not as validated. So somebody who can block a domain's name servers can keep an old answer in use for that day. `--serve-stale 0` turns this off. An answer that fails validation is never replaced by an old one. [More](docs/reference.md#expired-answers)
 - Name servers on private addresses are never asked, so an internal zone served by another machine at home does not resolve.
 
 ## Roadmap

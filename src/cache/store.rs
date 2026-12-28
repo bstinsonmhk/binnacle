@@ -384,9 +384,10 @@ mod tests {
         Store::new(CachePolicy::default())
     }
 
-    fn stale_store() -> Store {
+    /// Without stale answers.
+    fn strict_store() -> Store {
         Store::new(CachePolicy {
-            serve_stale_for: 86_400 * S,
+            serve_stale_for: Duration::ZERO,
             ..CachePolicy::default()
         })
     }
@@ -416,15 +417,14 @@ mod tests {
         assert_eq!(fresh_ttl(&store, &q, t + before(S)), Some(300));
         assert_eq!(fresh_ttl(&store, &q, t + S), Some(299));
         assert_eq!(fresh_ttl(&store, &q, t + before(300 * S)), Some(1));
-        // Stale answers are off by default.
-        assert!(matches!(store.lookup(&q, t + 300 * S), Lookup::Miss));
+        assert!(matches!(store.lookup(&q, t + 300 * S), Lookup::Stale(_)));
         // A clock reading from before the insert must not underflow.
         assert_eq!(fresh_ttl(&store, &q, t.checked_sub(S).unwrap()), Some(300));
     }
 
     #[test]
     fn stale_replies_have_a_short_ttl_no_status_and_an_end() {
-        let (store, q, t) = (stale_store(), question("a.test."), Instant::now());
+        let (store, q, t) = (store(), question("a.test."), Instant::now());
         put(&store, &q, positive(300), t);
         for at in [300, 86_699] {
             let Lookup::Stale(stale) = store.lookup(&q, t + at * S) else {
@@ -435,6 +435,11 @@ mod tests {
             assert_eq!(stale.extended_error, Some(ExtendedError::StaleAnswer));
         }
         assert!(matches!(store.lookup(&q, t + 86_700 * S), Lookup::Miss));
+
+        let store = strict_store();
+        put(&store, &q, positive(300), t);
+        assert!(fresh(&store, &q, t + before(300 * S)).is_some());
+        assert!(matches!(store.lookup(&q, t + 300 * S), Lookup::Miss));
     }
 
     #[test]
@@ -527,7 +532,7 @@ mod tests {
 
     #[test]
     fn a_bogus_reply_keeps_its_status_until_it_is_gone() {
-        for store in [store(), stale_store()] {
+        for store in [store(), strict_store()] {
             let (q, t) = (question("a.test."), Instant::now());
             // It replaces a good entry that has expired.
             put(&store, &q, positive(300), t);
@@ -544,7 +549,7 @@ mod tests {
 
     #[test]
     fn a_refresh_that_fails_validation_leaves_a_valid_answer_alone() {
-        let (store, q, t) = (stale_store(), question("a.test."), Instant::now());
+        let (store, q, t) = (store(), question("a.test."), Instant::now());
         put(&store, &q, positive(300), t);
         put(&store, &q, bogus(300), t + 280 * S);
         store.insert_failure(&q, ResolveError::Bogus.into(), t + 280 * S);
@@ -561,7 +566,7 @@ mod tests {
     /// came. So the verdict replaces it, for clients that want to see bogus data.
     #[test]
     fn a_refresh_is_judged_by_when_it_ended() {
-        let (store, q, t) = (stale_store(), question("a.test."), Instant::now());
+        let (store, q, t) = (store(), question("a.test."), Instant::now());
         put(&store, &q, positive(10), t);
         store.insert(&q, bogus(300), 300 * S, t + 9 * S, t + 11 * S);
         let found = fresh(&store, &q, t + 11 * S).unwrap();

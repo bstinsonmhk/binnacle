@@ -98,11 +98,9 @@ impl Reply {
 /// optional text would have to come from somewhere, and text from another name
 /// server must not be passed on as if it were ours.
 ///
-/// [`StaleAnswer`](Self::StaleAnswer) and [`CachedError`](Self::CachedError) are
-/// not sent yet. Serving stale answers is off; before it is turned on, stale
-/// answers have to carry the first of them, or clients cannot tell that their
-/// answer is old. A remembered failure is reported with its original cause, which
-/// says more than the second.
+/// Every stale answer carries [`StaleAnswer`](Self::StaleAnswer), or clients could
+/// not tell that it is old. [`CachedError`](Self::CachedError) is not sent: a
+/// remembered failure is reported with its original cause, which says more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum ExtendedError {

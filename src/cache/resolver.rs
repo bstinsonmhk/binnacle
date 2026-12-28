@@ -25,6 +25,7 @@ use super::{
 };
 use crate::{
     client::ClientGroup,
+    config::CacheConfig,
     dns::{DnssecStatus, Question, Reply},
     resolve::{ResolveError, ResolveStats, Resolver},
 };
@@ -153,14 +154,15 @@ impl CachingResolver {
         Self::with_policy(resolver, CachePolicy::default())
     }
 
-    /// Like [`new`](Self::new), but runs resolutions on a runtime of their own.
+    /// Like [`new`](Self::new), but with the operator's choices, and with
+    /// resolutions on a runtime of their own.
     ///
     /// Validating signatures computes without yielding. A Tokio worker that does
     /// so while it holds the I/O driver stops every socket and timer of its
     /// runtime, idle workers or not, and with them every cached answer. This way
     /// only other resolutions can be held up.
-    pub fn with_runtime(resolver: Arc<dyn Resolver>, runtime: Handle) -> Self {
-        Self::build(resolver, CachePolicy::default(), Some(runtime))
+    pub fn with_runtime(resolver: Arc<dyn Resolver>, runtime: Handle, config: CacheConfig) -> Self {
+        Self::build(resolver, config.into(), Some(runtime))
     }
 
     fn with_policy(resolver: Arc<dyn Resolver>, policy: CachePolicy) -> Self {
@@ -594,9 +596,9 @@ mod tests {
         (CachingResolver::with_policy(fake.clone(), policy), fake)
     }
 
-    fn stale_on() -> CachePolicy {
+    fn stale_off() -> CachePolicy {
         CachePolicy {
-            serve_stale_for: 86_400 * S,
+            serve_stale_for: Duration::ZERO,
             ..CachePolicy::default()
         }
     }
@@ -870,7 +872,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_bogus_reply_never_comes_back_as_a_clean_hit() {
-        for policy in [CachePolicy::default(), stale_on()] {
+        for policy in [CachePolicy::default(), stale_off()] {
             let (resolver, fake) = rig_with(policy, Duration::ZERO, |call| match call {
                 0 => Ok(bogus(3600)),
                 _ => Err(ResolveError::Timeout),
@@ -919,8 +921,8 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn failures_are_remembered_and_stale_answers_are_off_by_default() {
-        let (resolver, fake) = rig(Duration::ZERO, |call| match call {
+    async fn failures_are_remembered_and_stale_answers_can_be_turned_off() {
+        let (resolver, fake) = rig_with(stale_off(), Duration::ZERO, |call| match call {
             0 => Ok(positive(300)),
             _ => Err(ResolveError::Timeout),
         });
@@ -941,7 +943,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stale_answers_cover_failures_but_not_failed_validation() {
-        let (resolver, fake) = rig_with(stale_on(), Duration::ZERO, |call| match call {
+        let (resolver, fake) = rig(Duration::ZERO, |call| match call {
             0 => Ok(positive(300)),
             2 => Err(ResolveError::Bogus),
             _ => Err(ResolveError::Timeout),
@@ -973,7 +975,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_slow_refresh_yields_stale_after_the_client_timeout() {
-        let (resolver, _) = rig_with(stale_on(), 4 * S, |_| Ok(positive(300)));
+        let (resolver, _) = rig(4 * S, |_| Ok(positive(300)));
         let t = now();
         assert!(resolver.answer(&usual(), ME, t).await.reply.is_ok());
         let answer = resolver.answer(&usual(), ME, t + 300 * S).await;
@@ -1012,7 +1014,7 @@ mod tests {
     /// validation, which a stale answer must not hide, not a broken server.
     #[tokio::test(start_paused = true)]
     async fn a_servfail_that_is_bogus_is_failed_validation() {
-        let (resolver, _) = rig_with(stale_on(), Duration::ZERO, |call| match call {
+        let (resolver, _) = rig(Duration::ZERO, |call| match call {
             0 => Ok(positive(300)),
             _ => Ok(Reply {
                 dnssec: DnssecStatus::Bogus,

@@ -13,7 +13,10 @@ use hickory_proto::{
 
 use crate::{
     ask::{Got, Want, at_once},
-    fake::{Denial, NSEC, PLAIN, ip, lab, net},
+    common,
+    fake::{Denial, Files, Lab, NSEC, PLAIN, ip, lab, lab_with, net},
+    filtering::{eventually, extended_errors},
+    interface::{Settings, read_log, read_metric},
 };
 
 const A: RecordType = RecordType::A;
@@ -30,7 +33,6 @@ fn soa_ttl(got: &Got) -> u32 {
         .ttl
 }
 
-/// The one test that has to let real time pass.
 #[test]
 fn h70_ttl_counts_down() {
     let Some(lab) = lab(|plan| {
@@ -214,4 +216,114 @@ fn h78_identical_questions_at_once_are_resolved_once() {
     assert_eq!(answers.into_iter().collect::<Vec<_>>(), [["192.0.2.1"]]);
     let queries = lab.net.count("www.nsec.test.", A);
     assert!((1..=2).contains(&queries), "{queries} queries upstream");
+}
+
+const SHORT: &str = "www.short.test.";
+/// The extended error of RFC 8914 for an answer that has expired.
+const STALE: u16 = 3;
+
+/// A lab with a signed name whose answer has a TTL of one second and has been
+/// given once.
+fn short_lived(settings: Settings) -> Option<Lab> {
+    if common::not_for_unbound("it is set up without stale answers") {
+        return None;
+    }
+    let lab = lab_with(settings.launch(), |plan| {
+        plan.zone("short.test.", &[ip(20)], Denial::Nsec, "www 1 A 192.0.2.20");
+    })?;
+    let fresh = lab.check(SHORT, A, Want::Secure(&["192.0.2.20"]));
+    assert!(extended_errors(&fresh.message).is_empty());
+    Some(lab)
+}
+
+fn let_it_expire() {
+    sleep(Duration::from_millis(1_100));
+}
+
+#[test]
+fn h79_an_expired_answer_is_used_when_the_servers_go_silent() {
+    let files = Files::new();
+    let state = files.directory("state");
+    let Some(lab) = short_lived(Settings::new().state(&state)) else {
+        return;
+    };
+    lab.net.behave(ip(20), net::silent());
+    let_it_expire();
+    let queries = lab.net.count(SHORT, A);
+
+    // Without AD, which `Insecure` checks.
+    let old = Want::Insecure(&["192.0.2.20"]);
+    let first = lab.check(SHORT, A, old);
+    assert_eq!(extended_errors(&first.message), [STALE]);
+    assert!(answer_ttl(&first) <= 30, "{}", first.message);
+    assert!(lab.net.count(SHORT, A) > queries, "no fresh lookup first");
+    assert!(first.took > Duration::from_secs(1), "{:?}", first.took);
+    assert!(common::in_time(first.took, Duration::from_millis(2_200)));
+
+    // Nobody else has to wait for the servers right after that.
+    let second = lab.check(SHORT, A, old);
+    assert_eq!(extended_errors(&second.message), [STALE]);
+    assert!(common::in_time(second.took, Duration::from_millis(500)));
+    // The client did not ask for DNSSEC or use EDNS, so it is not told.
+    assert_eq!(lab.ask_plainly(SHORT, A).data(A), ["192.0.2.20"]);
+
+    let metric = r#"result="stale""#;
+    let stale = read_metric(&lab.server, "binnacle_cache_lookups_total", metric);
+    assert_eq!(stale, Some(3.0));
+    let rows = eventually("four rows", || {
+        let rows = read_log(&state)?;
+        let done = rows.len() == 4;
+        done.then_some(())
+            .ok_or(format!("{rows:#?}"))
+            .map(|()| rows)
+    });
+    let caches: Vec<_> = rows.iter().map(|row| row.cache.as_deref()).collect();
+    assert_eq!(
+        caches,
+        [Some("miss"), Some("stale"), Some("stale"), Some("stale")]
+    );
+
+    // The truth is back as soon as the servers are.
+    lab.net.recover(ip(20));
+    let fresh = Want::Secure(&["192.0.2.20"]);
+    lab.check_within(Duration::from_secs(40), SHORT, A, fresh);
+}
+
+#[test]
+fn h79_an_expired_answer_never_replaces_one_that_fails_validation() {
+    let Some(lab) = short_lived(Settings::new()) else {
+        return;
+    };
+    lab.net.edit("short.test.", |zone, _| {
+        let set = zone.set(SHORT, A);
+        set.records[0].data = RData::A("192.0.2.66".parse().unwrap());
+    });
+    let_it_expire();
+    lab.check(SHORT, A, Want::ServFail);
+    // Not later either, when the servers do not answer at all.
+    lab.net.behave(ip(20), net::silent());
+    let end = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < end {
+        lab.check(SHORT, A, Want::ServFail);
+        sleep(Duration::from_millis(500));
+    }
+    lab.check_control();
+}
+
+#[test]
+fn h79_expired_answers_can_be_turned_off_or_end_at_the_limit() {
+    for (settings, wait) in [
+        (Settings::new().arg("--serve-stale=0"), 0),
+        (Settings::new().env("BINNACLE_SERVE_STALE", "0"), 0),
+        (Settings::new().arg("--serve-stale=1"), 1),
+    ] {
+        let Some(lab) = short_lived(settings) else {
+            return;
+        };
+        lab.net.behave(ip(20), net::silent());
+        let_it_expire();
+        sleep(Duration::from_secs(wait));
+        lab.check(SHORT, A, Want::ServFail);
+        lab.check_control();
+    }
 }
