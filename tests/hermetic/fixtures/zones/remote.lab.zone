@@ -1,0 +1,6 @@
+; A signed leaf below the other TLD, for chains that cross zones.
+$TTL 300
+@          SOA    ns1 admin 1 3600 600 86400 300
+@          NS     ns1
+ns1        A      127.66.0.14
+www        A      192.0.2.9

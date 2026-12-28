@@ -44,10 +44,13 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 
 [dev-dependencies]
+# Properties of the cache, tried on random replies.
+proptest = { version = "1", default-features = false, features = ["std"] }
 # Signs the fake zones in src/resolve/fake.rs; Hickory takes its timestamps.
 time = "0.3"
-# test-util lets the cache tests reach a deadline without waiting for it.
-tokio = { version = "1", features = ["test-util"] }
+# test-util lets the cache tests reach a deadline without waiting for it. The fake
+# name servers of the hermetic suite read and write TCP with io-util.
+tokio = { version = "1", features = ["io-util", "test-util"] }
 
 [lints.rust]
 unsafe_code = "forbid"

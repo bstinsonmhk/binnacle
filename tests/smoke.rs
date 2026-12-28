@@ -10,14 +10,27 @@ mod common;
 
 use hickory_proto::{op::ResponseCode, rr::RecordType};
 
-/// The only root server is an address where nothing answers, so every query fails,
-/// with or without Internet access.
+/// Root servers that cannot be reached, so that the result is the same with and
+/// without the internet. Recursion has its own suite.
+const ROOT_HINTS: &str = ". 3600 NS a.rootsrv.\na.rootsrv. 3600 A 127.0.0.1\n";
+
+/// Any key will do.
+const TRUST_ANCHOR: &str =
+    ". 172800 IN DNSKEY 257 3 15 l02Woi0iS8Aa25FQkUd9RMzZHJpBoRQwAQEX1SxZJA4=\n";
+
 #[test]
 fn answers_over_udp_and_tcp_and_counts_both() {
-    let hints = std::env::temp_dir().join(format!("binnacle-smoke-{}", std::process::id()));
-    std::fs::write(&hints, ". 1 IN NS ns.\nns. 1 IN A 127.255.255.254\n").expect("write hints");
-    let server = common::Server::start(&[&format!("--root-hints={}", hints.display())]);
-    std::fs::remove_file(&hints).expect("the hints are read at startup");
+    let directory = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let hints = directory.join("smoke-root.hints");
+    let anchor = directory.join("smoke-root.key");
+    std::fs::write(&hints, ROOT_HINTS).unwrap();
+    std::fs::write(&anchor, TRUST_ANCHOR).unwrap();
+    let server = common::Server::start(&[
+        &format!("--root-hints={}", hints.display()),
+        &format!("--trust-anchor={}", anchor.display()),
+        "--upstream-port=1",
+        "--allow-nameserver-net=127.0.0.0/8",
+    ]);
 
     let udp = server.query("example.com.", RecordType::A);
     assert_eq!(udp.metadata.response_code, ResponseCode::ServFail);

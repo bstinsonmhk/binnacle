@@ -1,0 +1,11 @@
+; A TLD, signed with NSEC.
+$TTL 300
+@          SOA    ns1 admin 1 3600 600 86400 300
+@          NS     ns1
+ns1        A      127.66.0.2
+nsec       NS     ns1.nsec
+ns1.nsec   A      127.66.0.10
+nsec3      NS     ns1.nsec3
+ns1.nsec3  A      127.66.0.11
+plain      NS     ns1.plain
+ns1.plain  A      127.66.0.12

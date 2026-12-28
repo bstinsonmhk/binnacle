@@ -9,7 +9,10 @@ use std::{
 use hickory_proto::op::ResponseCode;
 
 use crate::{
-    cache::AnswerError::{self, Deadline, Resolve, Shed},
+    cache::{
+        AnswerError::{self, Deadline, Resolve, Shed},
+        CacheLookup,
+    },
     dns::{DnssecStatus, ExtendedError, QueryFlags, Question, Reply},
     resolve::ResolveError,
 };
@@ -115,23 +118,6 @@ pub enum Outcome {
     Failed,
 }
 
-/// What the cache did for a query.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CacheLookup {
-    /// An earlier stage answered, so this query says nothing about the hit rate.
-    NotConsulted,
-    /// The cache had the reply.
-    Hit,
-    /// The cache had a reply past its TTL, and it was used because resolving
-    /// failed or was slow.
-    Stale,
-    /// The cache did not have the reply.
-    Miss,
-    /// The cache remembered that the question failed moments ago. Not a hit, or
-    /// the hit rate would look excellent during an outage.
-    RememberedFailure,
-}
-
 /// A query on its way through the pipeline.
 #[derive(Debug)]
 pub struct QueryContext {
@@ -152,7 +138,7 @@ pub struct QueryContext {
     /// What the allowlist and blocklist stages found. The allowlist sets
     /// [`Verdict::Allowed`] here to exempt the query from blocking.
     pub policy: PolicyMatch,
-    pub(super) cache: CacheLookup,
+    pub(super) cache: Option<CacheLookup>,
     pub(super) upstream: Option<Duration>,
     pub(super) error: Option<AnswerError>,
     started: Instant,
@@ -175,7 +161,7 @@ impl QueryContext {
             question,
             flags,
             policy: PolicyMatch::default(),
-            cache: CacheLookup::NotConsulted,
+            cache: None,
             upstream: None,
             error: None,
             started: Instant::now(),
@@ -242,8 +228,9 @@ pub struct QueryRecord {
     pub policy: PolicyMatch,
     /// How the query ended.
     pub outcome: Outcome,
-    /// What the cache did.
-    pub cache: CacheLookup,
+    /// What the cache did, or `None` if an earlier stage answered: then the query
+    /// says nothing about the hit rate.
+    pub cache: Option<CacheLookup>,
     /// From receipt of the parsed query to the finished reply. Excludes encoding
     /// and the time the packet spent in the kernel.
     pub total: Duration,
