@@ -1,0 +1,641 @@
+//! [`HickoryResolver`] against [`Internet`]: real sockets, real signatures.
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+
+use hickory_proto::{
+    dnssec::Proof,
+    op::{Query, ResponseCode},
+    rr::{DNSClass, Name, RData, Record, RecordType, rdata},
+};
+use hickory_resolver::{
+    net::{DnsError, NetError},
+    recursor::RecursorError,
+};
+use tokio::time::timeout;
+
+use super::{
+    ResolveError, ResolveRequest, Resolver,
+    fake::{Internet, Mood, TTL, Zone, a, cname, name},
+    guard::{MAX_UPSTREAM_QUERIES, Usage},
+    recursor::HickoryResolver,
+};
+use crate::dns::{DnssecStatus, QueryFlags, Question, Reply};
+
+const A: RecordType = RecordType::A;
+const AAAA: RecordType = RecordType::AAAA;
+
+struct Lab {
+    internet: Internet,
+    resolver: HickoryResolver,
+}
+
+impl Lab {
+    /// The root, a signed `test.`, and the given zones below it.
+    async fn new(leaves: impl IntoIterator<Item = Zone>) -> Self {
+        let mut zones = vec![Zone::signed("."), Zone::signed("test.")];
+        zones.extend(leaves);
+        let internet = Internet::start(zones).await;
+        let resolver = HickoryResolver::new(&internet.config()).unwrap();
+        Self { internet, resolver }
+    }
+
+    async fn ask(&self, name: &str, record_type: RecordType) -> Result<Reply, ResolveError> {
+        self.resolver.resolve(&request(name, record_type)).await
+    }
+
+    /// A summary for comparisons: code, status and addresses.
+    async fn verdict(&self, name: &str, record_type: RecordType) -> String {
+        match self.ask(name, record_type).await {
+            Ok(reply) => {
+                let addresses = reply.answers.iter().filter(|r| r.data.ip_addr().is_some());
+                let (code, count) = (reply.response_code, addresses.count());
+                format!("{:?} {code:?} {count}", reply.dnssec)
+            }
+            Err(error) => format!("{error:?}"),
+        }
+    }
+}
+
+fn request(name: &str, record_type: RecordType) -> ResolveRequest {
+    ResolveRequest {
+        question: Question {
+            name: name.parse::<Name>().unwrap().into(),
+            record_type,
+            class: DNSClass::IN,
+        },
+        flags: QueryFlags::default(),
+    }
+}
+
+fn types(records: &[Record]) -> Vec<RecordType> {
+    records.iter().map(Record::record_type).collect()
+}
+
+/// A leaf zone with one of everything.
+fn leaf(zone: Zone) -> Zone {
+    let origin = zone.origin.to_string();
+    let at = |label: &str| format!("{label}.{origin}");
+    zone.with(a(&at("www"), 1))
+        .with(cname(&at("alias"), &at("www")))
+        .with(cname(&at("c1"), &at("c2")))
+        .with(cname(&at("c2"), &at("www")))
+        .with(cname(&at("tonx"), &at("nope")))
+        .with(a(&at("*.wild"), 2))
+        .with(cname(&at("towild"), &at("x.wild")))
+        .with(cname(&at("*.wc"), &at("www")))
+        .with(a(&at("real.wc"), 3))
+        .with(cname(&at("tosigned"), "www.signed.test."))
+        .with(cname(&at("toplain"), "www.plain.test."))
+}
+
+async fn valid() -> Lab {
+    Lab::new([
+        leaf(Zone::signed("signed.test.")),
+        leaf(Zone::unsigned("plain.test.")),
+    ])
+    .await
+}
+
+// ------------------------------------------------------------ what is valid
+
+#[tokio::test]
+async fn valid_names_get_the_right_answer_and_status() {
+    let lab = valid().await;
+    for (name, record_type, expected) in [
+        ("www.signed.test.", A, "Secure NoError 1"),
+        ("www.signed.test.", AAAA, "Secure NoError 0"),
+        ("nope.signed.test.", A, "Secure NXDomain 0"),
+        ("wc.signed.test.", A, "Secure NoError 0"), // empty non-terminal
+        ("nope.test.", A, "Secure NXDomain 0"),
+        ("signed.test.", RecordType::DS, "Secure NoError 0"),
+        ("signed.test.", RecordType::DNSKEY, "Secure NoError 0"),
+        ("plain.test.", RecordType::DS, "Secure NoError 0"), // proven absent
+        (".", RecordType::NS, "Secure NoError 0"),
+        ("www.plain.test.", A, "Insecure NoError 1"),
+        ("www.plain.test.", AAAA, "Insecure NoError 0"),
+        ("nope.plain.test.", A, "Insecure NXDomain 0"),
+        // Aliases, with and without what they lead to.
+        ("alias.signed.test.", A, "Secure NoError 1"),
+        ("alias.signed.test.", AAAA, "Secure NoError 0"),
+        ("alias.signed.test.", RecordType::HTTPS, "Secure NoError 0"),
+        ("alias.signed.test.", RecordType::CNAME, "Secure NoError 0"),
+        ("c1.signed.test.", A, "Secure NoError 1"),
+        ("c1.signed.test.", AAAA, "Secure NoError 0"),
+        ("tonx.signed.test.", A, "Secure NXDomain 0"),
+        ("alias.plain.test.", A, "Insecure NoError 1"),
+        ("alias.plain.test.", AAAA, "Insecure NoError 0"),
+        ("tonx.plain.test.", A, "Insecure NXDomain 0"),
+        // The weakest zone on the way decides.
+        ("toplain.signed.test.", A, "Insecure NoError 1"),
+        ("toplain.signed.test.", AAAA, "Insecure NoError 0"),
+        ("tosigned.plain.test.", A, "Insecure NoError 1"),
+        ("tosigned.plain.test.", AAAA, "Insecure NoError 0"),
+        // Wildcards.
+        ("x.wild.signed.test.", A, "Secure NoError 1"),
+        ("x.y.wild.signed.test.", A, "Secure NoError 1"),
+        ("x.wild.signed.test.", AAAA, "Secure NoError 0"),
+        ("towild.signed.test.", A, "Secure NoError 1"),
+        ("towild.signed.test.", AAAA, "Secure NoError 0"),
+        ("x.wc.signed.test.", A, "Secure NoError 1"),
+        ("x.wc.signed.test.", AAAA, "Secure NoError 0"),
+        ("q.real.wc.signed.test.", A, "Secure NXDomain 0"),
+        ("x.wild.plain.test.", A, "Insecure NoError 1"),
+    ] {
+        assert_eq!(
+            lab.verdict(name, record_type).await,
+            expected,
+            "{name} {record_type}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn replies_carry_the_alias_chain_and_the_denial() {
+    use RecordType::{CNAME, NSEC, RRSIG, SOA};
+    let lab = valid().await;
+
+    let reply = lab.ask("c1.signed.test.", A).await.unwrap();
+    assert_eq!(
+        types(&reply.answers),
+        [CNAME, RRSIG, CNAME, RRSIG, A, RRSIG]
+    );
+    let owners: Vec<String> = reply.answers.iter().map(|r| r.name.to_string()).collect();
+    let [c1, c2, www] = ["c1.signed.test.", "c2.signed.test.", "www.signed.test."];
+    assert_eq!(owners, [c1, c1, c2, c2, www, www], "in order and lowercase");
+    assert!(reply.authorities.is_empty());
+    assert!(!reply.authoritative);
+
+    let reply = lab.ask("alias.signed.test.", AAAA).await.unwrap();
+    assert_eq!(types(&reply.answers), [CNAME, RRSIG]);
+    assert_eq!(reply.authorities[0].record_type(), SOA);
+    assert!(types(&reply.authorities).contains(&NSEC));
+
+    // The second time it comes out of Hickory's cache.
+    for _ in 0..2 {
+        let reply = lab.ask("tonx.plain.test.", A).await.unwrap();
+        assert_eq!(types(&reply.answers), [CNAME]);
+        assert_eq!(types(&reply.authorities), [SOA]);
+    }
+
+    // The wildcard's denial is for clients that validate.
+    let reply = lab.ask("x.wild.signed.test.", A).await.unwrap();
+    assert_eq!(types(&reply.authorities), [NSEC, RRSIG]);
+}
+
+#[tokio::test]
+async fn an_aliased_answer_keeps_its_ttl() {
+    let lab = valid().await;
+    for name in ["alias.signed.test.", "toplain.signed.test."] {
+        let reply = lab.ask(name, A).await.unwrap();
+        let ttls: Vec<u32> = reply.answers.iter().map(|record| record.ttl).collect();
+        assert!(ttls.iter().all(|ttl| *ttl + 5 >= TTL), "{name}: {ttls:?}");
+    }
+}
+
+#[tokio::test]
+async fn question_case_does_not_reach_the_reply() {
+    let lab = valid().await;
+    let reply = lab.ask("www.signed.test.", A).await.unwrap();
+    assert!(
+        reply
+            .answers
+            .iter()
+            .all(|r| r.name.to_string() == "www.signed.test.")
+    );
+}
+
+// ------------------------------------------------------------ what is not
+
+/// Says whether a query is one that an attack on `target` should touch. NS and DS
+/// queries are left alone so that the attack reaches the validator.
+fn hits(query: &Query, target: &str) -> bool {
+    let probe = matches!(query.query_type(), RecordType::NS | RecordType::DS);
+    *query.name() == name(target) && !probe
+}
+
+#[tokio::test]
+async fn forged_answers_are_bogus_and_never_silent() {
+    // A changed address under the old signature.
+    let lab = Lab::new([
+        leaf(Zone::signed("signed.test.")).tamper(|query, _, reply| {
+            if hits(query, "www.signed.test.") && query.query_type() == A {
+                reply.answers[0].data = a("x.", 66).data;
+            }
+        }),
+    ])
+    .await;
+    for name in ["www.signed.test.", "alias.signed.test."] {
+        assert_eq!(lab.verdict(name, A).await, "Bogus NoError 1", "{name}");
+    }
+
+    // No signature at all.
+    let lab = Lab::new([leaf(Zone::signed("signed.test.")).tamper(|_, _, reply| {
+        reply
+            .answers
+            .retain(|r| r.record_type() != RecordType::RRSIG);
+    })])
+    .await;
+    assert_eq!(lab.verdict("www.signed.test.", A).await, "Bogus NoError 1");
+}
+
+#[tokio::test]
+async fn unproven_denials_are_bogus() {
+    let lab = Lab::new([leaf(Zone::signed("signed.test.")).tamper(|_, _, reply| {
+        let proof = |r: &Record| r.record_type() == RecordType::NSEC;
+        reply.authorities.retain(|record| !proof(record));
+    })])
+    .await;
+    for (name, record_type) in [
+        ("nope.signed.test.", A),
+        ("www.signed.test.", AAAA),
+        ("alias.signed.test.", AAAA),
+        ("tonx.signed.test.", A),
+    ] {
+        let error = lab.ask(name, record_type).await.unwrap_err();
+        assert_eq!(error, ResolveError::Bogus, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_wrong_trust_anchor_makes_everything_bogus() {
+    let lab = valid().await;
+    let other = Internet::start(vec![Zone::signed(".")]).await;
+    let mut config = lab.internet.config();
+    config.trust_anchor = other.config().trust_anchor;
+    let resolver = HickoryResolver::new(&config).unwrap();
+    let reply = resolver.resolve(&request("www.signed.test.", A)).await;
+    assert_eq!(reply.unwrap().dnssec, DnssecStatus::Bogus);
+}
+
+/// The verifier's `junkunsigned`: the target's denial is replaced by one unrelated
+/// record. Hickory drops that record and calls the lone CNAME secure.
+fn junkunsigned() -> Zone {
+    leaf(Zone::signed("signed.test.")).tamper(|query, _, reply| {
+        if hits(query, "www.signed.test.") {
+            reply.answers = vec![a("junk.signed.test.", 66)];
+            reply.authorities.clear();
+        }
+    })
+}
+
+/// The verifier's `deepwild`: `*.wc` is applied below `real.wc`, which stops it.
+fn deepwild(junk_nsec3: bool) -> Zone {
+    leaf(Zone::signed("signed.test.")).tamper(move |query, zone, reply| {
+        if hits(query, "q.real.wc.signed.test.") {
+            let alias = cname("*.wc.signed.test.", "www.signed.test.");
+            reply.metadata.response_code = ResponseCode::NoError;
+            reply.answers = zone.sign(vec![alias], Some(query.name()));
+            reply.authorities = zone.nsec(query.name());
+            if junk_nsec3 {
+                let junk = rdata::NULL::with(vec![1, 0, 0, 0, 0, 0]);
+                let data = RData::Unknown {
+                    code: RecordType::NSEC3,
+                    rdata: junk,
+                };
+                let owner = name("0123456789abcdefghijklmnopqrstuv.signed.test.");
+                reply.add_authority(Record::from_rdata(owner, TTL, data));
+            }
+        }
+    })
+}
+
+#[tokio::test]
+async fn attacks_that_hickory_accepts_are_bogus_here() {
+    let lab = Lab::new([junkunsigned()]).await;
+    let error = lab.ask("alias.signed.test.", AAAA).await.unwrap_err();
+    assert_eq!(error, ResolveError::Bogus);
+
+    // An unvalidated NSEC3 record must not switch the NSEC check off either.
+    for junk_nsec3 in [false, true] {
+        let lab = Lab::new([deepwild(junk_nsec3)]).await;
+        for record_type in [A, AAAA, RecordType::CNAME] {
+            let reply = lab.ask("q.real.wc.signed.test.", record_type).await;
+            let refused = match &reply {
+                Ok(reply) => reply.dnssec == DnssecStatus::Bogus,
+                Err(error) => *error == ResolveError::Bogus,
+            };
+            assert!(refused, "{record_type}, {junk_nsec3}: {reply:?}");
+        }
+    }
+}
+
+/// If this fails after an upgrade, Hickory fixed something: see whether
+/// `resolve::chase` is still needed.
+#[tokio::test]
+async fn plain_hickory_still_needs_chase() {
+    async fn plain(lab: &Lab, asked: &str, kind: RecordType) -> Result<Vec<Proof>, Proof> {
+        let usage = Arc::new(Usage::default());
+        match lab.resolver.ask(name(asked), kind, &usage).await {
+            Ok(message) => Ok(message.answers.iter().map(|record| record.proof).collect()),
+            Err(RecursorError::Net(NetError::Dns(DnsError::Nsec { proof, .. }))) => Err(proof),
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+    let lab = valid().await;
+    // Valid, but called bogus.
+    for (name, kind) in [
+        ("alias.signed.test.", AAAA),
+        ("tonx.signed.test.", A),
+        ("toplain.signed.test.", AAAA),
+        ("x.wild.signed.test.", A),
+    ] {
+        assert_eq!(plain(&lab, name, kind).await, Err(Proof::Bogus), "{name}");
+    }
+    // Bogus, but called secure.
+    let secure = Ok(vec![Proof::Secure; 2]);
+    let lab = Lab::new([junkunsigned()]).await;
+    assert_eq!(plain(&lab, "alias.signed.test.", AAAA).await, secure);
+    let lab = Lab::new([deepwild(false)]).await;
+    let deep = plain(&lab, "q.real.wc.signed.test.", RecordType::CNAME).await;
+    assert_eq!(deep, secure);
+}
+
+#[tokio::test]
+async fn alias_loops_end() {
+    let lab = Lab::new([Zone::signed("signed.test.")
+        .with(cname("a.signed.test.", "b.signed.test."))
+        .with(cname("b.signed.test.", "a.signed.test."))])
+    .await;
+    let error = lab.ask("a.signed.test.", A).await.unwrap_err();
+    assert!(matches!(error, ResolveError::LimitExceeded(_)), "{error}");
+}
+
+#[tokio::test]
+async fn questions_that_are_not_for_recursion_are_refused() {
+    let lab = Lab::new([]).await;
+    for kind in [RecordType::ANY, RecordType::AXFR, RecordType::OPT] {
+        assert!(lab.ask("test.", kind).await.is_err(), "{kind}");
+    }
+    let mut chaos = request("version.bind.", RecordType::TXT);
+    chaos.question.class = DNSClass::CH;
+    assert!(lab.resolver.resolve(&chaos).await.is_err());
+    assert!(lab.internet.take_log().is_empty());
+}
+
+// ------------------------------------------------------------ bounds
+
+/// A normal answer padded with unsigned records, each of which costs Hickory at
+/// least one query to classify.
+fn padded(records: usize) -> Zone {
+    pad(Zone::unsigned("plain.test."), records)
+}
+
+fn pad(zone: Zone, records: usize) -> Zone {
+    let zone = zone.with(a("www.plain.test.", 1));
+    zone.tamper(move |query, _, reply| {
+        if hits(query, "www.plain.test.") {
+            for index in 0..records {
+                reply.add_additional(a(&format!("x{index}.plain.test."), 9));
+            }
+        }
+    })
+}
+
+#[tokio::test]
+async fn one_question_cannot_cause_more_than_the_budget() {
+    let lab = Lab::new([padded(400)]).await;
+    let verdict = lab.verdict("www.plain.test.", A).await;
+    assert_eq!(verdict, "Insecure NoError 1");
+    let sent = lab.internet.take_log().len();
+    assert!(sent <= MAX_UPSTREAM_QUERIES as usize, "{sent}");
+    assert!(
+        sent > 100,
+        "the attack no longer works, so this tests nothing: {sent}"
+    );
+
+    // Running out must not make a signed zone look unsigned.
+    let signed = Lab::new([pad(Zone::signed("plain.test."), 400)]).await;
+    let verdict = signed.verdict("www.plain.test.", A).await;
+    assert!(!verdict.starts_with("Insecure"), "{verdict}");
+
+    // The budget is per question, not for ever.
+    assert_eq!(
+        lab.verdict("test.", RecordType::SOA).await,
+        "Secure NoError 0"
+    );
+}
+
+#[tokio::test]
+async fn replies_with_too_many_records_are_dropped() {
+    let lab = Lab::new([padded(600)]).await;
+    let error = lab.ask("www.plain.test.", A).await.unwrap_err();
+    assert_eq!(
+        error,
+        ResolveError::LimitExceeded("records per reply".into())
+    );
+    assert!(lab.internet.take_log().len() < 30);
+}
+
+#[tokio::test]
+async fn a_broken_server_does_not_stop_the_next_one() {
+    let broken = [
+        ResponseCode::Refused,
+        ResponseCode::ServFail,
+        ResponseCode::NotImp,
+        ResponseCode::FormErr,
+    ];
+    // The recursor tries new servers in random order, so repeat.
+    for mood in broken.map(Mood::Fails).into_iter().chain([Mood::Lost]) {
+        for _ in 0..4 {
+            let zone = leaf(Zone::signed("signed.test.")).servers(&[mood.clone(), Mood::Healthy]);
+            let lab = Lab::new([zone]).await;
+            let verdict = lab.verdict("www.signed.test.", A).await;
+            assert_eq!(verdict, "Secure NoError 1", "{mood:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_silent_server_costs_one_timeout() {
+    for _ in 0..4 {
+        let zone = leaf(Zone::signed("signed.test.")).servers(&[Mood::Silent, Mood::Healthy]);
+        let lab = Lab::new([zone]).await;
+        // Untried servers go first, so the silent one is met by the first or the
+        // second question, and passed over from then on.
+        let mut times = Vec::new();
+        for index in 0..6 {
+            let start = Instant::now();
+            let verdict = lab.verdict(&format!("nope{index}.signed.test."), A).await;
+            assert_eq!(verdict, "Secure NXDomain 0");
+            times.push(start.elapsed());
+        }
+        let slow = times
+            .iter()
+            .filter(|time| **time >= Duration::from_millis(500));
+        assert_eq!(slow.count(), 1, "{times:?}");
+        assert!(
+            times.iter().max() < Some(&Duration::from_secs(3)),
+            "{times:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_was_silent_is_asked_if_there_is_no_other() {
+    let silent = Arc::new(AtomicBool::new(true));
+    let mood = Mood::Moody(silent.clone());
+    let lab = Lab::new([leaf(Zone::signed("signed.test.")).servers(&[mood])]).await;
+    assert_eq!(lab.verdict("www.signed.test.", A).await, "Timeout");
+    silent.store(false, Relaxed);
+    let start = Instant::now();
+    assert_eq!(lab.verdict("www.signed.test.", A).await, "Secure NoError 1");
+    assert!(start.elapsed() < Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn failures_keep_their_cause() {
+    let refused = Mood::Fails(ResponseCode::Refused);
+    for (mood, expected) in [
+        (Mood::Silent, ResolveError::Timeout),
+        (refused, ResolveError::Upstream(ResponseCode::Refused)),
+    ] {
+        let zone = leaf(Zone::unsigned("plain.test.")).servers(&[mood]);
+        let lab = Lab::new([zone]).await;
+        let error = lab.ask("www.plain.test.", A).await.unwrap_err();
+        assert_eq!(error, expected);
+    }
+    // A delegation into a refused network. The root hints may point there.
+    let lab = valid().await;
+    let mut config = lab.internet.config();
+    config.allow_nameserver_nets.clear();
+    let resolver = HickoryResolver::new(&config).unwrap();
+    let error = resolver.resolve(&request("www.plain.test.", A)).await;
+    assert!(
+        matches!(error, Err(ResolveError::Unreachable(_))),
+        "{error:?}"
+    );
+    let root = lab.internet.config().root_hints;
+    assert!(root.is_some());
+    let strayed = lab.internet.take_log().into_iter();
+    assert_eq!(
+        strayed
+            .filter(|seen| seen.server.to_string() != "127.0.0.2")
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn giving_up_stops_the_queries() {
+    let zone =
+        leaf(Zone::unsigned("plain.test.")).servers(&[Mood::Silent, Mood::Silent, Mood::Silent]);
+    let lab = Lab::new([zone]).await;
+    let question = request("www.plain.test.", A);
+    let gave_up = timeout(Duration::from_millis(400), lab.resolver.resolve(&question)).await;
+    assert!(gave_up.is_err());
+    assert!(!lab.internet.take_log().is_empty());
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let after = lab.internet.take_log();
+    assert!(
+        after.is_empty(),
+        "still sent after the caller left: {after:?}"
+    );
+}
+
+// ------------------------------------------------------------ long names
+
+/// 8.8.8.8 in the IPv6 mapping of Google's resolver: 34 labels.
+const REVERSE: &str = "8.8.8.8.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.6.8.4.0.6.8.4.1.0.0.2.ip6.arpa.";
+
+async fn reverse_lab() -> Lab {
+    let ptr = RData::PTR(rdata::PTR(name("dns.google.")));
+    let zones = ["arpa.", "ip6.arpa.", "1.0.0.2.ip6.arpa."].map(Zone::signed);
+    let leaf = Zone::signed("0.6.8.4.0.6.8.4.1.0.0.2.ip6.arpa.").with(Record::from_rdata(
+        name(REVERSE),
+        TTL,
+        ptr,
+    ));
+    Lab::new(zones.into_iter().chain([leaf])).await
+}
+
+#[tokio::test]
+async fn ipv6_reverse_names_resolve_within_the_budget() {
+    let lab = reverse_lab().await;
+    let reply = lab.ask(REVERSE, RecordType::PTR).await.unwrap();
+    assert_eq!(reply.dnssec, DnssecStatus::Secure);
+    assert_eq!(types(&reply.answers), [RecordType::PTR, RecordType::RRSIG]);
+    assert_eq!(lab.internet.take_log().len(), 44);
+
+    // A name that does not exist costs a probe for every label.
+    let missing = REVERSE
+        .replacen("8.8.8.8", "7.7.7.7", 1)
+        .replacen("0.6.8.4.1", "0.6.8.4.2", 1);
+    assert_eq!(
+        lab.verdict(&missing, RecordType::PTR).await,
+        "Secure NXDomain 0"
+    );
+    assert_eq!(lab.internet.take_log().len(), 30);
+}
+
+// ------------------------------------------------------------ caches and cost
+
+#[tokio::test]
+async fn only_leaf_records_expire_early() {
+    let lab = valid().await;
+    let resolver = HickoryResolver::with_leaf_ttl(&lab.internet.config(), 1).unwrap();
+    let question = request("www.signed.test.", A);
+    let reply = resolver.resolve(&question).await.unwrap();
+    assert_eq!(
+        reply.answers[0].ttl, TTL,
+        "the cap must not reach the client"
+    );
+    lab.internet.take_log();
+    resolver.resolve(&question).await.unwrap();
+    assert_eq!(lab.internet.take_log().len(), 0);
+
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let reply = resolver.resolve(&question).await.unwrap();
+    assert_eq!(reply.answers[0].ttl, TTL);
+    let refetched = lab.internet.take_log();
+    assert_eq!(refetched.len(), 1, "{refetched:?}");
+    assert_eq!(refetched[0].kind, A);
+}
+
+/// What following aliases costs, for comparison with the budget.
+#[tokio::test]
+async fn cost_of_following_aliases_ourselves() {
+    let hops = 11;
+    let mut zones: Vec<Zone> = (0..=hops)
+        .map(|hop| {
+            let origin = format!("z{hop}.test.");
+            let next = format!("www.z{}.test.", hop + 1);
+            Zone::signed(&origin).with(cname(&format!("www.{origin}"), &next))
+        })
+        .collect();
+    zones.pop();
+    let last = format!("z{hops}.test.");
+    zones.push(Zone::signed(&last).with(a(&format!("www.{last}"), 1)));
+    let lab = Lab::new(zones).await;
+
+    let mut costs = Vec::new();
+    for hops_left in [0, 1, 2, 4, 8, 11] {
+        let start = format!("www.z{}.test.", hops - hops_left);
+        for ours in [false, true] {
+            // A cold recursor each time.
+            let resolver = HickoryResolver::new(&lab.internet.config()).unwrap();
+            lab.internet.take_log();
+            if ours {
+                let reply = resolver.resolve(&request(&start, A)).await.unwrap();
+                assert_eq!(reply.dnssec, DnssecStatus::Secure, "{start}");
+            } else {
+                let usage = Arc::new(Usage::default());
+                resolver.ask(name(&start), A, &usage).await.unwrap();
+            }
+            costs.push((hops_left, ours, lab.internet.take_log().len()));
+        }
+    }
+    // Nine to start with. Each alias into another signed zone costs Hickory
+    // five queries and us two more: its own CNAME query, and asking for the target
+    // under its own name.
+    for (aliases, ours, sent) in costs {
+        let expected = 9 + aliases * if ours { 7 } else { 5 };
+        assert_eq!(sent, expected, "{aliases} aliases, followed by us: {ours}");
+        assert!(sent < MAX_UPSTREAM_QUERIES as usize);
+    }
+}

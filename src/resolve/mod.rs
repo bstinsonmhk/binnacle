@@ -4,6 +4,16 @@
 //! experimental: the recursor must be replaceable without touching the pipeline.
 //! No Hickory resolver type may appear in a signature outside this module.
 
+mod chase;
+mod denial;
+#[cfg(test)]
+mod fake;
+mod guard;
+mod outcome;
+mod recursor;
+#[cfg(test)]
+mod recursor_tests;
+mod roots;
 mod upstream_port;
 
 use std::sync::Arc;
@@ -46,8 +56,9 @@ pub trait Resolver: Send + Sync + 'static {
     ///   [`DnssecStatus::Bogus`](crate::dns::DnssecStatus::Bogus), whatever CD
     ///   says. The pipeline alone decides who may see it. When validation fails
     ///   and there is no data to show, return [`ResolveError::Bogus`].
-    /// - The call returns within a few seconds. Clients give up after about
-    ///   five, and nothing above this trait imposes a deadline.
+    /// - The caller imposes the deadline by dropping the future. That must be safe
+    ///   at any point, and must stop the work: nothing may go on asking name
+    ///   servers for a caller who has left.
     /// - It never panics, whatever the network sends.
     async fn resolve(&self, request: &ResolveRequest) -> Result<Reply, ResolveError>;
 }
@@ -85,13 +96,18 @@ pub struct BuildError(pub String);
 
 /// Builds the resolver the configuration asks for.
 ///
-/// This is the only place that chooses an implementation. Whatever it builds has
-/// to honour every field of [`RecursionConfig`]; [`UpstreamPort`] covers the port.
-pub fn build(_config: &RecursionConfig) -> Result<Arc<dyn Resolver>, BuildError> {
-    Ok(Arc::new(Unimplemented))
+/// This is the only place that chooses an implementation. It fails rather than
+/// return a resolver that does not validate DNSSEC, and it repeats the check of
+/// [`RecursionConfig::validate`] for callers that did not come through the
+/// command line.
+pub fn build(config: &RecursionConfig) -> Result<Arc<dyn Resolver>, BuildError> {
+    config
+        .validate()
+        .map_err(|error| BuildError(error.to_string()))?;
+    Ok(Arc::new(recursor::HickoryResolver::new(config)?))
 }
 
-/// Placeholder until recursion exists. Every question fails.
+/// Fails every question. Stands in for a resolver where a test needs one.
 #[derive(Debug)]
 pub struct Unimplemented;
 
