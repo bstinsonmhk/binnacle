@@ -9,6 +9,7 @@ use std::{
 
 use super::{
     Event, Run,
+    clock::Clock,
     metrics::LogMetrics,
     schema::{self, StoreError},
     store::{Limits, Store},
@@ -57,6 +58,7 @@ pub fn start(
         // Also if the thread panics.
         let _down = Down(metrics.clone());
         Writer {
+            clock: Clock::new(&settings.path),
             settings,
             metrics,
             store: None,
@@ -80,6 +82,8 @@ impl Drop for Down {
 
 struct Writer {
     settings: Settings,
+    /// Outlives the store, which is opened anew after every failure.
+    clock: Clock,
     metrics: LogMetrics,
     /// `None` until it could be opened, and again after a failure.
     store: Option<Store>,
@@ -195,7 +199,8 @@ impl Writer {
         }
         let store = open(&mut self.store, &self.settings.path)?;
         let now = SystemTime::now();
-        let done = store.maintain(now, &self.settings.limits)?;
+        let trust = self.clock.trusts(now, Instant::now());
+        let done = store.maintain(now, trust, &self.settings.limits)?;
         if let Some((reason, rows)) = done.pruned {
             self.metrics.prune(reason, rows);
         }

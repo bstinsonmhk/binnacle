@@ -25,6 +25,7 @@
 //! turns every odd byte into an escape. Whoever displays them still has to escape
 //! them for the place where they appear.
 
+mod clock;
 mod events;
 mod metrics;
 mod read;
