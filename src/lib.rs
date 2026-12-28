@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod block;
 pub mod cache;
 pub mod client;
 pub mod config;

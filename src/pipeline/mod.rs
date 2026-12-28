@@ -5,8 +5,10 @@
 //! for a step that needs the resolved reply, such as checking CNAME targets
 //! against the blocklist.
 //!
-//! The first three stages are [`Filter`]s. They are synchronous because they
-//! work from memory; a stage that needed to wait would delay every query.
+//! The local zone and the blocklist are [`Filter`]s, which can answer a query. The
+//! allowlist is an [`Exempt`], which cannot: an allowed name still has to be
+//! resolved. All three are synchronous because they work from memory; a stage that
+//! needed to wait would delay every query.
 
 mod allowlist;
 mod blocklist;
@@ -19,7 +21,7 @@ use hickory_proto::op::ResponseCode;
 
 pub use self::{
     allowlist::Allowlist,
-    blocklist::Blocklist,
+    blocklist::{BlockedAnswer, BlockedForm, Blocklist},
     context::{
         FAILURE_REASONS, Origin, Outcome, PolicyMatch, QueryContext, QueryRecord, Rule, Source,
         Stage, Transport, Verdict,
@@ -28,7 +30,7 @@ pub use self::{
 };
 use crate::{
     cache::{CacheLookup, CachingResolver},
-    dns::{DnssecStatus, Reply},
+    dns::{DnssecStatus, Question, Reply},
     resolve::ResolveError,
 };
 
@@ -39,12 +41,21 @@ pub trait Filter: Send + Sync + 'static {
     fn check(&self, context: &mut QueryContext) -> Option<Reply>;
 }
 
+/// The stage that decides which names must not be blocked.
+///
+/// Not a [`Filter`], so that it cannot answer. Only the pipeline acts on what it
+/// says.
+pub trait Exempt: Send + Sync + 'static {
+    /// The rule that allows this question, if there is one.
+    fn allows(&self, question: &Question) -> Option<Rule>;
+}
+
 /// The five stages.
 pub struct Pipeline {
     /// Answers names this server is authoritative for.
     pub local_zone: Box<dyn Filter>,
     /// Exempts names from the blocklist.
-    pub allowlist: Box<dyn Filter>,
+    pub allowlist: Box<dyn Exempt>,
     /// Answers blocked names.
     pub blocklist: Box<dyn Filter>,
     /// The last two stages: answers from earlier replies, or else resolves.
@@ -56,8 +67,8 @@ impl Pipeline {
     pub fn new(answers: CachingResolver) -> Self {
         Self {
             local_zone: Box::new(LocalZone),
-            allowlist: Box::new(Allowlist),
-            blocklist: Box::new(Blocklist),
+            allowlist: Box::new(Allowlist::default()),
+            blocklist: Box::new(Blocklist::default()),
             answers,
         }
     }
@@ -70,8 +81,10 @@ impl Pipeline {
         if reply.extended_error.is_none() {
             reply.extended_error = context.error.as_ref().map(Into::into);
         }
+        let allowed = context.policy.verdict == Verdict::Allowed;
         let outcome = match (stage, reply.response_code) {
             (Stage::Blocklist, _) => Outcome::Blocked,
+            (_, ResponseCode::NoError | ResponseCode::NXDomain) if allowed => Outcome::Allowed,
             (Stage::Cache, ResponseCode::NoError | ResponseCode::NXDomain) => Outcome::Cached,
             (_, ResponseCode::NoError | ResponseCode::NXDomain) => Outcome::Answered,
             _ => Outcome::Failed,
@@ -84,11 +97,16 @@ impl Pipeline {
         if let Some(reply) = self.local_zone.check(context) {
             return (Stage::LocalZone, reply);
         }
-        if let Some(reply) = self.allowlist.check(context) {
-            return (Stage::Allowlist, reply);
+        let rule = self.allowlist.allows(&context.question);
+        let allowed = rule.is_some();
+        if allowed {
+            context.policy.verdict = Verdict::Allowed;
+            context.policy.rule = rule;
         }
-        if context.policy.verdict != Verdict::Allowed
-            && let Some(reply) = self.blocklist.check(context)
+        // Asked about allowed names too, for the query log. What it replies then is
+        // dropped here, so that no blocklist can override an allow.
+        if let Some(reply) = self.blocklist.check(context)
+            && !allowed
         {
             return (Stage::Blocklist, reply);
         }
@@ -152,8 +170,9 @@ mod tests {
 
     use super::*;
     use crate::{
+        block::Blocklists,
         cache::{AnswerError, MAX_RESOLUTIONS, RESOLVE_DEADLINE},
-        dns::{ExtendedError, QueryFlags, Question},
+        dns::{ExtendedError, QueryFlags},
         resolve::{ResolveStats, Resolver},
     };
 
@@ -202,10 +221,12 @@ mod tests {
 
     struct AllowEverything;
 
-    impl Filter for AllowEverything {
-        fn check(&self, context: &mut QueryContext) -> Option<Reply> {
-            context.policy.verdict = Verdict::Allowed;
-            None
+    impl Exempt for AllowEverything {
+        fn allows(&self, _: &Question) -> Option<Rule> {
+            Some(Rule {
+                id: "everything".into(),
+                origin: Origin::Seed,
+            })
         }
     }
 
@@ -357,7 +378,69 @@ mod tests {
 
         pipeline.allowlist = Box::new(AllowEverything);
         let (_, record) = pipeline.run(context(false)).await;
-        assert_eq!(record.outcome, Outcome::Answered);
+        assert_eq!(record.outcome, Outcome::Allowed);
+    }
+
+    const LIST: &str = "https://lists.example/ads";
+
+    /// Blocks example.com with everything under it, except for the allowed names.
+    fn blocking(resolver: Arc<dyn Resolver>, allow: &[&str]) -> Pipeline {
+        let mut pipeline = pipeline(resolver);
+        let lists = Blocklists::with_content(&[(LIST, "example.com\n")]);
+        pipeline.blocklist = Box::new(Blocklist::new(Arc::new(lists), BlockedAnswer::default()));
+        let rules = allow.iter().map(|rule| rule.parse().unwrap());
+        pipeline.allowlist = Box::new(Allowlist::new(rules.collect()));
+        pipeline
+    }
+
+    /// CD asks for data that failed validation, not for blocked names.
+    #[tokio::test]
+    async fn a_blocked_name_reaches_neither_cache_nor_resolver() {
+        let resolver = Once::new(reply(DnssecStatus::Secure));
+        let pipeline = blocking(resolver.clone(), &[]);
+        for checking_disabled in [false, true] {
+            let (reply, record) = pipeline.run(context(checking_disabled)).await;
+            assert_eq!(reply.response_code, ResponseCode::NoError);
+            assert_eq!(reply.extended_error, Some(ExtendedError::Blocked));
+            assert_eq!(record.outcome, Outcome::Blocked);
+            assert_eq!(
+                (record.stage, record.source),
+                (Stage::Blocklist, Source::Policy)
+            );
+            assert_eq!(record.list.as_deref(), Some(LIST));
+            assert_eq!(record.allow, None);
+            assert_eq!((record.cache, record.upstream), (None, None));
+            assert_eq!(record.dnssec, DnssecStatus::Unchecked);
+        }
+        assert_eq!(resolver.1.load(Relaxed), 0);
+        assert_eq!(pipeline.answers.stats().misses, 0);
+    }
+
+    #[tokio::test]
+    async fn an_allow_only_passes_the_name_on_to_the_cache_and_the_resolver() {
+        let resolver = Once::new(reply(DnssecStatus::Secure));
+        let pipeline = blocking(resolver, &["*.example.com"]);
+        for (lookup, stage) in [
+            (CacheLookup::Miss, Stage::Resolver),
+            (CacheLookup::Hit, Stage::Cache),
+        ] {
+            let (reply, record) = pipeline.run(context(false)).await;
+            assert_eq!(reply.answers.len(), 1);
+            assert_eq!(reply.extended_error, None);
+            assert_eq!(record.outcome, Outcome::Allowed);
+            assert_eq!((record.stage, record.cache), (stage, Some(lookup)));
+            assert_eq!(record.list.as_deref(), Some(LIST));
+            assert_eq!(record.allow.as_deref(), Some("*.example.com"));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_allowed_name_that_fails_has_failed() {
+        let pipeline = blocking(Arc::new(crate::resolve::Unimplemented), &["example.com"]);
+        let (_, record) = pipeline.run(context(false)).await;
+        assert_eq!(record.outcome, Outcome::Failed);
+        assert_eq!(record.allow.as_deref(), Some("example.com"));
+        assert!(record.failure_reason().is_some());
     }
 
     #[tokio::test]

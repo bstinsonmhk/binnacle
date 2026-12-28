@@ -5,10 +5,11 @@ use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, runtime::Handle, sync::oneshot, task::JoinSet, time::timeout};
 
 use crate::{
+    block::{Blocklists, Fetcher, Refresher},
     cache::CachingResolver,
     config::Config,
     metrics::Metrics,
-    pipeline::Pipeline,
+    pipeline::{Allowlist, Blocklist, Pipeline},
     resolve,
     server::{
         AccessList, DnsServer, DnsSockets, Edge, explain_bind,
@@ -44,6 +45,9 @@ pub enum AppError {
     /// The resolver rejected its configuration.
     #[error(transparent)]
     Resolver(#[from] resolve::BuildError),
+    /// The blocklists cannot be loaded or downloaded.
+    #[error("cannot start blocking: {0}")]
+    Blocking(String),
     /// The DNS listeners ended without being asked to.
     #[error("DNS listeners stopped unexpectedly: {0}")]
     DnsStopped(String),
@@ -80,8 +84,15 @@ pub async fn run(
         );
     }
     let answers = CachingResolver::with_runtime(resolve::build(&config.recursion)?, resolutions);
-    let metrics = Arc::new(Metrics::new(answers.clone()));
-    let pipeline = Arc::new(Pipeline::new(answers));
+    // Before the listeners, so that nothing gets past a list that was saved.
+    let (lists, refresher) = load_blocklists(&config).await?;
+    let fetcher = Fetcher::new(config.blocking.fetch, answers.clone())
+        .map_err(|error| AppError::Blocking(error.to_string()))?;
+    let metrics = Arc::new(Metrics::new(answers.clone()).with_blocklists(Arc::clone(&lists)));
+    let mut pipeline = Pipeline::new(answers);
+    pipeline.allowlist = Box::new(Allowlist::new(config.blocking.allow.into_iter().collect()));
+    pipeline.blocklist = Box::new(Blocklist::new(lists, config.blocking.answer));
+    let pipeline = Arc::new(pipeline);
 
     // Bind everything before serving anything, so that a taken port is a clean
     // startup failure.
@@ -115,6 +126,8 @@ pub async fn run(
         metrics.clone(),
     );
     let mut dns = DnsServer::start(sockets, edge);
+    // Stops when this function returns.
+    let _refreshing = refresher.start(fetcher);
     let readiness = Arc::new(Readiness::default());
     let (stop_http, http_stopping) = oneshot::channel::<()>();
     // A set of one, because it aborts its task when this function returns.
@@ -158,6 +171,34 @@ pub async fn run(
         tracing::debug!("dropped open HTTP connections");
     }
     Ok(())
+}
+
+/// Reads the saved copies of the blocklists.
+async fn load_blocklists(config: &Config) -> Result<(Arc<Blocklists>, Refresher), AppError> {
+    let blocking = &config.blocking;
+    let state = config.state_dir.as_deref();
+    if blocking.sources.is_empty() {
+        tracing::info!("no blocklists are configured, so nothing is blocked");
+    } else if state.is_none() {
+        tracing::warn!(
+            "there is no --state-dir, so blocklists are kept in memory only; after a restart \
+             nothing is blocked until they are downloaded again"
+        );
+    }
+    let lists = Arc::new(Blocklists::new(blocking.sources.clone()));
+    let mut refresher = Refresher::new(
+        Arc::clone(&lists),
+        blocking.refresh.clone(),
+        blocking.fetch.max_bytes,
+        state,
+    );
+    let refresher = tokio::task::spawn_blocking(move || {
+        refresher.load_saved();
+        refresher
+    })
+    .await
+    .map_err(|error| AppError::Blocking(error.to_string()))?;
+    Ok((lists, refresher))
 }
 
 async fn bind_http(address: SocketAddr) -> std::io::Result<(TcpListener, SocketAddr)> {
