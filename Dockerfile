@@ -62,8 +62,8 @@ FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872
 COPY --from=licenses /licenses /licenses
 COPY --from=build /binnacle-dns /binnacle-dns
 # For BINNACLE_STATE_DIR. A new volume takes over the ownership of this directory,
-# so it has to be declared after the copy. The variable is not set here: storing
-# who looks up what is for whoever runs this to decide.
+# so it has to be declared after the copy. The variable is not set here:
+# whether anything is stored is for whoever runs this to decide.
 COPY --from=build --chown=65532:65532 /state /state
 VOLUME /state
 

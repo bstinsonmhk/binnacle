@@ -35,7 +35,7 @@ Not in scope: features on the roadmap that do not exist yet, attacks that need c
 - By default only loopback, private, shared and link-local addresses are answered.
 - Work is limited per query, per client and in total.
 - Blocklists are fetched only over HTTPS and only from public addresses, unless you permit more.
-- By default, neither the log nor the metrics say who asked for what. The query log does. It exists only with a state directory, and only the user that runs Binnacle can read the file, which is not encrypted.
+- By default, neither the log nor the metrics say who asked for what. The query log does, if you turn it on with `--query-log`. Only the user that runs Binnacle can read the file, which is not encrypted.
 - The Rust code of this project contains no `unsafe`. Its dependencies do.
 
 ## What it does not claim

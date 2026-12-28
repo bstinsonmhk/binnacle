@@ -9,7 +9,7 @@ What the binary accepts, limits and reports today. For how to use it, start with
 | Flag | Meaning |
 | --- | --- |
 | `--allow-client NET` | Answer clients in this network, or at this one address. Repeatable. Replaces the default list. |
-| `--state-dir DIR` | Keep the last good copy of each blocklist and the [query log](#query-log) here. Created if missing. Default: none, so lists are in memory only and there is no query log. |
+| `--state-dir DIR` | Keep the last good copy of each blocklist here, and the [query log](#query-log) if it is on. Created if missing. Default: none, so lists are in memory only. |
 | `--blocklist [FORMAT=]URL` | Block the names in this list. Repeatable. See [Blocking](#blocking). |
 | `--allow NAME` | Never block this name. Repeatable. `*.example.com` stands for `example.com` and everything under it. |
 | `--block-response FORM` | `null` (default) or `nxdomain` |
@@ -22,7 +22,7 @@ What the binary accepts, limits and reports today. For how to use it, start with
 | `--allow-http-blocklists` | Permit lists from `http://`. Whoever can change the traffic on the way then decides what is blocked. |
 | `--allow-blocklist-net NET` | Permit list servers in this network although it is not public. Repeatable. |
 | `--instance-name NAME` | What to call this instance in the query log and in events. Default: the host name. |
-| `--no-query-log` | Keep no query log, even with a state directory |
+| `--query-log` | Keep a log of all queries in the state directory. Off by default. Without a state directory, the server does not start. |
 | `--query-log-days N` | Delete queries from the log after N days. Default 30, at most 65,535. |
 | `--query-log-max-mib N` | Largest size of the log on disk. Default 1024, at least 16. |
 | `--query-events` | Print one JSON object per query on stdout. Off by default. |
@@ -38,7 +38,7 @@ A hidden flag, `--worker-threads N`, exists for benchmarks.
 
 Clients allowed by default: `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `::1/128`, `fc00::/7` and `fe80::/10`.
 
-Four environment variables do the same as flags. `BINNACLE_BLOCKLISTS` and `BINNACLE_ALLOW` hold any number of entries, separated by spaces or commas, and add to those of the flags. (Write a comma inside a URL as `%2C`.) `BINNACLE_STATE_DIR` and `BINNACLE_INSTANCE_NAME` count only if their flag is not given.
+Five environment variables do the same as flags. `BINNACLE_BLOCKLISTS` and `BINNACLE_ALLOW` hold any number of entries, separated by spaces or commas, and add to those of the flags. (Write a comma inside a URL as `%2C`.) `BINNACLE_STATE_DIR` and `BINNACLE_INSTANCE_NAME` count only if their flag is not given. `BINNACLE_QUERY_LOG` is `true` or `false`, and `--query-log` wins.
 
 A misspelled environment variable is ignored without a message. The log shows at startup which addresses are in use.
 
@@ -121,7 +121,7 @@ Using expired answers and refreshing answers early are implemented but switched 
 
 ## Query log
 
-With a state directory, every query is stored in `query-log.sqlite3` in it. Read it with any SQLite tool, also while the server runs:
+With `--query-log`, every query is stored in `query-log.sqlite3` in the state directory. Read it with any SQLite tool, also while the server runs:
 
 ```sh
 sqlite3 -readonly query-log.sqlite3 \
@@ -155,7 +155,7 @@ Requests that are refused without a lookup are not in the log, only in `binnacle
 
 | Problem | What happens |
 | --- | --- |
-| The directory cannot be written, or the disk is full | One error in the log, `binnacle_query_log_up` is 0, and it is tried again, at least once a minute |
+| The directory cannot be written, or the disk is full | One error in the log, `binnacle_query_log_up` is 0, and it is tried again, at least every 30 seconds |
 | The file is damaged | It is renamed to `query-log.sqlite3.corrupt`, replacing an earlier one, and a new log starts. The renamed file is not deleted by itself and does not count towards the size limit. |
 | The file is from a newer version, or not a query log | It is left alone, and there is no log until you move it away |
 | The file is deleted while the server runs | A new one starts within about 10 seconds |
