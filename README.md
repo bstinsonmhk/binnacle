@@ -26,7 +26,7 @@ Even once Binnacle is finished, these remain the better choice if one server is 
 - A list of networks whose clients are answered. Everybody else is refused.
 - Limits on the work that one client or one query can cause.
 - Prometheus metrics and health endpoints.
-- A container image for amd64 and arm64. The first target is a k3s cluster of ordinary x86 mini PCs; the arm64 image only gets a short test. Build it yourself for now; published ones start with version 0.2.0.
+- A container image for amd64 and arm64. The first target is a k3s cluster of ordinary x86 mini PCs; the arm64 image only gets a short test. It is published as `ghcr.io/bstinsonmhk/binnacle-dns`, starting with version 0.2.0.
 
 ## Quick start
 
@@ -71,16 +71,15 @@ dig @127.0.0.1 -p 5300 www.googleadservices.com    # listed but allowed: a real 
 
 ### In a container
 
-Build the image, then start it with a blocklist, a query log and a volume to keep both:
+Start the published image with a blocklist, a query log and a volume to keep both:
 
 ```sh
-docker build -f Containerfile -t binnacle-dns .     # or: podman build -t binnacle-dns .
 docker run -d --name binnacle \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 192.168.1.10:53:1053/udp -p 192.168.1.10:53:1053/tcp \
   -p 127.0.0.1:8080:8080 \
   -v binnacle-state:/state \
-  binnacle-dns \
+  ghcr.io/bstinsonmhk/binnacle-dns:0.2.0 \
   --state-dir /state \
   --blocklist https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts \
   --query-log
@@ -88,6 +87,7 @@ docker run -d --name binnacle \
 
 Replace `192.168.1.10` with the address of your machine. Flags for Binnacle go after the image name. Leave out `--query-log` if you do not want a [record of who looks up what](#logs-and-privacy). Without any of the last three flags, the container only resolves names and stores nothing.
 
+- To build the image yourself, run `docker build -f Containerfile -t binnacle-dns .` or `podman build -t binnacle-dns .`, and use `binnacle-dns` as the image name.
 - Inside the container, Binnacle listens on port 1053, runs as user 65532 and needs no capabilities.
 - If you mount a directory of your own instead of a named volume, that user must be able to write to it: `sudo chown 65532 DIRECTORY`.
 - The image is based on Red Hat's Universal Base Image 9. On amd64 it needs a processor with the x86-64-v2 instructions, which some very old or small ones lack.
