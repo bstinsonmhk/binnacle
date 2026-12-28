@@ -4,6 +4,10 @@
 
 <!-- One short paragraph. -->
 
+## Highlights
+
+<!-- Only for a pull request that releases a version. The release notes start with this text. -->
+
 ## Done-condition
 
 <!-- Copy it from the milestone's tracking issue. Say for each part which test or run shows it. -->
