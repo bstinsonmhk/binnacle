@@ -32,6 +32,8 @@ ETHERNET, RAW_IP, LINUX_SLL, LINUX_SLL2 = 1, 101, 113, 276
 UDP, TCP = 17, 6
 DNS_PORT = 53
 WIDTH = 220
+# Seconds. A name server or a client that repeats itself takes longer.
+COPY_WITHIN = 0.002
 
 
 def packets(data: bytes) -> Iterator[tuple[float, bytes]]:
@@ -70,6 +72,8 @@ class Datagram:
 def messages(data: bytes, notes: list[str]) -> Iterator[Datagram]:
     """The DNS messages in a capture. TCP segments are put together in order."""
     streams: dict[tuple, dict] = {}
+    # A capture on every interface has a container's packets twice.
+    seen: dict[tuple, float] = {}
     fragments = 0
     for time, packet in packets(data):
         if len(packet) < 20 or packet[0] >> 4 != 4:
@@ -88,6 +92,10 @@ def messages(data: bytes, notes: list[str]) -> Iterator[Datagram]:
             continue
         ends = (source, ports[0]), (target, ports[1])
         if packet[9] == UDP:
+            copy = (*ends, body[8:])
+            if time - seen.get(copy, 0) < COPY_WITHIN:
+                continue
+            seen[copy] = time
             yield Datagram(time, "udp", *ends, body[8:])
             continue
         if len(body) < 20:
@@ -216,10 +224,10 @@ def render(found: list[Exchange], notes: list[str], limit: int, skip_rd: bool = 
     return lines + [f"note: {note}" for note in dict.fromkeys(notes)]
 
 
-def safe(text: str) -> str:
+def safe(text: str, width: int = WIDTH) -> str:
     """One line of printable text of limited length, never a workflow command."""
     text = re.sub(r"[^\x20-\x7e]", "?", text)
-    return "  | " + (text if len(text) <= WIDTH else text[: WIDTH - 3] + "...")
+    return "  | " + (text if len(text) <= width else text[: width - 3] + "...")
 
 
 def main(argv: list[str] | None = None) -> int:
