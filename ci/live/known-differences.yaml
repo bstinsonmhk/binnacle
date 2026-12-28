@@ -2,10 +2,7 @@
 # this is acceptable. A row is KNOWN only if both sides answer exactly as listed.
 # If they agree one day the job goes red until the entry is deleted.
 #
-# Both entries are predictions from Hickory's source. No run has confirmed them.
-#
-# foo.nsec3-iter-150 (N06) is not here on purpose: the test plan's
-# recommendation is to raise Hickory's soft limit from 100 to 150 instead.
+# Both were seen in every run of 2026-12-28 that got this far, for example 52332797201.
 differences:
   - id: N08
     reason: >-
