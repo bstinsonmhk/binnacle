@@ -2,6 +2,7 @@ use std::{fs, io::Write as _};
 
 use prometheus_client::registry::Registry;
 use rusqlite::Connection;
+use tokio::sync::oneshot::error::TryRecvError;
 
 use super::*;
 use crate::querylog::testing::{Directory, count, events, record, run};
@@ -10,7 +11,7 @@ const PATIENCE: Duration = Duration::from_secs(20);
 
 struct Running {
     queue: Queue,
-    worker: Worker,
+    worker: Thread,
     metrics: LogMetrics,
     next: u64,
 }
@@ -30,7 +31,7 @@ impl Running {
         let (queue, worker) = start(settings, metrics.clone(), capacity).unwrap();
         Self {
             queue,
-            worker,
+            worker: Thread(Some(worker)),
             metrics,
             next: 0,
         }
@@ -52,16 +53,39 @@ impl Running {
         }
     }
 
-    fn stop(self) -> LogMetrics {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let (_, done) = self.worker.stop();
-            let _ = tokio::time::timeout(PATIENCE, done).await.expect("hangs");
-        });
+    fn stop(mut self) -> LogMetrics {
+        assert!(self.worker.stop(), "hangs");
         self.metrics
+    }
+}
+
+/// Stops the thread when dropped and waits for it, also if the test fails. Declare it
+/// after the directory: a thread that is still storing its queue when the directory
+/// goes makes a new one there.
+struct Thread(Option<Worker>);
+
+impl Thread {
+    /// Returns whether the thread has ended.
+    fn stop(&mut self) -> bool {
+        let Some(worker) = self.0.take() else {
+            return true;
+        };
+        let (_, mut done) = worker.stop();
+        let deadline = Instant::now() + PATIENCE;
+        while matches!(done.try_recv(), Err(TryRecvError::Empty)) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+}
+
+impl Drop for Thread {
+    fn drop(&mut self) {
+        // No panic here, because one may be on its way already.
+        self.stop();
     }
 }
 
@@ -472,6 +496,7 @@ fn the_size_is_capped_during_a_flood() {
         run: run(),
     };
     let (queue, worker) = start(settings, metrics.clone(), worker::QUEUE_CAPACITY).unwrap();
+    let mut worker = Thread(Some(worker));
     let started = Instant::now();
     let (mut sequence, mut largest) = (0, 0);
     while started.elapsed() < Duration::from_secs(15) {
@@ -491,7 +516,7 @@ fn the_size_is_capped_during_a_flood() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let (written, dropped) = (metrics.written.get(), metrics.dropped.get());
-    drop(worker.stop());
+    assert!(worker.stop(), "hangs");
     eprintln!("{sequence} asked, {written} written, {dropped} dropped, {largest} bytes");
     assert!(
         largest <= CAP.cast_signed() * 3 / 2,
@@ -517,6 +542,7 @@ fn the_size_is_capped_although_somebody_reads() {
     };
     let metrics = LogMetrics::register(&mut Registry::default());
     let (queue, worker) = start(settings, metrics.clone(), worker::QUEUE_CAPACITY).unwrap();
+    let mut worker = Thread(Some(worker));
     let long = "x".repeat(61);
     let mut sequence = 0;
     let mut flood = |time| {
@@ -559,5 +585,5 @@ fn the_size_is_capped_although_somebody_reads() {
     assert!(after <= CAP * 5 / 4, "{after}");
     eprintln!("wrote again within {:?}", released.elapsed());
     eprintln!("{alone} alone, {blocked} with a reader, {after} afterwards");
-    drop(worker.stop());
+    assert!(worker.stop(), "hangs");
 }
