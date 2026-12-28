@@ -22,6 +22,9 @@ ask() { dig "@$address" -p "$port" +time=10 +tries=1 "$@"; }
 
 # Runs a query and checks the output: expect ATTEMPTS "what" GREP_ARGS... -- DIG_ARGS...
 # Keeps going after a failure, so that one run shows everything that is wrong.
+# Binnacle remembers a failure for 5 seconds. A retry must come later than that,
+# or it only sees the same failure again.
+retry_delay=6
 expect() {
     local attempts=$1 what=$2 attempt output
     shift 2
@@ -44,7 +47,14 @@ expect() {
         echo "FAIL  $what (attempt $attempt of $attempts): dig $*"
         echo "      wanted a line matching: ${pattern[*]}"
         sed 's/^/      | /' <<<"$output"
-        [ "$attempt" = "$attempts" ] || sleep 3
+        # +short hides why there is no answer, and +noshort does not undo all of it.
+        # This asks again, which does not count as an attempt. If the failure is
+        # remembered, it shows that same failure.
+        if [[ " $* " == *" +short "* ]]; then
+            echo "      in full:"
+            ask "${@/#+short/+cmd}" 2>&1 | grep -v '^$' | sed 's/^/      | /' || true
+        fi
+        [ "$attempt" = "$attempts" ] || sleep "$retry_delay"
     done
     failed=$((failed + 1))
     annotate error "Container answer" "$what"

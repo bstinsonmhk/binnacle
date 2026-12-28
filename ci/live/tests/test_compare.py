@@ -7,7 +7,9 @@ rule that can turn a job red has a test that makes it do so.
 """
 
 import json
+import os
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -28,6 +30,7 @@ from compare import (  # noqa: E402
     GREEN,
     INCONCLUSIVE,
     RED,
+    Attempt,
     Observation,
     Result,
     Row,
@@ -551,6 +554,77 @@ class Decisions(unittest.TestCase):
         for result in results[:8]:
             result.confirmed_bogus = True
         self.assertEqual(decide(results, group)[0], GREEN)
+
+
+class SelfCheck(unittest.TestCase):
+    """Two Unbounds are compared, so nothing here can be Binnacle's fault."""
+
+    LATE = Observation("timeout")
+    LOST = Observation("answer", rcode="SERVFAIL")
+    BOGUS = Observation("answer", rcode="SERVFAIL", ede=[6])
+    OTHER = Observation("answer", rcode="NOERROR")
+
+    def decide(self, verdict, subject, count=1, self_check=True):
+        failed = Attempt(subject, self.OTHER, "WRONG", [])
+        attempts = [failed]
+        if verdict == "PASS-ON-RETRY":
+            attempts.append(Attempt(self.OTHER, self.OTHER, "PASS", []))
+        odd = [
+            Result(row(id=f"T{i}", name=f"n{i}.zone.example."), verdict, [], attempts)
+            for i in range(count)
+        ]
+        good = [Result(row(id=f"G{i}", name=f"g{i}.fine.test."), "PASS", [], []) for i in range(20)]
+        return decide(good + odd, {}, self_check)
+
+    def test_missing_answers_are_inconclusive_and_name_the_domain(self):
+        for verdict, count in (("WRONG", 1), ("DISAGREE", 1), ("SLOW", 1), ("PASS-ON-RETRY", 2)):
+            for subject in (self.LATE, self.LOST):
+                with self.subTest(verdict=verdict, subject=subject.brief()):
+                    status, why = self.decide(verdict, subject, count)
+                    self.assertEqual(status, INCONCLUSIVE)
+                    self.assertIn(f"zone.example ({count})", why[-1])
+                    self.assertNotIn("fine.test", why[-1])
+
+    def test_different_answers_are_still_red(self):
+        for subject in (self.OTHER, self.BOGUS):
+            self.assertEqual(self.decide("WRONG", subject)[0], RED)
+            self.assertEqual(self.decide("PASS-ON-RETRY", subject, 2)[0], RED)
+
+    def test_binnacle_gets_no_such_excuse(self):
+        self.assertEqual(self.decide("WRONG", self.LATE, self_check=False)[0], RED)
+        self.assertEqual(self.decide("PASS-ON-RETRY", self.LATE, 2, self_check=False)[0], RED)
+
+
+class Verdict(unittest.TestCase):
+    """verdict.sh, which has the last word."""
+
+    def run_script(self, **changes):
+        env = {
+            "PATH": os.environ["PATH"], "READY": "true", "COMPARATOR": "success", "BUILD": "success",
+            "COMPARE": "success", "SELF_CHECK": "0", "CODES": "0 0 0", **changes,
+        }  # fmt: skip
+        done = subprocess.run([LIVE / "verdict.sh"], env=env, capture_output=True, text=True)
+        return done.returncode, done.stderr.split(": ")[1]
+
+    def test_only_a_clean_run_is_green(self):
+        self.assertEqual(self.run_script(), (0, "GREEN"))
+        failed = {"COMPARE": "failure"}
+        for changes, title in (
+            ({"READY": "false"}, "NOT JUDGED"),
+            ({"BUILD": "failure", "COMPARE": "skipped", "CODES": "none none none"}, "NOT JUDGED"),
+            ({**failed, "CODES": "0 75 1"}, "RED"),
+            ({**failed, "CODES": "1 0 0", "COMPARATOR": "failure", "SELF_CHECK": "75"}, "RED"),
+            ({**failed, "CODES": "0 75 0"}, "INCONCLUSIVE"),
+            ({**failed, "CODES": "0 0 0"}, "INCONCLUSIVE"),
+            ({**failed, "CODES": "0 none 0"}, "NOT JUDGED"),
+            ({**failed, "CODES": "0 2 0"}, "NOT JUDGED"),
+            ({"COMPARATOR": "failure", "SELF_CHECK": "75"}, "INCONCLUSIVE"),
+            ({"COMPARATOR": "failure", "SELF_CHECK": "1"}, "NOT ACCEPTED"),
+            ({"COMPARATOR": "failure", "SELF_CHECK": ""}, "NOT ACCEPTED"),
+            ({"COMPARATOR": "cancelled", "SELF_CHECK": "0"}, "NOT ACCEPTED"),
+        ):
+            with self.subTest(changes):
+                self.assertEqual(self.run_script(**changes), (1, title))
 
 
 class Tables(unittest.TestCase):

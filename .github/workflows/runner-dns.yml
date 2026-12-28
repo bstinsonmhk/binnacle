@@ -8,12 +8,6 @@ name: Runner DNS spike
 
 on:
   workflow_dispatch:
-  # Only when the measurement itself changes. Remove this trigger once the answer
-  # is known.
-  push:
-    paths:
-      - .github/workflows/runner-dns.yml
-      - ci/live/runner_dns_spike.py
 
 permissions:
   contents: read

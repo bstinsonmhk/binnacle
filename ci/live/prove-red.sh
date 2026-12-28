@@ -11,6 +11,8 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$here/../lib.sh"
 
 mkdir -p "$3"
+echo "The subject below is an Unbound that does not validate, not Binnacle."
+echo "It must be called WRONG and RED, also for the control name."
 code=0
 # Without GITHUB_ACTIONS, because the errors it reports here are the wanted ones.
 env --unset=GITHUB_ACTIONS /usr/bin/python3 "$here/compare.py" \

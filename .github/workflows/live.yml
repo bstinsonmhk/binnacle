@@ -39,39 +39,55 @@ jobs:
     name: Can the comparison be trusted?
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    outputs:
+      code: ${{ steps.twin.outputs.code }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: ci/live/install-packages.sh
+      - run: ci/live/install-packages.sh tcpdump
       - name: Preflight
         run: ci/live/preflight.sh
       - name: Count DNS traffic
         run: ci/live/dns-traffic.sh start
-      - name: Start three Unbounds, one without validation
+      - name: Capture DNS traffic
+        run: |
+          mkdir -p out
+          sudo tcpdump -Z root -i any -U -w out/port53.pcap 'port 53' >/dev/null 2>&1 </dev/null &
+      - name: Start two Unbounds, one without validation
         run: |
           ci/live/unbound-up.sh validating 5301 out/reference.log
-          ci/live/unbound-up.sh validating 5302 out/twin.log
           ci/live/unbound-up.sh not-validating 5303 out/not-validating.log
       - name: It goes red for a resolver that does not validate
         run: ci/live/prove-red.sh 127.0.0.1:5303 127.0.0.1:5301 out
-      # Also shows whether names.yaml still describes the internet.
+      # Also shows whether names.yaml still describes the internet. Two fresh
+      # Unbounds, because the one above has already met these names: Unbound often
+      # takes over 10 seconds to refuse some of them, and a head start of one side
+      # makes the other look wrong.
       - name: It goes green for a second Unbound
+        id: twin
         shell: bash
         run: |
+          ci/live/unbound-up.sh validating 5302 out/twin.log
+          ci/live/unbound-up.sh validating 5304 out/twin-reference.log
           worst=0
           for group in bogus positive negative-and-algorithms; do
             code=0
-            /usr/bin/python3 -u ci/live/compare.py --label "a second Unbound" \
-              --subject 127.0.0.1:5302 --reference 127.0.0.1:5301 --group "$group" \
+            /usr/bin/python3 -u ci/live/compare.py --self-check --label "a second Unbound" \
+              --subject 127.0.0.1:5302 --reference 127.0.0.1:5304 --group "$group" \
               --json "out/twin-$group.json" --summary "$GITHUB_STEP_SUMMARY" || code=$?
-            [ "$code" -le "$worst" ] || worst=$code
+            # Any other failure outranks "inconclusive".
+            case "$worst/$code" in
+              0/* | 75/[1-9]) worst=$code ;;
+            esac
           done
+          echo "code=$worst" >>"$GITHUB_OUTPUT"
           exit "$worst"
       - name: Was the network still there at the end?
         if: always()
         run: |
           ci/live/dns-traffic.sh report
+          ci/live/unanswered.sh out/port53.pcap || true
           ci/live/preflight.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -124,6 +140,12 @@ jobs:
     if: needs.build.outputs.ready == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    # The exit code of each group. One output per group, because the jobs of a
+    # matrix overwrite each other's.
+    outputs:
+      positive: ${{ steps.compare.outputs.positive }}
+      negative-and-algorithms: ${{ steps.compare.outputs.negative-and-algorithms }}
+      bogus: ${{ steps.compare.outputs.bogus }}
     strategy:
       fail-fast: false
       matrix:
@@ -150,12 +172,16 @@ jobs:
           docker image inspect --format '{{.Id}} revision={{index .Config.Labels "org.opencontainers.image.revision"}}' binnacle-dns:ci
           ci/live/unbound-up.sh validating 5301 out/unbound.log
           ci/container/run.sh dns binnacle-dns:ci 127.0.0.1:5300 127.0.0.1:8080 \
-            --env RUST_LOG=info,binnacle_dns=debug,hickory_resolver=warn
+            --env RUST_LOG=info,binnacle_dns=debug,hickory_resolver=warn,hickory_net=warn
       - name: Compare
+        id: compare
         run: |
+          code=0
           /usr/bin/python3 -u ci/live/compare.py --subject 127.0.0.1:5300 --reference 127.0.0.1:5301 \
             --group "$GROUP" --known ci/live/known-differences.yaml --witness \
-            --json out/results.json --summary "$GITHUB_STEP_SUMMARY"
+            --json out/results.json --summary "$GITHUB_STEP_SUMMARY" || code=$?
+          echo "$GROUP=$code" >>"$GITHUB_OUTPUT"
+          exit "$code"
         env:
           GROUP: ${{ matrix.group }}
       # If this fails after the comparison passed, the group is INCONCLUSIVE.
@@ -163,6 +189,7 @@ jobs:
         if: always()
         run: |
           ci/live/dns-traffic.sh report
+          ci/live/unanswered.sh out/port53.pcap || true
           ci/live/preflight.sh
       - name: Collect logs
         if: always()
@@ -186,21 +213,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Judge
         env:
           READY: ${{ needs.build.outputs.ready }}
           COMPARATOR: ${{ needs.comparator.result }}
           BUILD: ${{ needs.build.result }}
           COMPARE: ${{ needs.compare.result }}
-        run: |
-          echo "comparator=$COMPARATOR build=$BUILD compare=$COMPARE resolver-ready=$READY"
-          say() { echo "::$1 title=$2::$3"; printf '# %s\n\n%s\n' "$2" "$3" >>"$GITHUB_STEP_SUMMARY"; }
-          if [ "$READY" = false ]; then
-            say error "NOT JUDGED" "ci/resolver-ready is false, so Binnacle was not compared. The comparator check: $COMPARATOR."
-            exit 1
-          fi
-          if [ "$COMPARATOR/$BUILD/$COMPARE" != success/success/success ]; then
-            say error "NOT ACCEPTED" "comparator: $COMPARATOR, build: $BUILD, comparison: $COMPARE. The failed jobs say whether it is RED or INCONCLUSIVE."
-            exit 1
-          fi
-          say notice "GREEN" "Binnacle agrees with Unbound in all three groups, and the comparator was shown to go red."
+          SELF_CHECK: ${{ needs.comparator.outputs.code }}
+          CODES: >-
+            ${{ needs.compare.outputs.positive || 'none' }}
+            ${{ needs.compare.outputs.negative-and-algorithms || 'none' }}
+            ${{ needs.compare.outputs.bogus || 'none' }}
+        run: ci/live/verdict.sh
