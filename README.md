@@ -133,7 +133,7 @@ Only milestone 1 exists. Everything below it is a plan and may change.
 
 | | Milestone | State |
 | --- | --- | --- |
-| 1 | **Resolver core:** recursion, DNSSEC, cache, metrics | works, being reviewed |
+| 1 | **Resolver core:** recursion, DNSSEC, cache, metrics | done |
 | 2 | **Blocking and query log:** blocklists, allowlist, a log of queries | not built |
 | 3 | **Caching and performance:** tuned defaults and an enforced speed target | not built |
 | 4 | **Local zone and deployment:** a configuration file kept in Git ("seed file"), local names, Helm chart for k3s | not built |
