@@ -14,18 +14,23 @@
 //!   a failure, so a healthy server soon ranks no better than a dead one.
 //! - It reports a server that refuses or fails as unreachable. Hickory ends the
 //!   lookup on REFUSED and similar codes even if other servers are left.
-//! - It drops replies with more than [`MAX_REPLY_RECORDS`] records.
+//! - It ends the question at replies with more than [`MAX_REPLY_RECORDS`] records,
+//!   and at names with more than [`MAX_ZONE_DEPTH`] zones above them.
+//! - It removes records that would send validation astray, see [`prune`].
+//! - It accepts odd replies only if nothing better is to be had, see
+//!   [`Usage::try_again`].
 //!
 //! It also notes what went wrong in [`Usage`], because Hickory flattens most
 //! errors to text before we see them.
 
 use std::{
     collections::HashMap,
+    fmt,
     future::Future,
     io,
     net::IpAddr,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -37,15 +42,17 @@ use futures_util::{
     stream::{self, BoxStream},
 };
 use hickory_proto::{
-    op::{DnsRequest, DnsResponse, ResponseCode},
-    rr::{Name, RecordType},
+    op::{DnsRequest, DnsResponse, Message, Query, ResponseCode},
+    rr::{Name, Record, RecordType},
 };
 use hickory_resolver::{
     ConnectionProvider, PoolContext,
     config::ConnectionConfig,
     net::{NetError, xfer::DnsHandle},
 };
-use tokio::time::timeout;
+use tokio::{sync::Notify, time::timeout};
+
+use super::denial::signature;
 
 /// Requests to name servers that one client query may cause.
 ///
@@ -63,34 +70,118 @@ pub(super) const SERVER_TIMEOUT: Duration = Duration::from_millis(1500);
 /// How long to pass over a server that did not answer.
 const SUSPICION: Duration = Duration::from_secs(60);
 
-/// Silent servers to remember.
-const MAX_SUSPECTS: usize = 1_024;
+/// Zones on the way to one name whose DS or DNSKEY records one question may fetch.
+///
+/// Hickory validates by calling itself: from a zone's key to its DS record, to the
+/// parent's key, and so on up. Each zone adds two levels, all on the stack at once.
+/// It stops at 26, but reports that as a failed lookup, which it does not remember
+/// and so runs into again for every record on every level: exponential work from a
+/// few replies. This limit ends the question before that. Names on the internet
+/// have up to seven signed zones above them (IPv6 reverse names).
+const MAX_ZONE_DEPTH: usize = 10;
 
-/// Servers that recently did not answer, and when.
+/// Servers and zones to remember. Bounds memory.
+const MAX_REMEMBERED: usize = 1_024;
+
+/// Records in a referral worth remembering.
+const MAX_REFERRAL_RECORDS: usize = 40;
+
+/// What we learned about name servers, over all questions.
 #[derive(Debug, Default)]
-struct Suspects(Mutex<HashMap<IpAddr, Instant>>);
+struct Memory {
+    /// Servers that did not answer, and when they were first silent.
+    silent: Mutex<HashMap<IpAddr, Instant>>,
+    /// What the parent said about a zone's name servers, and when.
+    referrals: Mutex<HashMap<Name, (Instant, DnsResponse)>>,
+}
 
-impl Suspects {
-    fn contains(&self, server: IpAddr) -> bool {
-        let suspects = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let silent = suspects.get(&server);
-        silent.is_some_and(|silent| silent.elapsed() < SUSPICION)
+impl Memory {
+    fn is_silent(&self, server: IpAddr) -> bool {
+        let since = locked(&self.silent).get(&server).copied();
+        since.is_some_and(|since| since.elapsed() < SUSPICION)
     }
 
     /// The first silence counts, so that suspicion ends even if the server is
     /// asked all the time.
     fn silent(&self, server: IpAddr) {
-        let mut suspects = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        suspects.retain(|_, silent| silent.elapsed() < SUSPICION);
-        if suspects.len() < MAX_SUSPECTS {
-            suspects.entry(server).or_insert_with(Instant::now);
+        let mut silent = locked(&self.silent);
+        silent.retain(|_, since| since.elapsed() < SUSPICION);
+        if silent.len() < MAX_REMEMBERED {
+            silent.entry(server).or_insert_with(Instant::now);
         }
     }
 
     fn answered(&self, server: IpAddr) {
-        let mut suspects = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        suspects.remove(&server);
+        locked(&self.silent).remove(&server);
     }
+
+    /// Remembers a referral, if `response` is one.
+    ///
+    /// Only for the very name that was asked for: a server is asked for a zone's
+    /// name servers only if it is responsible for the parent or the zone itself.
+    fn learn(&self, question: &Query, response: &DnsResponse) {
+        let is_referral = question.query_type() == RecordType::NS
+            && !response.authoritative
+            && count(response) <= MAX_REFERRAL_RECORDS
+            && (response.authorities.iter()).any(|record| is_ns_of(record, question.name()));
+        if !is_referral {
+            return;
+        }
+        let mut referrals = locked(&self.referrals);
+        let zone = question.name().to_lowercase();
+        if referrals.len() >= MAX_REMEMBERED && !referrals.contains_key(&zone) {
+            referrals.retain(|_, (since, referral)| remaining_ttl(*since, referral) > 0);
+            if let Some(any) = referrals.keys().next().cloned()
+                && referrals.len() >= MAX_REMEMBERED
+            {
+                referrals.remove(&any);
+            }
+        }
+        referrals.insert(zone, (Instant::now(), response.clone()));
+    }
+
+    /// The parent's answer to a question about a zone's name servers.
+    fn referral(&self, question: &Query) -> Option<DnsResponse> {
+        if question.query_type() != RecordType::NS {
+            return None;
+        }
+        let referrals = locked(&self.referrals);
+        let (since, referral) = referrals.get(&question.name().to_lowercase())?;
+        let ttl = remaining_ttl(*since, referral);
+        if ttl == 0 {
+            return None;
+        }
+        let mut referral = referral.clone();
+        referral.queries = vec![question.clone()];
+        let message: &mut Message = &mut referral;
+        for section in [&mut message.authorities, &mut message.additionals] {
+            for record in section {
+                record.ttl = record.ttl.min(ttl);
+            }
+        }
+        Some(referral)
+    }
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Seconds for which the name servers in a referral are still valid.
+fn remaining_ttl(since: Instant, referral: &DnsResponse) -> u32 {
+    let servers = referral.authorities.iter();
+    let servers = servers.filter(|record| record.record_type() == RecordType::NS);
+    let ttl = servers.map(|record| record.ttl).min().unwrap_or(0);
+    let age = u32::try_from(since.elapsed().as_secs()).unwrap_or(u32::MAX);
+    ttl.saturating_sub(age)
+}
+
+fn is_ns_of(record: &Record, zone: &Name) -> bool {
+    record.record_type() == RecordType::NS && record.name == *zone
+}
+
+fn count(response: &DnsResponse) -> usize {
+    response.answers.len() + response.authorities.len() + response.additionals.len()
 }
 
 tokio::task_local! {
@@ -105,23 +196,37 @@ tokio::task_local! {
 #[derive(Debug, Default)]
 pub(super) struct Usage {
     queries: AtomicU32,
-    over_budget: AtomicBool,
-    oversized: AtomicBool,
+    /// The limit that ended this query.
+    exceeded: OnceLock<&'static str>,
+    stop: Notify,
     timed_out: AtomicBool,
-    /// Whether a silent server was passed over.
-    skipped: AtomicBool,
-    /// Whether to ask silent servers all the same.
-    patient: AtomicBool,
+    /// Whether something was refused that the second attempt accepts.
+    held_back: AtomicBool,
+    second_attempt: AtomicBool,
     /// The last failure code a server returned. 0 (NOERROR) means none.
     failure_code: AtomicU16,
     /// Names that a server answered with a CNAME.
     aliases: Mutex<Vec<Name>>,
+    /// Zones whose DS or DNSKEY records were asked for.
+    secured: Mutex<Vec<Name>>,
 }
 
 impl Usage {
-    /// Runs `resolution`, charging what it sends to `self`.
-    pub(super) async fn track<F: Future>(self: &Arc<Self>, resolution: F) -> F::Output {
-        CURRENT.scope(self.clone(), resolution).await
+    /// Runs `resolution`, charging what it sends to `self`. `None` if it hit a
+    /// limit, which ends it at once: Hickory by itself would carry on.
+    pub(super) async fn track<F: Future>(self: &Arc<Self>, resolution: F) -> Option<F::Output> {
+        if self.exceeded().is_some() {
+            return None;
+        }
+        CURRENT
+            .scope(self.clone(), async {
+                tokio::select! {
+                    biased;
+                    () = self.stop.notified() => None,
+                    output = resolution => Some(output),
+                }
+            })
+            .await
     }
 
     /// Requests sent so far.
@@ -129,14 +234,9 @@ impl Usage {
         self.queries.load(Relaxed).min(MAX_UPSTREAM_QUERIES)
     }
 
-    /// Whether a request was refused because the budget was spent.
-    pub(super) fn over_budget(&self) -> bool {
-        self.over_budget.load(Relaxed)
-    }
-
-    /// Whether a reply was dropped for having too many records.
-    pub(super) fn oversized(&self) -> bool {
-        self.oversized.load(Relaxed)
+    /// The limit that ended this query, if one did.
+    pub(super) fn exceeded(&self) -> Option<&'static str> {
+        self.exceeded.get().copied()
     }
 
     /// Whether a server did not answer in time.
@@ -144,18 +244,31 @@ impl Usage {
         self.timed_out.load(Relaxed)
     }
 
-    /// Whether a silent server was passed over. If so, it is asked from now on.
-    pub(super) fn insist(&self) -> bool {
-        self.patient.store(true, Relaxed);
-        self.skipped.swap(false, Relaxed)
+    /// Starts a second attempt after a failure, if it could go better.
+    ///
+    /// The first attempt goes to another server whenever something is odd. The
+    /// second makes the best of what the servers have to offer:
+    ///
+    /// - Servers that were silent recently are asked all the same.
+    /// - A server that rejects EDNS is asked again without it.
+    /// - An empty reply that claims no authority counts as "no such records".
+    /// - So does refusing to list name servers.
+    ///
+    /// None of this weakens validation, which sees the result as it would any
+    /// other reply.
+    pub(super) fn try_again(&self) -> bool {
+        self.exceeded().is_none()
+            && self.held_back.load(Relaxed)
+            && !self.second_attempt.swap(true, Relaxed)
     }
 
-    fn passes_over(&self, server: IpAddr, suspects: &Suspects) -> bool {
-        let skip = !self.patient.load(Relaxed) && suspects.contains(server);
-        if skip {
-            self.skipped.store(true, Relaxed);
+    /// Whether to put up with something odd. If not, notes that it was an option.
+    fn tolerates(&self) -> bool {
+        let tolerates = self.second_attempt.load(Relaxed);
+        if !tolerates {
+            self.held_back.store(true, Relaxed);
         }
-        skip
+        tolerates
     }
 
     /// The last failure code a server returned.
@@ -168,76 +281,184 @@ impl Usage {
 
     /// Whether a server answered a question about `name` with a CNAME.
     pub(super) fn saw_alias(&self, name: &Name) -> bool {
-        let aliases = self.aliases.lock().unwrap_or_else(PoisonError::into_inner);
-        aliases.contains(name)
+        locked(&self.aliases).contains(name)
     }
 
-    fn charge(&self) -> bool {
-        let charged = self.queries.fetch_add(1, Relaxed) < MAX_UPSTREAM_QUERIES;
-        if !charged {
-            self.over_budget.store(true, Relaxed);
+    /// Counts a request against the limits.
+    fn charge(&self, question: &Query) -> Result<(), &'static str> {
+        if self.queries.fetch_add(1, Relaxed) >= MAX_UPSTREAM_QUERIES {
+            return Err("upstream queries");
         }
-        charged
+        if matches!(question.query_type(), RecordType::DS | RecordType::DNSKEY) {
+            let zone = question.name();
+            let mut secured = locked(&self.secured);
+            if !secured.contains(zone) {
+                secured.push(zone.clone());
+            }
+            let on_the_way = secured.iter();
+            let on_the_way = on_the_way.filter(|other| other.zone_of(zone) || zone.zone_of(other));
+            if on_the_way.count() > MAX_ZONE_DEPTH {
+                return Err("nested zones");
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends the client query because of `limit`.
+    async fn exceed(&self, limit: &'static str) -> NetError {
+        let _ = self.exceeded.set(limit);
+        self.stop.notify_one();
+        // Control has to get back to `track`. Others who share this request go on
+        // with the error, which is not a transport error: asking more servers
+        // cannot help, and they are not to blame.
+        tokio::task::yield_now().await;
+        NetError::Message("a limit was exceeded")
     }
 
     /// Decides whether a server's reply is usable.
     ///
     /// The kind of error matters. The pool tries the next server only after a
     /// transport error, and then also ranks this one lower.
-    fn inspect(&self, response: DnsResponse) -> Result<DnsResponse, NetError> {
+    async fn inspect(
+        &self,
+        question: &Query,
+        mut response: DnsResponse,
+        memory: &Memory,
+    ) -> Result<DnsResponse, NetError> {
+        // Another server would send the same data.
+        if count(&response) > MAX_REPLY_RECORDS {
+            return Err(self.exceed("records per reply").await);
+        }
+        if let Some(objection) = self.objection(&response) {
+            if let Some(referral) = memory.referral(question) {
+                return Ok(referral);
+            }
+            let asks_for_servers = question.query_type() == RecordType::NS;
+            let is_bearable = asks_for_servers || matches!(objection, Objection::SaysNothing);
+            if !is_bearable || !self.tolerates() {
+                return Err(NetError::from(io::Error::other(objection.to_string())));
+            }
+            response.metadata.response_code = ResponseCode::NoError;
+            response.authorities.clear();
+            response.additionals.clear();
+            return Ok(response);
+        }
+        memory.learn(question, &response);
+        let is_alias = |record: &Record| {
+            record.record_type() == RecordType::CNAME && record.name == *question.name()
+        };
+        if response.answers.iter().any(is_alias) {
+            locked(&self.aliases).push(question.name().clone());
+        }
+        prune(question, &mut response);
+        Ok(response)
+    }
+
+    /// What is wrong with a reply that a better server might not send.
+    fn objection(&self, response: &DnsResponse) -> Option<Objection> {
         let code = response.response_code;
         if !matches!(code, ResponseCode::NoError | ResponseCode::NXDomain) {
             self.failure_code.store(code.into(), Relaxed);
-            return Err(unusable(format!("name server returned {code}")));
+            return Some(Objection::Fails(code));
         }
-        // A server that does not serve the zone may refer us back to the root.
-        // The root servers themselves only ever refer downwards.
-        let refers_to_root = code == ResponseCode::NoError
-            && response.answers.is_empty()
-            && response
-                .authorities
-                .iter()
-                .any(|record| record.record_type() == RecordType::NS && record.name.is_root());
-        if refers_to_root {
-            return Err(unusable("name server refers back to the root".to_owned()));
+        if code == ResponseCode::NXDomain || !response.answers.is_empty() {
+            return None;
         }
-        // Another server would send the same data, so this error ends the lookup.
-        let records =
-            response.answers.len() + response.authorities.len() + response.additionals.len();
-        if records > MAX_REPLY_RECORDS {
-            self.oversized.store(true, Relaxed);
-            return Err(NetError::Message("upstream reply has too many records"));
+        // A server that does not serve the zone may refer us back to the root, or
+        // say nothing. The root servers themselves only ever refer downwards.
+        let refers_to_root = |record: &Record| is_ns_of(record, &Name::root());
+        if response.authorities.iter().any(refers_to_root) {
+            return Some(Objection::RefersToRoot);
         }
-        if let Some(query) = response.queries.first() {
-            let is_alias = response.answers.iter().any(|record| {
-                record.record_type() == RecordType::CNAME && record.name == *query.name()
-            });
-            if is_alias {
-                let mut aliases = self.aliases.lock().unwrap_or_else(PoisonError::into_inner);
-                aliases.push(query.name().clone());
-            }
-        }
-        Ok(response)
+        let is_empty = response.authorities.is_empty() && !response.authoritative;
+        (is_empty && !response.truncation).then_some(Objection::SaysNothing)
     }
 }
 
-/// A transport error, so that the pool moves on to the next server.
-fn unusable(reason: String) -> NetError {
-    NetError::from(io::Error::other(reason))
+/// Why another server might do better.
+#[derive(Debug)]
+enum Objection {
+    /// An error code.
+    Fails(ResponseCode),
+    /// A referral to where we came from.
+    RefersToRoot,
+    /// Neither records nor a claim to know that there are none.
+    SaysNothing,
+}
+
+impl fmt::Display for Objection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fails(code) => write!(formatter, "name server returned {code}"),
+            Self::RefersToRoot => formatter.write_str("name server refers back to the root"),
+            Self::SaysNothing => formatter.write_str("name server says nothing"),
+        }
+    }
+}
+
+/// Removes records that nobody needs but that Hickory would validate, each at the
+/// price of further queries or of recursion.
+///
+/// Hickory validates whatever a reply contains by looking up more keys, and does
+/// the same for the replies to those lookups. For that to end, each step has to
+/// lead upwards. A DS record belongs to the parent zone, so only a zone above can
+/// have signed the reply. A child zone's signature in there leads back to the
+/// child's key, whose validation needs the same DS record, and so on in a circle.
+fn prune(question: &Query, response: &mut DnsResponse) {
+    let (name, kind) = (question.name(), question.query_type());
+    let is_proof = |kind| matches!(kind, RecordType::NSEC | RecordType::NSEC3);
+    if kind != RecordType::NS {
+        // Only a referral needs addresses.
+        response.additionals.clear();
+        if !response.answers.is_empty() {
+            response.authorities.retain(|record| {
+                let kind = signature(record)
+                    .map_or(record.record_type(), |signature| signature.type_covered);
+                is_proof(kind) || kind == RecordType::SOA
+            });
+        }
+    }
+    if !matches!(kind, RecordType::DS | RecordType::DNSKEY) {
+        return;
+    }
+    let may_sign =
+        |signer: &Name| signer.zone_of(name) && (kind == RecordType::DNSKEY || signer != name);
+    let message: &mut Message = response;
+    for section in [&mut message.answers, &mut message.authorities] {
+        section.retain(|record| {
+            signature(record).is_none_or(|signature| may_sign(&signature.signer_name))
+        });
+        let signed: Vec<(Name, RecordType)> = section
+            .iter()
+            .filter_map(|record| Some((record.name.clone(), signature(record)?.type_covered)))
+            .collect();
+        // Unsigned records elsewhere would send Hickory looking for zones there.
+        section.retain(|record| {
+            let kind = record.record_type();
+            let is_signed = || {
+                signed
+                    .iter()
+                    .any(|(name, of)| *name == record.name && *of == kind)
+            };
+            kind == RecordType::RRSIG
+                || record.name.zone_of(name)
+                || (is_proof(kind) && is_signed())
+        });
+    }
 }
 
 /// Applies the limits to every connection that `P` makes.
 #[derive(Clone)]
 pub(super) struct Guard<P> {
     provider: P,
-    suspects: Arc<Suspects>,
+    memory: Arc<Memory>,
 }
 
 impl<P> Guard<P> {
     pub(super) fn new(provider: P) -> Self {
         Self {
             provider,
-            suspects: Arc::default(),
+            memory: Arc::default(),
         }
     }
 }
@@ -254,21 +475,21 @@ impl<P: ConnectionProvider> ConnectionProvider for Guard<P> {
         context: &PoolContext,
     ) -> Result<Self::FutureConn, NetError> {
         let connecting = self.provider.new_connection(ip, config, context)?;
-        let suspects = self.suspects.clone();
+        let memory = self.memory.clone();
         Ok(async move {
             // Checked here too, because a connection may be all there is to wait for.
-            let skip = |usage: &Arc<Usage>| usage.passes_over(ip, &suspects);
-            if CURRENT.try_with(skip).unwrap_or(false) {
+            let tolerates = CURRENT.try_with(|usage| !memory.is_silent(ip) || usage.tolerates());
+            if tolerates == Ok(false) {
                 return Err(NetError::Timeout);
             }
             match timeout(SERVER_TIMEOUT, connecting).await {
                 Ok(connection) => Ok(GuardedConnection {
                     connection: connection?,
                     server: ip,
-                    suspects,
+                    memory,
                 }),
                 Err(_) => {
-                    suspects.silent(ip);
+                    memory.silent(ip);
                     let _ = CURRENT.try_with(|usage| usage.timed_out.store(true, Relaxed));
                     Err(NetError::Timeout)
                 }
@@ -287,7 +508,7 @@ impl<P: ConnectionProvider> ConnectionProvider for Guard<P> {
 pub(super) struct GuardedConnection<H> {
     connection: H,
     server: IpAddr,
-    suspects: Arc<Suspects>,
+    memory: Arc<Memory>,
 }
 
 impl<H: DnsHandle> DnsHandle for GuardedConnection<H> {
@@ -295,39 +516,58 @@ impl<H: DnsHandle> DnsHandle for GuardedConnection<H> {
     type Runtime = H::Runtime;
 
     fn send(&self, request: DnsRequest) -> Self::Response {
-        // Not transport errors: trying more servers cannot help, and they are
-        // not to blame.
-        let Ok(usage) = CURRENT.try_with(Arc::clone) else {
-            return fail("upstream request outside a client query");
-        };
-        // As if it had timed out again: the pool moves on to the next server.
-        if usage.passes_over(self.server, &self.suspects) {
-            return stream::once(async { Err(NetError::Timeout) }).boxed();
-        }
-        if !usage.charge() {
-            return fail("upstream query budget is spent");
-        }
-        let mut replies = self.connection.send(request);
-        let (server, suspects) = (self.server, self.suspects.clone());
+        let connection = self.clone();
+        let usage = CURRENT.try_with(Arc::clone);
         stream::once(async move {
-            match timeout(SERVER_TIMEOUT, replies.next()).await {
-                Ok(Some(Ok(response))) => {
-                    suspects.answered(server);
-                    usage.inspect(response)
-                }
-                Ok(Some(Err(NetError::Timeout))) | Err(_) => {
-                    suspects.silent(server);
-                    usage.timed_out.store(true, Relaxed);
-                    Err(NetError::Timeout)
-                }
-                Ok(Some(Err(error))) => Err(error),
-                Ok(None) => Err(NetError::ConnectionClosed),
+            let (Ok(usage), Some(question)) = (usage, request.queries.first().cloned()) else {
+                return Err(NetError::Message("upstream request outside a client query"));
+            };
+            // As if it had timed out again: the pool moves on to the next server.
+            if connection.memory.is_silent(connection.server) && !usage.tolerates() {
+                return Err(NetError::Timeout);
             }
+            let mut response = connection
+                .exchange(&usage, &question, request.clone())
+                .await?;
+            // How servers reject EDNS (RFC 6891 section 7), or anything else.
+            if matches!(
+                response.response_code,
+                ResponseCode::FormErr | ResponseCode::NotImp
+            ) && usage.tolerates()
+            {
+                let mut request = request;
+                request.edns = None;
+                response = connection.exchange(&usage, &question, request).await?;
+            }
+            usage.inspect(&question, response, &connection.memory).await
         })
         .boxed()
     }
 }
 
-fn fail(reason: &'static str) -> BoxStream<'static, Result<DnsResponse, NetError>> {
-    stream::once(async move { Err(NetError::Message(reason)) }).boxed()
+impl<H: DnsHandle> GuardedConnection<H> {
+    async fn exchange(
+        &self,
+        usage: &Usage,
+        question: &Query,
+        request: DnsRequest,
+    ) -> Result<DnsResponse, NetError> {
+        if let Err(limit) = usage.charge(question) {
+            return Err(usage.exceed(limit).await);
+        }
+        let mut replies = self.connection.send(request);
+        match timeout(SERVER_TIMEOUT, replies.next()).await {
+            Ok(Some(Ok(response))) => {
+                self.memory.answered(self.server);
+                Ok(response)
+            }
+            Ok(Some(Err(NetError::Timeout))) | Err(_) => {
+                self.memory.silent(self.server);
+                usage.timed_out.store(true, Relaxed);
+                Err(NetError::Timeout)
+            }
+            Ok(Some(Err(error))) => Err(error),
+            Ok(None) => Err(NetError::ConnectionClosed),
+        }
+    }
 }

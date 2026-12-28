@@ -116,6 +116,8 @@ where
             return Err(ResolveError::LimitExceeded("CNAME chain".into()));
         }
         name = target;
+        // With everything cached, nothing else on the way gives other tasks a turn.
+        tokio::task::yield_now().await;
     }
 }
 

@@ -61,7 +61,12 @@ pub(super) enum Mood {
     Silent,
     /// Silent while this is set.
     Moody(Arc<AtomicBool>),
+    /// With NOERROR, the reply is empty and claims no authority.
     Fails(ResponseCode),
+    /// Rejects requests with EDNS. Its replies are never signed.
+    Old,
+    /// The port is closed.
+    Closed,
     /// Refers back to the root, as servers do for zones they do not have.
     Lost,
 }
@@ -332,6 +337,9 @@ impl Internet {
             let zone = Arc::new(zone);
             for (index, address) in own.into_iter().enumerate() {
                 let (udp, tcp) = sockets.remove(0);
+                if matches!(zone.servers[index], Mood::Closed) {
+                    continue;
+                }
                 let server = Server {
                     zone: zone.clone(),
                     mood: zone.servers[index].clone(),
@@ -424,18 +432,29 @@ impl Server {
             name: query.name().to_lowercase(),
             kind: query.query_type(),
         });
+        let has_edns = request.edns.is_some();
         let mut reply = request.into_response();
         match &self.mood {
+            Mood::Closed => return None,
+            Mood::Old if has_edns => {
+                reply.metadata.response_code = ResponseCode::FormErr;
+                reply.edns = None;
+            }
             Mood::Silent => return None,
             Mood::Moody(silent) if silent.load(Relaxed) => return None,
             Mood::Fails(code) => reply.metadata.response_code = *code,
             Mood::Lost => {
                 reply.add_authority(ns(&Name::root(), &name("ns0.")));
             }
-            Mood::Healthy | Mood::Moody(_) => {
+            Mood::Healthy | Mood::Old | Mood::Moody(_) => {
                 let mut lower = query.clone();
                 lower.set_name(query.name().to_lowercase());
                 self.zone.respond(&lower, &mut reply);
+                if matches!(self.mood, Mood::Old) {
+                    let unsigned = |record: &Record| !record.record_type().is_dnssec();
+                    reply.answers.retain(unsigned);
+                    reply.authorities.retain(unsigned);
+                }
                 if let Some(tamper) = &self.zone.tamper {
                     tamper(&lower, &self.zone, &mut reply);
                 }

@@ -3,7 +3,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -40,6 +40,10 @@ impl Lab {
     async fn new(leaves: impl IntoIterator<Item = Zone>) -> Self {
         let mut zones = vec![Zone::signed("."), Zone::signed("test.")];
         zones.extend(leaves);
+        Self::with_zones(zones).await
+    }
+
+    async fn with_zones(zones: Vec<Zone>) -> Self {
         let internet = Internet::start(zones).await;
         let resolver = HickoryResolver::new(&internet.config()).unwrap();
         Self { internet, resolver }
@@ -391,7 +395,7 @@ fn pad(zone: Zone, records: usize) -> Zone {
     zone.tamper(move |query, _, reply| {
         if hits(query, "www.plain.test.") {
             for index in 0..records {
-                reply.add_additional(a(&format!("x{index}.plain.test."), 9));
+                reply.add_answer(a(&format!("x{index}.plain.test."), 9));
             }
         }
     })
@@ -401,7 +405,7 @@ fn pad(zone: Zone, records: usize) -> Zone {
 async fn one_question_cannot_cause_more_than_the_budget() {
     let lab = Lab::new([padded(400)]).await;
     let verdict = lab.verdict("www.plain.test.", A).await;
-    assert_eq!(verdict, "Insecure NoError 1");
+    assert_eq!(verdict, "LimitExceeded(\"upstream queries\")");
     let sent = lab.internet.take_log().len();
     assert!(sent <= MAX_UPSTREAM_QUERIES as usize, "{sent}");
     assert!(
@@ -449,6 +453,216 @@ async fn a_broken_server_does_not_stop_the_next_one() {
             assert_eq!(verdict, "Secure NoError 1", "{mood:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_lame_server_does_not_stop_the_next_one() {
+    for signed in [true, false] {
+        for _ in 0..4 {
+            let zone = if signed { Zone::signed } else { Zone::unsigned };
+            let lame = Mood::Fails(ResponseCode::NoError);
+            let zone = leaf(zone("lame.test.")).servers(&[lame, Mood::Healthy]);
+            let lab = Lab::new([zone]).await;
+            let verdict = lab.verdict("www.lame.test.", A).await;
+            assert!(verdict.ends_with("ecure NoError 1"), "{verdict}");
+        }
+    }
+    // Nothing but lame servers. An empty reply proves nothing in a signed zone.
+    let lame = [Mood::Fails(ResponseCode::NoError)];
+    let lab = Lab::new([
+        Zone::unsigned("plain.test.").servers(&lame),
+        Zone::signed("signed.test.").servers(&lame),
+    ])
+    .await;
+    let verdict = lab.verdict("www.plain.test.", A).await;
+    assert_eq!(verdict, "Insecure NoError 0");
+    let verdict = lab.verdict("www.signed.test.", A).await;
+    assert_eq!(verdict, "Bogus");
+}
+
+#[tokio::test]
+async fn a_closed_port_costs_no_time() {
+    for _ in 0..4 {
+        let zone = leaf(Zone::signed("signed.test.")).servers(&[Mood::Closed, Mood::Healthy]);
+        let lab = Lab::new([zone]).await;
+        let start = Instant::now();
+        assert_eq!(lab.verdict("www.signed.test.", A).await, "Secure NoError 1");
+        let took = start.elapsed();
+        assert!(took < Duration::from_millis(500), "{took:?}");
+    }
+}
+
+#[tokio::test]
+async fn servers_without_edns_are_understood_but_not_trusted() {
+    let lab = Lab::new([
+        leaf(Zone::unsigned("plain.test.")).servers(&[Mood::Old]),
+        leaf(Zone::signed("signed.test.")).servers(&[Mood::Old]),
+    ])
+    .await;
+    let verdict = lab.verdict("www.plain.test.", A).await;
+    assert_eq!(verdict, "Insecure NoError 1");
+    let verdict = lab.verdict("www.signed.test.", A).await;
+    assert!(verdict.starts_with("Bogus"), "{verdict}");
+}
+
+/// Refuses to say anything about name servers.
+fn secretive(zone: Zone) -> Zone {
+    zone.tamper(|query, _, reply| {
+        if query.query_type() == RecordType::NS {
+            reply.metadata.authoritative = false;
+            reply.metadata.response_code = ResponseCode::Refused;
+            reply.answers.clear();
+            reply.authorities.clear();
+            reply.additionals.clear();
+        }
+    })
+}
+
+#[tokio::test]
+async fn refusing_to_list_name_servers_does_no_harm() {
+    let deep = |zone: Zone| {
+        let owner = format!("a.b.{}", zone.origin);
+        secretive(leaf(zone).with(a(&owner, 4)))
+    };
+    let lab = Lab::new([
+        deep(Zone::unsigned("plain.test.")),
+        deep(Zone::signed("signed.test.")),
+    ])
+    .await;
+    for (name, expected) in [
+        ("www.plain.test.", "Insecure NoError 1"),
+        ("a.b.plain.test.", "Insecure NoError 1"),
+        ("nope.plain.test.", "Insecure NXDomain 0"),
+        ("www.signed.test.", "Secure NoError 1"),
+        ("a.b.signed.test.", "Secure NoError 1"),
+        ("nope.signed.test.", "Secure NXDomain 0"),
+    ] {
+        assert_eq!(lab.verdict(name, A).await, expected, "{name}");
+    }
+}
+
+/// Runs `test` with as much stack as Tokio gives its threads by default.
+/// `STACK_KIB` changes that, to find out how much it takes.
+fn on_a_small_stack<F: Future<Output = ()>>(test: impl FnOnce() -> F + Send + 'static) {
+    let size = std::env::var("STACK_KIB").map_or(2_048, |size| size.parse().unwrap());
+    let run = move || {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().build().unwrap();
+        runtime.block_on(test());
+    };
+    let thread = std::thread::Builder::new().stack_size(size * 1024);
+    thread.spawn(run).unwrap().join().unwrap();
+}
+
+/// The parent's denial of a DS record, replaced by the child's own records.
+#[test]
+fn a_denial_of_ds_by_the_child_does_not_go_in_circles() {
+    on_a_small_stack(|| async {
+        let child = leaf(Zone::signed("signed.test."));
+        let proof = [child.nsec(&child.origin), child.soa()].concat();
+        let owner = child.origin.clone();
+        let test = Zone::signed("test.").tamper(move |query, _, reply| {
+            if owner.zone_of(query.name()) {
+                let is_ds = |r: &Record| r.name == owner && r.record_type().is_dnssec();
+                reply.answers.retain(|record| !is_ds(record));
+                reply.authorities.retain(|record| !is_ds(record));
+                if query.query_type() == RecordType::DS {
+                    reply.authorities.clone_from(&proof);
+                }
+            }
+        });
+        let lab = Lab::with_zones(vec![Zone::signed("."), test, child]).await;
+        let verdict = lab.verdict("www.signed.test.", A).await;
+        assert!(!verdict.contains("ecure"), "{verdict}");
+        let sent = lab.internet.take_log().len();
+        assert!(sent < 60, "{sent}");
+    });
+}
+
+/// Every reply about name servers brings up another name to look into.
+#[test]
+fn records_that_lead_sideways_are_not_followed() {
+    on_a_small_stack(|| async {
+        let next = AtomicU32::new(0);
+        let zone = Zone::unsigned("plain.test.").with(a("www.plain.test.", 1));
+        let zone = zone.tamper(move |query, zone, reply| {
+            if query.query_type() == RecordType::NS {
+                let mut soa = zone.soa().remove(0);
+                let index = next.fetch_add(1, Relaxed);
+                soa.name = name(&format!("n{index}.plain.test."));
+                reply.authorities = vec![soa];
+            }
+        });
+        let lab = Lab::new([zone]).await;
+        let verdict = lab.verdict("www.plain.test.", A).await;
+        let sent = lab.internet.take_log().len();
+        assert_eq!(verdict, "Insecure NoError 1", "{sent}");
+        assert!(sent < 60, "{sent}");
+    });
+}
+
+/// `depth` signed zones, one inside the other, and a name in the innermost.
+fn nested(depth: usize) -> (Vec<Zone>, String) {
+    let mut zones = vec![Zone::signed("."), Zone::signed("test.")];
+    let mut origin = "test.".to_owned();
+    for _ in 0..depth {
+        origin.insert_str(0, "x.");
+        zones.push(Zone::signed(&origin).with(a(&format!("www.{origin}"), 1)));
+    }
+    (zones, format!("www.{origin}"))
+}
+
+#[test]
+fn zones_may_be_nested_but_not_without_end() {
+    on_a_small_stack(|| async {
+        for (depth, expected) in [
+            (7, "Secure NoError 1"),
+            (12, "LimitExceeded(\"nested zones\")"),
+        ] {
+            let (zones, name) = nested(depth);
+            let lab = Lab::with_zones(zones).await;
+            assert_eq!(lab.verdict(&name, A).await, expected, "{depth}");
+        }
+    });
+}
+
+/// The name server of each zone is in the next zone, which is no better.
+#[test]
+fn name_servers_in_ever_other_zones_are_given_up_on() {
+    on_a_small_stack(|| async {
+        let zone = Zone::unsigned("plain.test.").tamper(|query, _, reply| {
+            let labels = query.name().iter().rev().nth(2).unwrap_or_default();
+            let label = String::from_utf8_lossy(labels).to_string();
+            let Some(index) = label.strip_prefix('g').and_then(|n| n.parse::<u32>().ok()) else {
+                return;
+            };
+            let server = rdata::NS(name(&format!("ns.g{}.plain.test.", index + 1)));
+            let owner = name(&format!("g{index}.plain.test."));
+            reply.metadata.authoritative = false;
+            reply.metadata.response_code = ResponseCode::NoError;
+            reply.authorities = vec![Record::from_rdata(owner, TTL, RData::NS(server))];
+        });
+        let lab = Lab::new([zone]).await;
+        let error = lab.ask("www.g0.plain.test.", A).await;
+        assert!(error.is_err(), "{error:?}");
+        let sent = lab.internet.take_log().len();
+        assert!(sent > 20, "the attack does not work: {sent}");
+        assert!(sent <= MAX_UPSTREAM_QUERIES as usize, "{sent}");
+    });
+}
+
+#[test]
+fn labels_are_not_zones() {
+    on_a_small_stack(|| async {
+        for (zone, expected) in [
+            (Zone::unsigned("deep.test."), "Insecure NoError 1"),
+            (Zone::signed("deep.test."), "Secure NoError 1"),
+        ] {
+            let long = format!("{}deep.test.", "x.".repeat(40));
+            let lab = Lab::new([zone.with(a(&long, 1))]).await;
+            assert_eq!(lab.verdict(&long, A).await, expected);
+        }
+    });
 }
 
 #[tokio::test]

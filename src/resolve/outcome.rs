@@ -378,14 +378,9 @@ fn covers(record: &Record, kind: impl Fn(RecordType) -> bool) -> bool {
 }
 
 /// The limit of ours that got in the way, if one did.
-pub(super) fn limit_reached(usage: &Usage) -> Option<ResolveError> {
-    if usage.over_budget() {
-        Some(ResolveError::LimitExceeded("upstream queries".into()))
-    } else if usage.oversized() {
-        Some(ResolveError::LimitExceeded("records per reply".into()))
-    } else {
-        None
-    }
+fn limit_reached(usage: &Usage) -> Option<ResolveError> {
+    let limit = usage.exceeded()?;
+    Some(ResolveError::LimitExceeded(limit.into()))
 }
 
 /// Explains a failure. The messages name no zones or hosts: they end up in logs.
