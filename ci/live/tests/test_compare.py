@@ -799,5 +799,13 @@ groups:
         self.assertIn("not asked", report["rows"][1]["reasons"][0])
 
 
+class Brief(unittest.TestCase):
+    def test_a_long_extended_error_is_whole_and_stays_on_one_line(self):
+        text = "x" * 300 + " covering NSEC3\n::error::"
+        seen = compare.Observation("answer", rcode="SERVFAIL", ede=[6], ede_text=[text])
+        self.assertIn("covering NSEC3?::error::", seen.brief())
+        self.assertNotIn("\n", seen.brief())
+
+
 if __name__ == "__main__":
     unittest.main()

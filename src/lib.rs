@@ -11,17 +11,19 @@
 //!   │                         └──▶ cache ──on a miss──▶ resolve
 //!   └──Reply + QueryRecord────┘
 //!              │
-//!              └──▶ metrics (later: query log, SIEM events)
+//!              └──▶ metrics, querylog (later: SIEM events)
 //! ```
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod block;
 pub mod cache;
 pub mod client;
 pub mod config;
 pub mod dns;
 pub mod metrics;
 pub mod pipeline;
+pub mod querylog;
 pub mod resolve;
 pub mod server;
 

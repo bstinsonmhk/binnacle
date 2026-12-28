@@ -1,21 +1,25 @@
 name: CI
 
+# Every commit is tested once. Work on the two long-lived branches is tested when it
+# is pushed, everything else as a pull request, including those from forks. GitHub
+# gives forks no secrets and a token that can only read.
 on:
   push:
-    branches: ["**"]
+    branches: [main, claude/eloquent-goodall-l1un1i]
   pull_request:
 
 permissions:
   contents: read
 
-# A newer push to the same branch makes the older run pointless.
+# A newer push to the same branch makes the older run pointless, except on main,
+# where a release may be waiting for it.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
-  # Keep in step with the Dockerfile. Pinned because a new Clippy brings new
+  # Keep in step with the Containerfile. Pinned because a new Clippy brings new
   # warnings, and warnings fail the build.
   RUST_VERSION: 1.100.1
   # The Docker action's own report: an artifact and a long log dump per build.
@@ -23,10 +27,13 @@ env:
   DOCKER_BUILD_RECORD_UPLOAD: "false"
 
 jobs:
-  # Pull requests from branches of this repository are skipped in every job here,
-  # because the push to the branch has already run them.
+  # A pull request from the development branch (one per milestone) is skipped here,
+  # because the push has already run this. "CI result" waits for that run.
   check:
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    if: >-
+      github.event_name == 'push'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || github.head_ref != 'claude/eloquent-goodall-l1un1i'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -56,9 +63,32 @@ jobs:
             exit 1
           fi
 
+  # Whether it still builds with the oldest Rust that Cargo.toml promises.
+  oldest-rust:
+    if: >-
+      github.event_name == 'push'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || github.head_ref != 'claude/eloquent-goodall-l1un1i'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust version that Cargo.toml names
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "${version:?Cargo.toml has no rust-version}" --profile minimal
+          rustup default "$version"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo check --locked --all-targets
+
   # The scripts and workflows that judge everything else.
   scripts:
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    if: >-
+      github.event_name == 'push'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || github.head_ref != 'claude/eloquent-goodall-l1un1i'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -74,9 +104,14 @@ jobs:
       - run: shellcheck --external-sources ci/*.sh ci/*/*.sh
       - name: Test the comparator
         run: /usr/bin/python3 -m unittest discover -s ci/live/tests
+      - name: Test the release scripts
+        run: /usr/bin/python3 -m unittest discover -s ci/release/tests
 
   image:
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    if: >-
+      github.event_name == 'push'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || github.head_ref != 'claude/eloquent-goodall-l1un1i'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -84,10 +119,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Check that a build sees only the files it needs
+        run: |
+          ci/container/context.sh docker buildx build --quiet
+          ci/container/context.sh podman build --quiet
       - name: Build for amd64 and load it
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          file: Containerfile
           platforms: linux/amd64
           load: true
           tags: binnacle-dns:ci
@@ -95,6 +135,8 @@ jobs:
           cache-from: type=gha
       - name: Install dig
         run: command -v dig || { sudo apt-get update -qq; sudo apt-get install -y -qq bind9-dnsutils; }
+      - name: Check that it carries the licence texts
+        run: ci/container/licenses.sh binnacle-dns:ci licenses
       # 127.0.53.1, because hosted runners use port 53 on other loopback addresses.
       - name: Run it as it will be deployed, with port 53 mapped to 1053
         run: ci/container/run.sh dns binnacle-dns:ci 127.0.53.1:53 127.0.0.1:8080
@@ -104,12 +146,19 @@ jobs:
       - name: Container log
         if: always()
         run: docker logs dns
+      # Milestone 2: a listed name is blocked, an allowed one is not, and both are
+      # in the log.
+      - name: Check blocking and the query log
+        run: ci/container/blocking.sh binnacle-dns:ci 127.0.53.1 53 127.0.0.1:8080
+      - name: Fetch a real blocklist over HTTPS
+        run: ci/container/real_list.sh binnacle-dns:ci 127.0.53.1 53 127.0.0.1:8080
       # Reuses the amd64 layers from above. Built, never pushed. Most of the time
       # goes into uploading the cache when dependencies change.
       - name: Build for amd64 and arm64
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          file: Containerfile
           platforms: linux/amd64,linux/arm64
           push: false
           build-args: REVISION=${{ github.sha }}
@@ -122,11 +171,42 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          file: Containerfile
           platforms: linux/arm64
           load: true
           tags: binnacle-dns:ci-arm64
           build-args: REVISION=${{ github.sha }}
-      # Emulated, so it only shows that the binary loads: right architecture,
-      # right C library.
+      # Emulated, so it only shows that the binary loads, with the right C library,
+      # and that the SQLite compiled into it can write and be read.
       - name: Start the arm64 binary
         run: docker run --rm --platform linux/arm64 binnacle-dns:ci-arm64 --version
+      - name: Write a query log on arm64
+        run: ci/container/arm64_log.sh binnacle-dns:ci-arm64 127.0.53.1 53 127.0.0.1:8080
+
+  # The check to require before a merge. GitHub counts a skipped job as passed, so
+  # the jobs above cannot be required themselves. This one is never skipped.
+  result:
+    name: CI result
+    needs: [check, oldest-rust, scripts, image]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Judge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULTS: ${{ needs.check.result }} ${{ needs.oldest-rust.result }} ${{ needs.scripts.result }} ${{ needs.image.result }}
+          PULL_REQUEST_TIP: ${{ github.event.pull_request.head.sha }}
+        run: |
+          echo "check, oldest-rust, scripts, image: $RESULTS"
+          case "$RESULTS" in
+            "success success success success") ;;
+            "skipped skipped skipped skipped") ci/wait-for-run.sh ci.yml 60 push "$PULL_REQUEST_TIP" ;;
+            *) exit 1 ;;
+          esac

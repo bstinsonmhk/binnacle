@@ -1,17 +1,27 @@
-//! Names exempt from blocking. Arrives in milestone 2.
-//!
-//! An allowed name still has to be resolved, so this stage never replies. It
-//! sets [`QueryContext::policy`] instead.
+//! Names exempt from blocking.
 
-use super::{Filter, QueryContext};
-use crate::dns::Reply;
+use super::{Exempt, Origin, Rule};
+use crate::{block::AllowRules, dns::Question};
 
-/// Placeholder that allows nothing explicitly.
-#[derive(Debug)]
-pub struct Allowlist;
+/// The configured allow rules.
+#[derive(Debug, Default)]
+pub struct Allowlist {
+    rules: AllowRules,
+}
 
-impl Filter for Allowlist {
-    fn check(&self, _context: &mut QueryContext) -> Option<Reply> {
-        None
+impl Allowlist {
+    /// Allows what the rules match.
+    pub fn new(rules: AllowRules) -> Self {
+        Self { rules }
+    }
+}
+
+impl Exempt for Allowlist {
+    fn allows(&self, question: &Question) -> Option<Rule> {
+        self.rules.find(&question.name).map(|id| Rule {
+            id,
+            // Flags stand in for the seed file until there is one.
+            origin: Origin::Seed,
+        })
     }
 }

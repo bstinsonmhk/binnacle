@@ -1,0 +1,18 @@
+# For cargo-about, which collects the licence texts of the crates in the image.
+# deny.toml decides which licences are allowed; keep the two lists the same.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+# Not in the image.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# Mozilla's list of certificate authorities, which is data and not code.
+# deny.toml has the same exception.
+[webpki-roots]
+accepted = ["CDLA-Permissive-2.0"]

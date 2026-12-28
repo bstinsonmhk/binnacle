@@ -269,7 +269,10 @@ class Observation:
             shown = " ".join(texts[:2])
             parts.append(f"{len(texts)} rr: {shown[:90]}{'...' if len(shown) > 90 or len(texts) > 2 else ''}")
         for code, text in zip(self.ede, self.ede_text):
-            parts.append(f"EDE {code} {text}"[:100].rstrip())
+            # In full, because the end of it names the record that was missing. The
+            # text comes from outside, so it must not be able to start a line.
+            text = re.sub(r"[^\x20-\x7e]", "?", text)
+            parts.append(f"EDE {code} {text}"[:600].rstrip())
         return " ".join(parts)
 
     def as_json(self) -> dict:

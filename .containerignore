@@ -1,0 +1,7 @@
+# .dockerignore is a link to this file, because Docker does not read this one.
+*
+!Cargo.toml
+!Cargo.lock
+!src
+!LICENSE
+!ci/licenses

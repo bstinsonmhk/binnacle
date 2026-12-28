@@ -16,6 +16,7 @@
 //! A test adds what it needs to the [`Plan`], from .20 up, and can change zones
 //! and server behaviour while the resolver runs.
 
+pub mod lists;
 pub mod net;
 pub mod zone;
 
@@ -23,6 +24,7 @@ use std::{
     fs, io,
     net::Ipv4Addr,
     path::PathBuf,
+    process::ExitStatus,
     sync::{
         Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU32, Ordering},
@@ -32,7 +34,7 @@ use std::{
 pub use net::{Act, Net, Plan, SERVERS, Seen, ip};
 pub use zone::{Denial, Zone, name};
 
-use crate::common::{self, Server, Subject};
+use crate::common::{self, Launch, Server, Subject};
 
 pub const ROOT: Ipv4Addr = ip(1);
 pub const TEST: Ipv4Addr = ip(2);
@@ -91,6 +93,18 @@ pub fn lab(build: impl FnOnce(&mut Plan)) -> Option<Lab> {
 }
 
 pub fn lab_signed_by(signer: Signer, build: impl FnOnce(&mut Plan)) -> Option<Lab> {
+    launch_lab(signer, build, Launch::default())
+}
+
+/// The standard world, and our binary with more settings. Not for Unbound.
+#[track_caller]
+pub fn lab_with(launch: Launch, build: impl FnOnce(&mut Plan)) -> Option<Lab> {
+    assert_eq!(common::subject(), Subject::Binnacle);
+    launch_lab(Signer::Here, build, launch)
+}
+
+#[track_caller]
+fn launch_lab(signer: Signer, build: impl FnOnce(&mut Plan), launch: Launch) -> Option<Lab> {
     // Unbound can only query port 53, so its tests take turns.
     static TURN: Mutex<()> = Mutex::new(());
     let (port, turn) = match common::subject() {
@@ -112,7 +126,7 @@ pub fn lab_signed_by(signer: Signer, build: impl FnOnce(&mut Plan)) -> Option<La
         format!("--allow-nameserver-net={SERVERS}"),
     ];
     let server = match common::subject() {
-        Subject::Binnacle => Server::start(&args.iter().map(String::as_str).collect::<Vec<_>>()),
+        Subject::Binnacle => Server::launch(&on_this_internet(&args, launch)),
         Subject::Unbound => Server::start_unbound(&hints, &anchor, |config| {
             files.write("unbound.conf", config)
         }),
@@ -126,7 +140,26 @@ pub fn lab_signed_by(signer: Signer, build: impl FnOnce(&mut Plan)) -> Option<La
     })
 }
 
+fn on_this_internet(args: &[String], mut launch: Launch) -> Launch {
+    launch.args.splice(0..0, args.iter().cloned());
+    launch
+}
+
 impl Lab {
+    /// Stops the binary, which must exit cleanly, and starts it again with other
+    /// settings on the same fake internet.
+    #[track_caller]
+    pub fn restart(&mut self, launch: Launch) {
+        let status = self.server.stop();
+        assert!(status.success(), "{status}");
+        self.server = Server::launch(&on_this_internet(&self.args, launch));
+    }
+
+    /// Starts a second binary, or says why it does not start.
+    pub fn try_another(&self, launch: Launch) -> Result<Server, (ExitStatus, Vec<String>)> {
+        Server::try_launch(&on_this_internet(&self.args, launch))
+    }
+
     /// Starts a second binary on the same fake internet, with more arguments
     /// and environment variables.
     pub fn another(&self, args: &[&str], env: &[(&str, &str)]) -> Server {
@@ -175,6 +208,13 @@ impl Files {
         let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(unique);
         fs::create_dir_all(&directory).unwrap();
         Self(directory)
+    }
+
+    /// Creates an empty directory and returns its path.
+    pub fn directory(&self, name: &str) -> PathBuf {
+        let path = self.0.join(name);
+        fs::create_dir(&path).unwrap();
+        path
     }
 
     /// Writes a file and returns its path.

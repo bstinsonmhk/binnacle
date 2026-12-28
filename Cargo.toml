@@ -4,15 +4,17 @@ resolver = "3"
 
 [package]
 name = "binnacle-dns"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "MIT"
 description = "Homelab DNS server for k3s: recursive resolving, ad blocking and a small local zone"
 repository = "https://github.com/bstinsonmhk/binnacle"
 publish = false
 
 [dependencies]
+# Swaps a refreshed blocklist in without a lock on the path of queries.
+arc-swap = "1"
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 # Decodes the hashes in NSEC3 names. Hickory uses it too, so it adds no code.
@@ -29,6 +31,11 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hickory-proto = { version = "=0.26.4", default-features = false, features = ["std", "dnssec-ring"] }
 # "serde" only because Hickory's per-type cache limits have no other constructor.
 hickory-resolver = { version = "=0.26.4", default-features = false, features = ["tokio", "recursor", "dnssec-ring", "serde"] }
+# These fetch blocklists over HTTPS. All TLS crates have default features off,
+# because the defaults bring in aws-lc-rs as a second cryptography library.
+http-body-util = "0.1"
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
 ipnet = "2.11"
 # The answer cache. hickory-resolver already builds it with the same feature.
 moka = { version = "0.12", default-features = false, features = ["sync"] }
@@ -36,16 +43,34 @@ moka = { version = "0.12", default-features = false, features = ["sync"] }
 # leaves it to somebody else to turn on "std"; without it the binary does not link.
 once_cell = { version = "1.20", default-features = false, features = ["std"] }
 prometheus-client = "0.26"
+# Checksums of saved blocklists. DNSSEC and TLS use it too.
+ring = { version = "0.17", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# The query log. "bundled" compiles SQLite into the binary, "hooks" lets a slow
+# read be cut short. The default features only add crates.
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "hooks"] }
 serde_json = "1"
 socket2 = "0.6"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
+tower-service = "0.3"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+url = { version = "2.5", default-features = false, features = ["std"] }
+# The certificate authorities to trust, so that no system store is needed.
+webpki-roots = "1"
 
 [dev-dependencies]
 # Properties of the cache, tried on random replies.
 proptest = { version = "1", default-features = false, features = ["std"] }
+# The hermetic suite opens the query log the way any other program would.
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
+# Certificates for the HTTPS server that the tests of the blocklists talk to.
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+# The other end of the same tests.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# A list that arrives as slowly as a test wants.
+http-body = "1"
 # Signs the fake zones in src/resolve/fake.rs; Hickory takes its timestamps.
 time = "0.3"
 # test-util lets the cache tests reach a deadline without waiting for it. The fake

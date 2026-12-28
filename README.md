@@ -1,16 +1,16 @@
 # Binnacle: a DNS server for homelab k3s clusters
 
-Binnacle (`binnacle-dns`) is a DNS server written in Rust. Today it is a caching resolver that checks DNSSEC signatures and asks the internet's name servers directly, with no third-party resolver in between. It is meant to become the one DNS server a home network points at, with ad blocking and local names.
+Binnacle (`binnacle-dns`) is a DNS server written in Rust. Today it is a caching resolver that checks DNSSEC signatures and asks the internet's name servers directly, with no third-party resolver in between. It can also block ads, using lists that you choose. It is meant to become the one DNS server a home network points at, with local names as well.
 
 **Why another one?** Most homelab DNS servers are built around one primary. To run two, you copy the primary's settings to a replica, with a built-in feature or a separate tool. Binnacle is meant to run as several equal instances that use one shared store of records, with no primary.
 
-**That shared part is not built yet.** Milestone 1 of 9, the resolver, is done. An instance today knows nothing about any other instance, blocks nothing and serves no local names. There is no release.
+**That shared part is not built yet.** Milestone 1 of 9, the resolver, is done. Blocking and the query log, which make up milestone 2, work and are being reviewed. An instance today knows nothing about any other instance and serves no local names.
 
 ## Should you use it?
 
 Probably not yet, unless you want to try it or help test it. Use one of these instead:
 
-- **[Pi-hole](https://pi-hole.net) or [AdGuard Home](https://adguard.com/adguard-home/overview.html)** if you want ad blocking and a web interface now. One instance, or one that is copied to a second, is enough for most homes.
+- **[Pi-hole](https://pi-hole.net) or [AdGuard Home](https://adguard.com/adguard-home/overview.html)** if you want ad blocking with a web interface now. One instance, or one that is copied to a second, is enough for most homes.
 - **[Technitium DNS Server](https://technitium.com/dns/)** if you want a full DNS server with zones, blocking and a web interface. It can also run as a cluster, in which secondary nodes copy the primary's configuration.
 - **[Unbound](https://nlnetlabs.nl/projects/unbound/)** if you want a proven validating resolver. It can load a blocklist too.
 
@@ -20,15 +20,17 @@ Even once Binnacle is finished, these remain the better choice if one server is 
 
 - Recursive resolving over UDP and TCP, starting from the root servers.
 - DNSSEC validation, always on.
+- Blocking names from lists that you name, with exceptions. Nothing is blocked by default.
+- A log of all queries in an SQLite file, and as JSON on stdout. Both are off by default.
 - A cache in memory.
 - A list of networks whose clients are answered. Everybody else is refused.
 - Limits on the work that one client or one query can cause.
 - Prometheus metrics and health endpoints.
-- A container image that you build yourself. It is not published yet.
+- A container image for amd64 and arm64. The first target is a k3s cluster of ordinary x86 mini PCs; the arm64 image only gets a short test. Build it yourself for now; published ones start with version 0.2.0.
 
 ## Quick start
 
-You need Rust (`Cargo.toml` asks for 1.88 or later) and a C compiler. Binnacle must be able to reach the internet on port 53, over UDP and TCP.
+You need Rust 1.89 or later and a C compiler. Binnacle must be able to reach the internet on port 53, over UDP and TCP.
 
 ```sh
 cargo build --release
@@ -46,18 +48,59 @@ curl http://127.0.0.1:8080/metrics
 
 **Does every name give SERVFAIL?** Some routers and internet providers intercept DNS and answer in place of the real servers. Those answers fail validation, and `dig` shows `EDE: 6 (DNSSEC Bogus)`. A wrong system clock breaks validation too.
 
-### In a container
+### Block ads
+
+Name a list, and a directory to keep a copy of it:
 
 ```sh
-docker build -t binnacle-dns .
+mkdir -p state
+BINNACLE_DNS_LISTEN=127.0.0.1:5300 ./target/release/binnacle-dns \
+  --state-dir ./state \
+  --blocklist https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts \
+  --allow www.googleadservices.com
+```
+
+Wait for the log to say `a blocklist was updated`, then ask:
+
+```sh
+dig @127.0.0.1 -p 5300 ad.doubleclick.net          # listed: 0.0.0.0, with "EDE: 15 (Blocked)"
+dig @127.0.0.1 -p 5300 www.googleadservices.com    # listed but allowed: a real address
+```
+
+[Blocking](#blocking) explains the rules.
+
+### In a container
+
+Build the image, then start it with a blocklist, a query log and a volume to keep both:
+
+```sh
+docker build -f Containerfile -t binnacle-dns .     # or: podman build -t binnacle-dns .
 docker run -d --name binnacle \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 192.168.1.10:53:1053/udp -p 192.168.1.10:53:1053/tcp \
   -p 127.0.0.1:8080:8080 \
-  binnacle-dns
+  -v binnacle-state:/state \
+  binnacle-dns \
+  --state-dir /state \
+  --blocklist https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts \
+  --query-log
 ```
 
-Replace `192.168.1.10` with the address of your machine. Inside the container Binnacle listens on port 1053, runs as a normal user and needs no capabilities. Flags go after the image name. There is no Helm chart yet.
+Replace `192.168.1.10` with the address of your machine. Flags for Binnacle go after the image name. Leave out `--query-log` if you do not want a [record of who looks up what](#logs-and-privacy). Without any of the last three flags, the container only resolves names and stores nothing.
+
+- Inside the container, Binnacle listens on port 1053, runs as user 65532 and needs no capabilities.
+- If you mount a directory of your own instead of a named volume, that user must be able to write to it: `sudo chown 65532 DIRECTORY`.
+- The image is based on Red Hat's Universal Base Image 9. On amd64 it needs a processor with the x86-64-v2 instructions, which some very old or small ones lack.
+
+To read the query log, copy it out while the container is stopped:
+
+```sh
+docker stop binnacle
+docker cp binnacle:/state/query-log.sqlite3 .
+docker start binnacle
+```
+
+There is no Helm chart yet.
 
 ## Settings
 
@@ -65,13 +108,41 @@ Replace `192.168.1.10` with the address of your machine. Inside the container Bi
 | --- | --- | --- |
 | `BINNACLE_DNS_LISTEN` | Comma-separated `ip:port` list for DNS, on UDP and TCP | `0.0.0.0:53`; the image sets `0.0.0.0:1053` |
 | `BINNACLE_HTTP_LISTEN` | `ip:port` for metrics and health | `127.0.0.1:8080`; the image sets `0.0.0.0:8080` |
+| `BINNACLE_BLOCKLISTS` | Blocklists, separated by spaces or commas; added to those from `--blocklist` | none |
+| `BINNACLE_ALLOW` | Names never to block, likewise; added to those from `--allow` | none |
+| `BINNACLE_STATE_DIR` | Directory for copies of blocklists, and for the query log if it is on; `--state-dir` wins | none: nothing is stored |
+| `BINNACLE_QUERY_LOG` | `true` keeps a log of all queries, like `--query-log`. Needs a state directory. | `false` |
+| `BINNACLE_INSTANCE_NAME` | Name of this instance in the query log; `--instance-name` wins | the host name |
+| `BINNACLE_SERVE_STALE` | For how many seconds after it expires an answer may still be used if name servers fail; `0` never does. `--serve-stale` wins. | `86400`, one day |
+| `BINNACLE_PREFETCH` | `true` looks up a name again when it is asked for shortly before its answer expires, like `--prefetch` | `false` |
 | `RUST_LOG` | What to log, to stderr | `info` |
 
-The one flag for normal use is `--allow-client NET`. `binnacle-dns --help` lists the rest, which are for testing against private name servers. Every flag, limit and metric is in [docs/reference.md](docs/reference.md).
+The flags for normal use are `--allow-client` (see [Exposing it safely](#exposing-it-safely)) `--serve-stale` and `--prefetch` (see [the cache](docs/reference.md#cache)), and those for [blocking](#blocking) and the [query log](#logs-and-privacy). `binnacle-dns --help` lists them all. The ones it calls "for testing" are not for home use. Every flag, limit and metric is in [docs/reference.md](docs/reference.md).
 
 The default DNS address is IPv4 only. For IPv6, list an IPv6 address as well, such as `192.168.1.10:53,[fd00::10]:53`.
 
 **If the machine has several addresses, list each one** instead of using `0.0.0.0`. With `0.0.0.0`, a UDP answer can leave from a different address than the one that was asked, and clients ignore such answers. This affects routers in particular. A pod or container usually has one address, so `0.0.0.0` is fine there.
+
+## Blocking
+
+There is no built-in list. Each `--blocklist URL` adds one, and every list is downloaded again once a day.
+
+- **What a listed name covers depends on the kind of list.** A hosts file (`0.0.0.0 ads.example.com`) blocks exactly the names in it. A plain list of domains (`ads.example.com`) blocks each name and everything under it. Binnacle tells them apart by their content. To choose yourself, write `hosts=URL` or `domains=URL`.
+- **An allowed name is never blocked.** `--allow example.com` covers only that name. `--allow '*.example.com'` covers it and everything under it.
+- **A blocked name gets the answer `0.0.0.0` or `::`,** and no records for other types. With `--block-response nxdomain` it does not exist at all. Only questions about DNSSEC keys (DS and DNSKEY) get the real answer. Devices may keep the answer for 2 seconds, so an exception works at once after the restart that adds it.
+- **The state directory** (`--state-dir`) keeps the last good copy of each list. With it, Binnacle blocks from the first query after a restart, even without a network. Without it, nothing is blocked after a start until the lists are downloaded. The log says so.
+- **If a download fails,** the last good copy stays in use and Binnacle tries again.
+- **Logs and metrics show a short label, not the URL of a list,** because a URL can contain a secret. The label is the server and a hash, such as `https://raw.githubusercontent.com#cd5109f9`.
+- **Lists from your own network** need `--allow-blocklist-net 192.168.1.0/24`, and `--allow-http-blocklists` if the server has no HTTPS.
+
+Known limits:
+
+- **You trust the authors of your lists.** They decide what is blocked. A list of domains that contains `co.uk` blocks every name under it. Only single words, such as `com` or `*.com`, are skipped. The same goes for `github.io` and other names below which many people have sites.
+- **A list that shrinks by more than half is refused,** because that usually means a broken download. If the server sends the smaller list on three refreshes in a row, it is accepted. To accept it at once, restart with `--blocklist-min-percent 0`.
+- **Aliases are not followed.** If a name that is not listed points to one that is, it is not blocked.
+- **Changes need a restart.** There is no configuration file yet.
+
+[docs/reference.md](docs/reference.md#blocking) has the details.
 
 ## Exposing it safely
 
@@ -103,7 +174,30 @@ This listener has no authentication, and the client list does not apply to it. I
 
 ### Logs and privacy
 
-By default, Binnacle does not log who asks or what they ask for. Debug logging does both: `RUST_LOG=debug` and `RUST_LOG=info,binnacle_dns=debug` write names that are looked up and some client addresses. So can naming a Hickory library, as in `hickory_resolver=warn`, but a general level such as `debug` leaves those libraries silent.
+By default, Binnacle does not record who asks or what they ask for. These options do:
+
+| Option | Where it goes |
+| --- | --- |
+| `--query-log` | `query-log.sqlite3` in the state directory. It needs `--state-dir`. |
+| `--query-events` | One line of JSON per query on stdout, which container platforms usually store |
+| `RUST_LOG=debug`, or `binnacle_dns=debug` in it | Names and some client addresses in the messages on stderr. For finding faults only. |
+
+**The query log shows which device looked up what, and when.** Think about who in your home should know that it is on. It is an SQLite file that is not encrypted, and only the user that runs Binnacle and administrators can read it.
+
+- **It holds full client addresses.** `--anonymise-clients` shortens them to their network, in the log and in the JSON events. It does not change what is already stored.
+- **It keeps 30 days,** and at most 1 GiB. `--query-log-days` and `--query-log-max-mib` change that.
+- **To turn it off,** restart without `--query-log`. The file stays, and nothing deletes old queries from it any more. Delete it yourself.
+
+To see the latest queries, with the `sqlite3` tool:
+
+```sh
+sqlite3 -readonly state/query-log.sqlite3 \
+  "SELECT time, client, name, outcome FROM query_log ORDER BY id DESC LIMIT 20"
+```
+
+DNS never waits for the log. If the disk is full or too slow, queries go missing from the log, not from the network. [docs/reference.md](docs/reference.md#query-log) has the columns and the details.
+
+Hickory's own messages contain names too. They stay silent under a general level such as `debug`, unless you name a library, as in `hickory_resolver=warn`.
 
 Resolving names shows them to others. Name servers on the internet see the names you ask them for, unencrypted. Binnacle sends servers near the root only the part of the name they need.
 
@@ -111,7 +205,7 @@ There is no handling of local names yet. Names such as `nas.lan` are looked up o
 
 ### Memory
 
-The cache has a budget of 32 MiB. The budget rests on an estimate, so allow about 55 MB for the cache if somebody fills it with hostile data. The rest of the process comes on top.
+The cache has a budget of 32 MiB. The budget rests on an estimate, so allow about 55 MB for the cache if somebody fills it with hostile data. Blocklists take about 28 MB for a million names, and more while a list is being refreshed. The rest of the process comes on top.
 
 ## DNSSEC
 
@@ -124,26 +218,26 @@ Known limits:
 - DNAME records, which redirect a whole subtree, are not supported. Names that depend on one can fail.
 - A name nested under more than 10 signed zones fails. Real names have at most about seven.
 - Signatures made only with Ed448 are not checked. Such a zone counts as unsigned.
-- When name servers cannot be reached, expired answers are not used in their place ("serve stale"). The code exists but is off.
+- When name servers fail or are slow, answers that expired up to a day ago are used in their place ("serve stale"). They are marked as stale and not as validated. So somebody who can block a domain's name servers can keep an old answer in use for that day. `--serve-stale 0` turns this off. An answer that fails validation is never replaced by an old one. [More](docs/reference.md#expired-answers)
 - Name servers on private addresses are never asked, so an internal zone served by another machine at home does not resolve.
 
 ## Roadmap
 
-Only milestone 1 exists. Everything below it is a plan and may change.
+Milestones 1 and 2 exist. Everything below them is a plan and may change.
 
 | | Milestone | State |
 | --- | --- | --- |
 | 1 | **Resolver core:** recursion, DNSSEC, cache, metrics | done |
-| 2 | **Blocking and query log:** blocklists, allowlist, a log of queries | not built |
+| 2 | **Blocking and query log:** blocklists, allowlist, a log of queries | works, being reviewed |
 | 3 | **Caching and performance:** tuned defaults and an enforced speed target | not built |
 | 4 | **Local zone and deployment:** a configuration file kept in Git ("seed file"), local names, Helm chart for k3s | not built |
 | 5 | **Encrypted transport:** DNS over HTTPS for clients, and forwarding to other resolvers over it | not built |
 | 6 | **Web interface:** query log, allowing a blocked name, local records | not built |
 | 7 | **MCP server:** lets AI agents read statistics and make limited, attributed changes | not built |
 | 8 | **Log export:** events to Graylog and other collectors | not built |
-| 9 | **Release:** install guide, published images and chart | not built |
+| 9 | **Release:** install guide, published chart | not built |
 
-Milestone 4 is planned to be the first with blocking, local names and a k3s install together.
+Milestone 4 is planned to be the first with local names and a k3s install.
 
 [docs/decisions.md](docs/decisions.md) has the choices made so far.
 
@@ -162,7 +256,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Binnacle is a personal homelab project with one maintainer. It is built with AI coding agents, under the maintainer's review. Issues and pull requests are both welcome, and are reviewed as time allows.
+Binnacle is a personal homelab project with one maintainer. It is built with AI coding agents, under the maintainer's review. Issues and pull requests are both welcome, and are reviewed as time allows. [CONTRIBUTING.md](CONTRIBUTING.md) says how.
 
 To report a security problem, see [SECURITY.md](SECURITY.md). Please do not open a public issue for it.
 

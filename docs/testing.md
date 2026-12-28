@@ -18,12 +18,13 @@ BINNACLE_TEST_SUBJECT=unbound cargo test --test hermetic
 
 | Workflow | What it does | When |
 | --- | --- | --- |
-| `ci.yml` | Lints, runs the tests, builds the image for amd64 and arm64, and checks the answers of the running container with `dig` | every push |
-| `supply-chain.yml` | `cargo deny`: known vulnerabilities, licences, banned crates, sources | every push, and daily on the default branch |
-| `live.yml` | Compares the container with Unbound on real names | relevant pushes to the development and default branches, and daily on the default branch |
+| `ci.yml` | Lints, runs the tests, compiles with the oldest supported Rust, checks that a build with Docker or Podman sees only the files it needs, builds the image for amd64 and arm64, and checks the running container: its answers with `dig`, blocking and the query log against a local list server, and one real blocklist | every push to `main` and the development branch, and every pull request |
+| `supply-chain.yml` | `cargo deny`: known vulnerabilities, licences, banned crates, sources | as above, and daily on `main` |
+| `live.yml` | Compares the container with Unbound on real names | relevant pushes to `main` and the development branch, daily on `main`, and by hand. Never for pull requests |
 | `runner-dns.yml` | Measures how many DNS queries a hosted runner can send | by hand |
+| `release.yml` | Publishes a tag, release notes and the image | when a merge into `main` brings a new version. For a pull request to `main` it only says what would happen, and how to merge it. It warns if a milestone was squashed or rebased, but still releases it |
 
-The arm64 image is only started, not tested further.
+The arm64 image is tested less. It runs in an emulator, which only shows that it starts and can write a query log.
 
 ## The comparison with Unbound
 

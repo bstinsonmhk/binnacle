@@ -9,6 +9,26 @@ What the binary accepts, limits and reports today. For how to use it, start with
 | Flag | Meaning |
 | --- | --- |
 | `--allow-client NET` | Answer clients in this network, or at this one address. Repeatable. Replaces the default list. |
+| `--state-dir DIR` | Keep the last good copy of each blocklist here, and the [query log](#query-log) if it is on. Created if missing. Default: none, so lists are in memory only. |
+| `--blocklist [FORMAT=]URL` | Block the names in this list. Repeatable. See [Blocking](#blocking). |
+| `--allow NAME` | Never block this name. Repeatable. `*.example.com` stands for `example.com` and everything under it. |
+| `--block-response FORM` | `null` (default) or `nxdomain` |
+| `--block-ttl SECONDS` | How long clients may keep the answer for a blocked name. Default: 2 |
+| `--blocklist-refresh TIME` | Time between downloads, such as `90s`, `30m`, `24h` or `7d`. Default: `24h` |
+| `--blocklist-timeout TIME` | Longest time for one download, without waiting for other lists. Default: `5m` |
+| `--blocklist-max-bytes N` | Largest list to accept. Default: 67,108,864 (64 MiB) |
+| `--blocklist-max-names N` | Most names to accept in one list. Default: 2,000,000 |
+| `--blocklist-min-percent N` | Refuse a new version with less than this share of the names in use, until it has come three times in a row. 0 accepts any. Default: 50 |
+| `--allow-http-blocklists` | Permit lists from `http://`. Whoever can change the traffic on the way then decides what is blocked. |
+| `--allow-blocklist-net NET` | Permit list servers in this network although it is not public. Repeatable. |
+| `--instance-name NAME` | What to call this instance in the query log and in events. Default: the host name. |
+| `--query-log` | Keep a log of all queries in the state directory. Off by default. Without a state directory, the server does not start. |
+| `--query-log-days N` | Delete queries from the log after N days. Default 30, at most 65,535. |
+| `--query-log-max-mib N` | Largest size of the log on disk. Default 1024, at least 16. |
+| `--query-events` | Print one JSON object per query on stdout. Off by default. |
+| `--anonymise-clients` | Shorten client addresses in the log and in events to their network: `/24` for IPv4, `/48` for IPv6 |
+| `--serve-stale SECONDS` | How long after it expires an answer may still be used if there is no fresh one. 0 never does. Default: 86400, one day. See [Expired answers](#expired-answers). |
+| `--prefetch` | Look up a name again when it is asked for shortly before its answer expires. Off by default. See [Refreshing early](#refreshing-early). |
 | `--root-hints FILE` | Testing: zone file with the addresses of the root servers to start from |
 | `--trust-anchor FILE` | Testing: DNSKEY records to trust instead of the built-in root keys |
 | `--upstream-port PORT` | Testing: port of every authoritative server. Needs both flags above. |
@@ -20,9 +40,67 @@ A hidden flag, `--worker-threads N`, exists for benchmarks.
 
 Clients allowed by default: `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `::1/128`, `fc00::/7` and `fe80::/10`.
 
+Seven environment variables do the same as flags. `BINNACLE_BLOCKLISTS` and `BINNACLE_ALLOW` hold any number of entries, separated by spaces or commas, and add to those of the flags. (Write a comma inside a URL as `%2C`.) `BINNACLE_STATE_DIR`, `BINNACLE_INSTANCE_NAME` and `BINNACLE_SERVE_STALE` count only if their flag is not given. `BINNACLE_QUERY_LOG` and `BINNACLE_PREFETCH` are `true` or `false`, and `--query-log` and `--prefetch` win.
+
 A misspelled environment variable is ignored without a message. The log shows at startup which addresses are in use.
 
 Exit codes: 0 after SIGTERM or Ctrl-C, 1 if it cannot start or keep running, 2 for a wrong flag or variable.
+
+## Blocking
+
+Nothing is blocked unless you name a list:
+
+```sh
+binnacle-dns --state-dir /var/lib/binnacle \
+  --blocklist https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts \
+  --allow s.example.com --allow '*.example.org'
+```
+
+**What a listed name stands for** depends on the format of the list:
+
+| Format | A line | Blocks | Choose it with |
+| --- | --- | --- | --- |
+| Hosts file | `0.0.0.0 ads.example.com` | that name only | `hosts=URL` |
+| List of domains | `ads.example.com` or `*.ads.example.com` | that name and everything under it | `domains=URL` |
+
+Without a prefix, the kind of most lines decides. Lines that make no sense are skipped and counted. So are single words such as `com` or `*.com`, hosts entries with a real address, and rules in the syntax of browser ad blockers (`||ads.example.com^`).
+
+**This does not protect against a careless or hostile list.** Only single words are skipped. Binnacle does not know which longer names are shared by many owners, so a list of domains with `co.uk` or `github.io` in it blocks everything below them.
+
+**An allow always wins**, whatever the lists say. It is exact unless it begins with `*.`.
+
+**The answer for a blocked name** is `0.0.0.0` for A, `::` for AAAA and "no such record" for other types, or NXDOMAIN for all if you choose that. Careful with NXDOMAIN if another resolver or forwarder asks Binnacle: it may take it to mean that nothing exists below the name either (RFC 8020). If a hosts file lists `example.com`, `www.example.com` can then fail too. It carries the extended error 15 (Blocked). It is never marked as validated (AD) or authoritative (AA), and the CD bit makes no difference.
+
+**DS and DNSKEY queries are not blocked,** whatever the list and its format. They get the real answer, because a device or forwarder that validates DNSSEC itself needs the keys of `example.com` to check `www.example.com`, even if a hosts file lists `example.com` alone. Metrics, the query log and events treat them like queries for a name on no list. So such a query can still reach the name servers of a blocked domain.
+
+A device or forwarder that validates DNSSEC itself rejects these answers if the zone is signed. The name stays blocked.
+
+**Downloads:**
+
+- Lists are fetched at the start and then on schedule, varied by up to a tenth. All of them are asked at once, but only two at a time are taken into memory. The rest wait, and that does not count towards `--blocklist-timeout`.
+- A server has 30 seconds to respond and 30 more to begin with the list. From then on, at least 160 KiB have to arrive every 10 seconds until the list is complete. Otherwise the download has failed.
+- If a download fails, the last good copy stays in use, and the next attempt follows after 10 seconds, then 20, up to an hour. If the content is refused (too large, too small, no names), the next attempt is at the usual time.
+- With a state directory, the copy survives a restart and is loaded before the first query is answered. Without one, or before the first download, the log warns that the names of the list are not blocked.
+- **A version with less than half the names is refused at first.** It is accepted when the server has sent it on three refreshes in a row, or versions that similar to each other. Failed downloads in between do not matter. A restart starts the count again. To accept it at once, restart with `--blocklist-min-percent 0`, or stop Binnacle, delete the saved copy and start it again. The first line of each saved copy has the URL.
+- **A version with more than twice the names is accepted,** with a warning in the log and in `binnacle_blocklist_doublings_total`. It may be an attack on the list's server. If names are blocked that should not be, allow them or remove the list.
+- Reading a list may take 30 seconds, on top of `--blocklist-timeout`. Otherwise it is refused.
+- If a copy cannot be saved, the list is in use all the same, and the next refresh downloads it in full and tries again.
+- List servers are looked up with Binnacle's own resolver, past the blocklists. Their certificates are checked against Mozilla's list, which is built in.
+- Private and other special addresses are refused unless `--allow-blocklist-net` names them. Redirects from a public server to a private one, and from `https` to `http`, are never followed. At most five redirects are. "Private" goes by the address alone: a device in your network with a global IPv6 address counts as public, and so does your own address on the internet. A list server can redirect Binnacle to those, but it does not see the answer, and only a list of names can come of it.
+
+**The label of a list** stands for its URL in logs, metrics, the query log and events, because a URL can contain a token. It is the server and the first 8 digits of a SHA-256 hash of the rest, such as `https://raw.githubusercontent.com#cd5109f9`. At the start, the log says which label belongs to the first list, the second and so on. To compute one:
+
+```sh
+printf %s '/StevenBlack/hosts/master/hosts' | sha256sum | cut -c1-8
+```
+
+Include the query (`?...`) if there is one.
+
+**The label does not keep a short secret.** Whoever sees it and knows what such URLs look like can try every short token until the hash fits. A token in a URL has to be long and random. The server's name is not hidden at all. The full URL is in the saved copies, which only the user that runs Binnacle can read, and in the flags, which anyone who can list processes sees.
+
+The saved copies are in `blocklists` below the state directory. A file for a list that you no longer use stays there and can be deleted.
+
+**Memory:** a name takes its own length plus about 8 bytes, and nothing is shared between lists. Real lists come to about 28 bytes a name, so a million names take about 28 MB. During a refresh, the old names, the new names and the downloaded text are in memory together.
 
 ## Limits
 
@@ -58,7 +136,100 @@ Clients that ask the same question at the same time share one lookup. It counts 
 
 Otherwise answers are kept for as long as their TTL says. Remembered failures have 2 MiB of their own. Hickory's internal caches come on top. They are limited by number of entries, not by bytes.
 
-Using expired answers and refreshing answers early are implemented but switched off.
+### Expired answers
+
+If name servers cannot be reached, an answer that has expired is often better than none. So Binnacle keeps answers for a day after they expire (`--serve-stale`), and works like this:
+
+- **A fresh lookup always comes first.** The old answer is used only if the lookup fails or takes more than 1.8 seconds. A slow lookup goes on, and its result is used from then on.
+- After a failure, the old answer is given at once, until the next attempt 5 to 30 seconds later.
+- The old answer has a TTL of at most 30 seconds. It is not marked as validated (no AD bit), and clients that use EDNS are told that it is stale (extended error 3).
+- **It never replaces an answer that fails validation.** That is SERVFAIL, and the old answer is dropped.
+
+What to know about it:
+
+- **It can keep an old answer in use.** Somebody who can block a domain's name servers can stretch an answer up to the limit, although its owner has changed it. A lower limit shortens that, and 0 turns it off.
+- It does not help if only the DNSSEC keys of a domain cannot be fetched. Nothing can be validated then, so the answer is SERVFAIL.
+- Only names that were asked for before can be answered. Old answers are in memory, so a restart loses them, and a full cache can drop them sooner.
+
+### Refreshing early
+
+With `--prefetch`, a name that is asked for in the last tenth of its answer's life is looked up again in the background, so that the next client does not wait. It applies to answers that were good for at least 60 seconds. It is skipped after a recent failure and while 64 lookups are in progress. It costs more queries to name servers.
+
+## Query log
+
+With `--query-log`, every query is stored in `query-log.sqlite3` in the state directory. Read it with any SQLite tool, also while the server runs:
+
+```sh
+sqlite3 -readonly query-log.sqlite3 \
+  "SELECT time, client, name, outcome FROM query_log ORDER BY id DESC LIMIT 20"
+```
+
+**Use the view `query_log`.** The tables behind it may change.
+
+| Column | Content |
+| --- | --- |
+| `id` | Sorts by time of arrival. Only unique within this file. |
+| `event_id`, `instance` | The id is unique among all instances, and the same as `event.id` in the JSON events |
+| `time` | Arrival, in UTC, to the millisecond |
+| `client`, `protocol` | Address; `udp` or `tcp` |
+| `name`, `type` | What was asked. Odd bytes in names are escaped as `\DDD`. If that makes a name longer than 255 characters, its first labels are left out and it begins with `(cut)`. No host name is that long. |
+| `rcode` | `NOERROR`, `NXDOMAIN`, `SERVFAIL`, ... |
+| `outcome` | `answered`, `blocked`, `allowed` (an allow rule matched, then answered; `cache` says from where), `cached`, `failed` |
+| `list`, `allow` | [Label](#blocking) of the first blocklist that has the name, and the allow rule that matched, or NULL. An allowed name can have both, so look at `outcome` to see what was blocked. |
+| `cache` | `hit`, `stale`, `miss`, `remembered_failure`, or NULL if the cache was not asked |
+| `dnssec` | `secure`, `insecure`, `bogus`, `unchecked` |
+| `total_ms`, `upstream_ms` | Time to answer, and the part spent resolving |
+| `failure` | Why it failed, with the words of `binnacle_query_failures_total` |
+
+Requests that are refused without a lookup are not in the log, only in `binnacle_requests_rejected_total`.
+
+**DNS never waits for the log.** Queries are written in batches, at the latest after 5 seconds. If the disk cannot keep up, up to 8,192 queries wait in memory, and those beyond that are missing from the log and counted in `binnacle_query_log_dropped_total`.
+
+**What can be lost.** A crash loses the last 5 seconds. A power failure usually loses the last half minute, but does not damage the file. The alternative is to force every batch to the disk, which is slower and wears out flash storage.
+
+**Limits.** The oldest queries are deleted once they are older than the retention, up to an hour late, or once the log is too large. The size includes SQLite's extra files, and the file does shrink if you lower the limit. The limit also holds if somebody asks faster than old queries can be deleted. New ones then go missing, and are counted in `binnacle_query_log_dropped_total`. The same happens if the log is full and another program reads it for a long time. The files can then exceed the limit by a few megabytes until that is done.
+
+**How much fits.** A query takes about 90 bytes if its name is in the log already, 240 if the name is new, and at most about 820. So 1 GiB holds at least 1.2 million queries, and usually about ten times as many. A device that asks for new names as fast as it can still pushes out everything older within minutes.
+
+**What is deleted** is overwritten in the database. The last few megabytes can remain in the `-wal` file for a while, and an SSD may keep old copies that no program can reach. Copies you made are yours to delete.
+
+**If the clock leaps** more than a day away from when the log was last used, in either direction, nothing is deleted for its age during the next 24 hours. So a machine that starts with a clock far in the future keeps its log, if the time is corrected within a day and Binnacle is not restarted meanwhile. The same delay applies after the server was off for more than a day. After that, queries dated more than a day in the future are deleted too: they were stored while the clock was wrong. The size limit always applies.
+
+| Problem | What happens |
+| --- | --- |
+| The directory cannot be written, or the disk is full | One error in the log, `binnacle_query_log_up` is 0, and it is tried again, at least every 30 seconds |
+| The file is damaged | It is renamed to `query-log.sqlite3.corrupt`, replacing an earlier one, and a new log starts. The renamed file is deleted after the retention time, or earlier if both together exceed the size limit. |
+| The file is from a newer version, or not a query log | It is left alone, and there is no log until you move it away |
+| The file is deleted while the server runs | A new one starts within about 10 seconds |
+
+The directory must be on a local file system: SQLite's write-ahead log does not work over NFS or SMB. `--anonymise-clients` applies to new queries. It does not change what is already stored. If you turn the log off, the file stays as it is until you delete it.
+
+## JSON events
+
+With `--query-events`, stdout gets one line of JSON per query. Messages about the server itself go to stderr. The field names follow the [Elastic Common Schema](https://www.elastic.co/docs/reference/ecs), version 8.11, and `binnacle` holds what it has no name for. Fields may be added, but these stay:
+
+| Field | Content |
+| --- | --- |
+| `@timestamp` | Arrival, in UTC, to the millisecond |
+| `event.id` | Unique among all instances |
+| `event.kind`, `event.category`, `event.action` | Always `event`, `["network"]`, `dns_query` |
+| `event.type` | `["protocol"]`, or `["protocol", "denied"]` if blocked |
+| `event.outcome` | `failure` if the outcome is `failed`, otherwise `success` |
+| `event.duration` | Time to answer, in nanoseconds |
+| `service.name`, `service.node.name` | `binnacle`, and the instance name |
+| `client.ip` | |
+| `network.protocol`, `network.transport` | `dns`; `udp` or `tcp` |
+| `dns.type` | Always `answer` |
+| `dns.question.name`, `dns.question.type`, `dns.question.class` | Odd bytes in names are escaped as `\DDD` |
+| `dns.response_code` | |
+| `binnacle.outcome`, `binnacle.dnssec` | As in the query log |
+| `binnacle.list`, `binnacle.allow`, `binnacle.cache`, `binnacle.failure` | As in the query log. Left out if they do not apply. |
+| `binnacle.upstream_duration` | Time spent resolving, in nanoseconds. Left out if nothing was resolved. |
+| `ecs.version` | `8.11.0` |
+
+If nobody reads stdout fast enough, events are dropped and counted. DNS does not wait.
+
+**Binnacle does not limit how much it prints.** One device can cause thousands of events a second, up to about 2 KB each. If stdout ends up in a file, as with Docker's default log driver, limit and rotate that file (`--log-opt max-size=10m --log-opt max-file=3`). Kubernetes rotates container logs by itself.
 
 ## What is not answered
 
@@ -99,9 +270,33 @@ Every DNS request that is read is counted once: in `binnacle_queries_total` if i
 | `binnacle_upstream_timeouts_total` | counter | |
 | `binnacle_upstream_refusals_total` | counter | |
 | `binnacle_upstream_servers_skipped_total` | counter | |
+| `binnacle_blocked_queries_total` | counter | `list`: the [label](#blocking) of the first list that has the name |
+| `binnacle_allowed_queries_total` | counter | |
+| `binnacle_blocklist_names`, `binnacle_blocklist_bytes` | gauge | `list` |
+| `binnacle_blocklist_rejected_entries` | gauge | `list` |
+| `binnacle_blocklist_age_seconds` | gauge | `list`. Missing if there is no copy. |
+| `binnacle_blocklist_doublings_total` | counter | `list` |
+| `binnacle_blocklist_fetches_total` | counter | `list`, `result`: `updated`, `not_modified`, `failed`, `refused` |
+| `binnacle_blocklist_last_fetch_success` | gauge | `list` |
+| `binnacle_query_log_up` | gauge | |
+| `binnacle_query_log_rows_written_total` | counter | |
+| `binnacle_query_log_dropped_total` | counter | |
+| `binnacle_query_log_write_errors_total` | counter | |
+| `binnacle_query_log_batch_duration_seconds` | histogram | |
+| `binnacle_query_log_size_bytes` | gauge | |
+| `binnacle_query_log_oldest_row_age_seconds` | gauge | |
+| `binnacle_query_log_pruned_rows_total` | counter | `reason`: `age`, `size` |
+| `binnacle_query_events_written_total` | counter | |
+| `binnacle_query_events_dropped_total` | counter | |
+| `binnacle_query_events_write_errors_total` | counter | |
 
-`/metrics` itself explains each one. Three to watch:
+A query for an allowed name has the outcome `answered` or `cached`, like any other. The query log and events call it `allowed`. The metrics of the query log and of events exist only while those are turned on.
 
+`/metrics` itself explains each one. Some to watch:
+
+- `binnacle_blocklist_names` at 0 means that a list has never been loaded, and `binnacle_blocklist_age_seconds` far above the refresh time that it cannot be refreshed.
 - `binnacle_requests_rejected_total{reason="client_not_allowed"}` grows if one of your devices is not in an allowed network.
 - `binnacle_resolutions_shed_over_share_total` grows if one client, or a forwarder, has used up its share of lookups.
+- `binnacle_cache_lookups_total{result="stale"}` grows if expired answers are in use because name servers fail or are slow. For all names at once, check the internet connection.
 - `binnacle_query_failures_total{reason="dnssec_bogus"}` grows if answers fail validation. A sudden jump for all names points to intercepted DNS.
+- `binnacle_query_log_up` is 0 if the query log does not work, for example because the disk is full.
