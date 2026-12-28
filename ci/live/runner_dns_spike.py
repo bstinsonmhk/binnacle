@@ -1,31 +1,43 @@
 #!/usr/bin/env python3
-"""Measures whether this machine can do iterative DNS resolution, and for how long.
+"""Finds out what stops a hosted runner from sending DNS queries.
 
-The live comparison needs two resolvers to talk to the root, TLD and other name
-servers over UDP and TCP port 53. Another project saw UDP on a hosted runner die
-after a few hundred lookups. This prints numbers instead of guesses.
+First run (52207965983, 2026-12-28, Azure): after about 1,300 datagrams from
+Unbound and 3,000 sent straight to the root servers at 20 per second, UDP port 53
+went silent. 90 seconds later dig still got nothing from three root servers of
+different operators, so it was neither Unbound nor this script. That run could not
+say what the limit counts. Each mode here changes one thing, on a machine of its
+own:
 
-    runner_dns_spike.py --unbound 127.0.0.1:5301
+  new-flows     Root servers, 20 per second, a new source port for each query. The
+                same as the first run, without the other phases.
+  reused-flows  The same queries at the same rate from 13 sockets. If this survives
+                where new-flows dies, the limit counts flows, not datagrams.
+  fast          new-flows at 80 per second. If it dies at the same count, the limit
+                is a total; if much earlier, a rate; if later, a time.
+  iterative     No raw queries. Unbound resolves up to 2,900 names spread over all
+                top-level domains. This is what the live comparison does.
 
-Phases:
-  1. 40 names, then 400 more, resolved iteratively and validated by Unbound.
-  2. 200 queries straight to the root servers over TCP.
-  3. 3,000 queries straight to the root servers over UDP, at 20 per second.
-  4. If UDP died: does TCP still work, and when does UDP recover?
-  5. 20 more names through Unbound.
+When queries stop being answered, a set of probes shows what still works: a new
+flow and an old one to root servers, servers that were hardly used before, TCP, UDP
+to another port, and the runner's own resolver. Then it waits for recovery.
 
-The names are the top-level domains, which are real, numerous and spread over
-many operators. The lines starting with SPIKE are the result. Exit codes: 0 the
-live suite can run here, 1 it cannot, 75 the measurement itself failed.
+    runner_dns_spike.py --mode iterative --unbound 127.0.0.1:5301
+
+The lines starting with SPIKE are the result, and the ANSWER line sums it up. Exit
+codes: 0 measured, whatever the result; 75 nothing worked from the start.
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
 import concurrent.futures
 import random
 import re
+import selectors
+import socket
 import statistics
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -39,9 +51,17 @@ import dns.rcode
 import dns.rdatatype
 import dns.zonefile
 
-BUCKET = 250
-# This many failures in a row counts as "died", not as ordinary packet loss.
-DEAD_AFTER = 25
+HERE = Path(__file__).resolve().parent
+TIMEOUT = 3.0
+# This many unanswered queries in a row, then confirmed by fresh probes.
+SUSPICIOUS = 8
+REPORT_EVERY = 500
+RECOVERY_LIMIT = 600
+
+# Reached for diagnosis only; nothing in Binnacle uses these.
+COM_SERVER = "192.5.6.30"  # a.gtld-servers.net
+PUBLIC_RESOLVERS = ("9.9.9.9", "8.8.8.8")
+NTP_SERVERS = ("162.159.200.123", "216.239.35.0")  # Cloudflare, Google
 
 
 def top_level_domains(path: Path) -> list[str]:
@@ -65,163 +85,315 @@ def root_servers(path: Path) -> list[str]:
     ]
 
 
+def question(name: str, kind: str, recurse: bool = False) -> dns.message.Message:
+    query = dns.message.make_query(name, kind, use_edns=0, payload=1232)
+    if not recurse:
+        query.flags &= ~dns.flags.RD
+    return query
+
+
+def datagrams_sent() -> int:
+    """DNS queries that left this machine over UDP, from dns-traffic.sh."""
+    line = subprocess.run(
+        [HERE / "dns-traffic.sh", "count"], check=True, capture_output=True, text=True
+    ).stdout
+    return int(line.rsplit("total=", 1)[1])
+
+
 class Sample:
-    """One query's outcome. `error` is empty if any response arrived."""
+    """One query. `ms` is None while there is no reply."""
 
-    def __init__(self, ms: float, error: str = "", rcode: str = "", answers: int = 0) -> None:
-        self.ms, self.error, self.rcode, self.answers = ms, error, rcode, answers
-
-
-def send(query, server: str, port: int, tcp: bool, timeout: float) -> Sample:
-    started = time.monotonic()
-    ask = dns.query.tcp if tcp else dns.query.udp
-    try:
-        response = ask(query, server, port=port, timeout=timeout)
-    except (dns.exception.DNSException, OSError, EOFError) as error:
-        return Sample((time.monotonic() - started) * 1000, type(error).__name__)
-    ms = (time.monotonic() - started) * 1000
-    return Sample(ms, "", dns.rcode.to_text(response.rcode()), len(response.answer))
+    def __init__(self) -> None:
+        self.sent = time.monotonic()
+        self.ms: float | None = None
+        self.done = False
 
 
 def summary(samples: list[Sample]) -> str:
-    good = sorted(s.ms for s in samples if not s.error)
-    errors = {s.error for s in samples if s.error}
+    good = sorted(s.ms for s in samples if s.ms is not None)
     text = f"answered={len(good)}/{len(samples)}"
     if good:
         text += f" median_ms={statistics.median(good):.0f} p95_ms={good[int(len(good) * 0.95)]:.0f}"
-        text += f" max_ms={good[-1]:.0f}"
-    return text + (f" errors={','.join(sorted(errors))}" if errors else "")
+    return text
 
 
-def died_at(samples: list[Sample]) -> int | None:
-    """The 1-based number of the first query in a long run of failures."""
-    streak = 0
-    for index, sample in enumerate(samples):
-        streak = streak + 1 if sample.error else 0
-        if streak == DEAD_AFTER:
-            return index - DEAD_AFTER + 2
-    return None
+# --- Probes ------------------------------------------------------------------
 
 
-def udp_counters() -> dict[str, int]:
-    """This machine's UDP datagram counts since boot (containers not included)."""
-    lines = [x.split()[1:] for x in Path("/proc/net/snmp").read_text().splitlines() if x.startswith("Udp:")]
-    return dict(zip(lines[0], map(int, lines[1])))
+def works(ask) -> bool:
+    try:
+        ask()
+        return True
+    except (dns.exception.DNSException, OSError, EOFError):
+        return False
 
 
-def through_unbound(names: list[str], address: tuple[str, int], label: str) -> list[Sample]:
-    """Resolves the SOA of each name; four at a time, like a busy test suite."""
+def ntp(server: str) -> None:
+    """A minimal SNTP request: UDP to a port other than 53."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(TIMEOUT)
+        sock.connect((server, 123))
+        sock.send(b"\x23" + bytes(47))
+        sock.recv(512)
 
-    def resolve(name: str) -> Sample:
-        query = dns.message.make_query(name, "SOA", use_edns=0, payload=1232, want_dnssec=True)
-        sample = send(query, *address, tcp=False, timeout=15)
-        if sample.rcode == "SERVFAIL":
-            sample.error = "SERVFAIL"
+
+class OldFlow:
+    """A socket that is opened at the start and then keeps its source port."""
+
+    def __init__(self, server: str) -> None:
+        self.server = server
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.settimeout(TIMEOUT)
+        self.sock.connect((server, 53))
+        self.touched = time.monotonic()
+
+    def keep_alive(self) -> None:
+        """Sends something now and then, or a NAT would forget the flow."""
+        if time.monotonic() - self.touched > 10:
+            self.touched = time.monotonic()
+            works(lambda: self.sock.send(question("com.", "NS").to_wire()))
+
+    def ask(self) -> None:
+        query = question("com.", "NS")
+        self.sock.send(query.to_wire())
+        # Skips late replies to earlier queries.
+        deadline = time.monotonic() + TIMEOUT
+        while time.monotonic() < deadline:
+            if self.sock.recv(65_535)[:2] == query.id.to_bytes(2, "big"):
+                return
+        raise TimeoutError
+
+
+def probe(roots: list[str], old: OldFlow) -> dict[str, bool]:
+    """What works right now. Three tries each, so that one lost packet is not a no."""
+
+    def udp(server: str, name: str = "com.", kind: str = "NS", recurse: bool = False):
+        return lambda: dns.query.udp(question(name, kind, recurse), server, timeout=TIMEOUT)
+
+    def tcp(server: str):
+        return lambda: dns.query.tcp(question("com.", "NS"), server, timeout=TIMEOUT)
+
+    checks = {
+        "udp53_root_old_flow": [old.ask] * 3,
+        "udp53_root_new_flow": [udp(server) for server in roots[:3]],
+        "udp53_com_server": [udp(COM_SERVER)] * 3,
+        "udp53_public_resolver": [udp(server, recurse=True) for server in PUBLIC_RESOLVERS],
+        "tcp53_root": [tcp(server) for server in roots[:3]],
+        "udp123_ntp": [lambda s=server: ntp(s) for server in NTP_SERVERS],
+        "runner_resolver": [udp("127.0.0.53", "github.com.", "A", True)] * 2,
+    }
+    return {name: any(works(attempt) for attempt in attempts) for name, attempts in checks.items()}
+
+
+def show(results: dict[str, bool]) -> str:
+    return " ".join(f"{name}={'ok' if good else 'DEAD'}" for name, good in results.items())
+
+
+def root_is_dead(roots: list[str]) -> bool:
+    """Fresh queries to every root server; all must fail."""
+    with concurrent.futures.ThreadPoolExecutor(13) as pool:
+        asks = [lambda s=server: dns.query.udp(question("com.", "NS"), s, timeout=TIMEOUT) for server in roots]
+        return not any(pool.map(works, asks))
+
+
+# --- Load --------------------------------------------------------------------
+
+
+class Result:
+    def __init__(self, samples: list[Sample], started: float) -> None:
+        self.samples, self.started = samples, started
+        self.death: int | None = None
+
+    def look_for_death(self) -> int | None:
+        """The index of the first query in an unanswered run at the end, if any."""
+        streak, first = 0, None
+        for index in range(len(self.samples) - 1, -1, -1):
+            sample = self.samples[index]
+            if sample.ms is not None:
+                break
+            if sample.done:
+                streak, first = streak + 1, index
+        return first if streak >= SUSPICIOUS else None
+
+    def confirm_death(self) -> None:
+        """Dates it to the first long unanswered run. A few later queries may have
+        got through, for example by reusing the source port of an earlier one."""
+        streak = 0
+        for index, sample in enumerate(self.samples):
+            streak = streak + 1 if sample.done and sample.ms is None else 0
+            if streak == SUSPICIOUS:
+                self.death = index - SUSPICIOUS + 1
+                return
+
+
+def flood(
+    names: list[str], roots: list[str], old: OldFlow, rate: float, limit: int, reuse: bool, label: str
+) -> Result:
+    """DS queries to the root servers at a steady rate, until they stop answering."""
+    selector = selectors.DefaultSelector()
+    result = Result([], time.monotonic())
+    samples = result.samples
+    waiting: dict[tuple[socket.socket, bytes], Sample] = {}
+    order: collections.deque = collections.deque()
+
+    def connect(server: str) -> socket.socket:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setblocking(False)
+        sock.connect((server, 53))
+        selector.register(sock, selectors.EVENT_READ)
+        return sock
+
+    def finish(sock: socket.socket) -> None:
+        if not reuse:
+            selector.unregister(sock)
+            sock.close()
+
+    shared = [connect(server) for server in roots] if reuse else []
+
+    def step(until: float) -> None:
+        """Handles replies and timeouts until the given time."""
+        while True:
+            now = time.monotonic()
+            for event, _ in selector.select(max(0.0, until - now)):
+                sock = event.fileobj
+                try:
+                    wire = sock.recv(65_535)
+                except OSError:
+                    continue
+                if sample := waiting.pop((sock, wire[:2]), None):
+                    sample.ms, sample.done = (time.monotonic() - sample.sent) * 1000, True
+                    finish(sock)
+            now = time.monotonic()
+            while order and now - order[0][1].sent > TIMEOUT:
+                key, sample = order.popleft()
+                if not sample.done:
+                    sample.done = True
+                    waiting.pop(key, None)
+                    finish(key[0])
+            if now >= until:
+                return
+
+    for index in range(limit):
+        step(result.started + index / rate)
+        if index and index % REPORT_EVERY == 0:
+            print(f"SPIKE {label} sent={index}: {summary([s for s in samples[-REPORT_EVERY:] if s.done])}", flush=True)
+        # Every quarter of a second is often enough.
+        if index % max(1, int(rate / 4)) == 0:
+            old.keep_alive()
+            if result.look_for_death() is not None and root_is_dead(roots):
+                result.confirm_death()
+                break
+        sock = shared[index % len(roots)] if reuse else connect(roots[index % len(roots)])
+        query = question(names[index % len(names)], "DS")
+        key, sample = (sock, query.id.to_bytes(2, "big")), Sample()
+        samples.append(sample)
+        waiting[key] = sample
+        order.append((key, sample))
+        try:
+            sock.send(query.to_wire())
+        except OSError:
+            pass  # Counted as unanswered when it times out.
+    step(time.monotonic() + TIMEOUT + 0.1)
+    if result.death is None and result.look_for_death() is not None and root_is_dead(roots):
+        result.confirm_death()
+    return result
+
+
+def iterate(
+    names: list[str], roots: list[str], old: OldFlow, address: tuple[str, int], label: str
+) -> Result:
+    """Resolves names with Unbound, four at a time, until it gets no answers."""
+    result = Result([], time.monotonic())
+
+    def resolve(item: tuple[str, str]) -> Sample:
+        sample = Sample()
+        query = question(*item, recurse=True)
+        query.want_dnssec(True)
+        try:
+            response = dns.query.udp(query, address[0], port=address[1], timeout=10)
+            if response.rcode() != dns.rcode.SERVFAIL:
+                sample.ms = (time.monotonic() - sample.sent) * 1000
+        except (dns.exception.DNSException, OSError):
+            pass
+        sample.done = True
         return sample
 
-    before = udp_counters()["OutDatagrams"]
-    started = time.monotonic()
+    work = [(name, "SOA") for name in names] + [(f"nic.{name}", "A") for name in names]
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        samples = list(pool.map(resolve, names))
-    sent = udp_counters()["OutDatagrams"] - before
-    seconds = time.monotonic() - started
-    print(
-        f"SPIKE {label}: {summary(samples)} died_at={died_at(samples) or 'never'} "
-        f"seconds={seconds:.0f} udp_datagrams_sent={sent}",
-        flush=True,
-    )
-    for name, sample in zip(names, samples):
-        if sample.error:
-            print(f"  {sample.error}: {name} SOA after {sample.ms:.0f} ms")
-    return samples
+        for start in range(0, len(work), 20):
+            result.samples += pool.map(resolve, work[start : start + 20])
+            done = start + 20
+            if done % 200 == 0:
+                print(
+                    f"SPIKE {label} names={done} datagrams={datagrams_sent()}: {summary(result.samples[-200:])}",
+                    flush=True,
+                )
+            old.keep_alive()
+            if result.look_for_death() is not None and root_is_dead(roots):
+                result.confirm_death()
+                break
+    return result
 
 
-def straight_to_roots(
-    names: list[str], roots: list[str], tcp: bool, rate: float, label: str
-) -> list[Sample]:
-    """DS queries to the root servers, evenly spaced. Stops soon after dying."""
-    samples: list[Sample] = []
-    futures = []
-    no_ds = set()
-
-    def query_for(index: int):
-        query = dns.message.make_query(names[index % len(names)], "DS", use_edns=0, payload=1232)
-        query.flags &= ~dns.flags.RD
-        return query
-
-    with concurrent.futures.ThreadPoolExecutor(64) as pool:
-        start = time.monotonic()
-        for index in range(len(names)):
-            time.sleep(max(0.0, start + index / rate - time.monotonic()))
-            server = roots[index % len(roots)]
-            futures.append(pool.submit(send, query_for(index), server, 53, tcp, 3.0))
-            if len(futures) % BUCKET == 0:
-                samples = [f.result() for f in futures]
-                print(f"SPIKE {label} {len(samples) - BUCKET + 1}-{len(samples)}: {summary(samples[-BUCKET:])}", flush=True)
-                if died_at(samples) and all(s.error for s in samples[-DEAD_AFTER:]):
-                    print(f"  stopping: the last {DEAD_AFTER} queries all failed")
-                    break
-        samples = [f.result() for f in futures]
-    for name, sample in zip(names, samples):
-        if sample.rcode == "NOERROR" and not sample.answers:
-            no_ds.add(name)
-    print(f"SPIKE {label} total: {summary(samples)} died_at={died_at(samples) or 'never'}", flush=True)
-    if no_ds:
-        shown = " ".join(sorted(no_ds)[:40])
-        print(f"  unsigned TLDs (no DS), candidates for the name table: {shown}")
-    return samples
-
-
-def wait_for_recovery(root: str, limit: int = 300) -> str:
+def wait_for_recovery(roots: list[str], old: OldFlow, label: str) -> str:
+    """Probes gently until a new flow works again."""
     started = time.monotonic()
-    while (waited := time.monotonic() - started) < limit:
-        query = dns.message.make_query("com.", "NS")
-        query.flags &= ~dns.flags.RD
-        if not send(query, root, 53, tcp=False, timeout=3).error:
-            return f"after {waited:.0f} s"
+    while (waited := time.monotonic() - started) < RECOVERY_LIMIT:
+        if works(lambda: dns.query.udp(question("com.", "NS"), roots[int(waited) % 13], timeout=TIMEOUT)):
+            print(f"SPIKE {label} after recovery: {show(probe(roots, old))}")
+            return f"{waited:.0f}s"
+        old.keep_alive()
         time.sleep(10)
-    return f"not within {limit} s"
+    print(f"SPIKE {label} still dead: {show(probe(roots, old))}")
+    return f"not_within_{RECOVERY_LIMIT}s"
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--unbound", required=True, metavar="ADDRESS:PORT")
+    parser.add_argument("--mode", required=True, choices=["new-flows", "reused-flows", "fast", "iterative"])
+    parser.add_argument("--unbound", metavar="ADDRESS:PORT", help="needed for iterative")
+    parser.add_argument("--limit", type=int, default=8000, help="raw queries to send at most")
     parser.add_argument("--tlds", type=Path, default=Path("/usr/share/publicsuffix/public_suffix_list.dat"))
     parser.add_argument("--hints", type=Path, default=Path("/usr/share/dns/root.hints"))
-    parser.add_argument("--udp-queries", type=int, default=3000)
     args = parser.parse_args()
-    host, port = args.unbound.rsplit(":", 1)
-    unbound = (host, int(port))
+    mode = args.mode
     names, roots = top_level_domains(args.tlds), root_servers(args.hints)
-    if len(names) < 500 or len(roots) != 13:
-        print(f"SPIKE ANSWER: unknown; {len(names)} TLDs and {len(roots)} root servers were read")
-        return 75
     random.Random(38696).shuffle(names)
-    print(f"{len(names)} top-level domains, {len(roots)} root servers")
 
-    few = through_unbound(names[:40], unbound, "iterative first-40")
-    many = through_unbound(names[40:440], unbound, "iterative next-400")
-    tcp = straight_to_roots(names[:200], roots, True, 10, "tcp")
-    cycle = (names * (args.udp_queries // len(names) + 1))[: args.udp_queries]
-    udp = straight_to_roots(cycle, roots, False, 20, "udp")
-    death = died_at(udp)
-    if death:
-        after = straight_to_roots(names[200:220], roots, True, 10, "tcp-after-udp-died")
-        print(f"SPIKE recovery: tcp_still_works={not all(s.error for s in after)} udp_recovers={wait_for_recovery(roots[0])}")
-    last = through_unbound(names[440:460], unbound, "iterative last-20")
+    old = OldFlow(roots[1])
+    before = probe(roots, old)
+    print(f"SPIKE {mode} before: {show(before)}", flush=True)
+    if len(names) < 500 or len(roots) != 13 or not before["udp53_root_new_flow"]:
+        print(f"SPIKE ANSWER mode={mode} result=unknown: no DNS from the start, or no names to ask for")
+        return 75
 
-    def share(samples: list[Sample]) -> float:
-        return sum(not s.error for s in samples) / len(samples)
+    first = datagrams_sent()
+    if mode == "iterative":
+        host, port = args.unbound.rsplit(":", 1)
+        result = iterate(names, roots, old, (host, int(port)), mode)
+    else:
+        rate = 80 if mode == "fast" else 20
+        result = flood(names, roots, old, rate, args.limit, mode == "reused-flows", mode)
+    seconds = time.monotonic() - result.started
+    sent = datagrams_sent() - first
 
-    # The suite needs about 100 names at a time on one machine.
-    usable = share(few) >= 0.9 and share(many) >= 0.9 and share(tcp) >= 0.9
-    print()
-    print(
-        f"SPIKE ANSWER: iterative_resolution={'yes' if usable else 'NO'} "
-        f"iterative_440={share(few + many):.0%} tcp53={share(tcp):.0%} udp53={share(udp):.0%} "
-        f"udp_sent={len(udp)} udp_died_at={death or 'never'} iterative_at_end={share(last):.0%}"
-    )
-    return 0 if usable else 1
+    unit = "names" if mode == "iterative" else "queries"
+    good = result.samples[: result.death] if result.death is not None else result.samples
+    answer = f"SPIKE ANSWER mode={mode} "
+    if result.death is None:
+        answer += f"result=no-limit-seen {unit}={len(result.samples)} datagrams={sent} seconds={seconds:.0f}"
+    else:
+        after = probe(roots, old)
+        print(f"SPIKE {mode} after: {show(after)}", flush=True)
+        at = result.samples[result.death].sent - result.started
+        recovery = wait_for_recovery(roots, old, mode)
+        # Datagrams include what was sent in vain before the silence was noticed.
+        answer += (
+            f"result=CUT-OFF after_{unit}={result.death} after_seconds={at:.0f} "
+            f"datagrams_at_most={sent} recovery={recovery}"
+        )
+    print(f"{answer} before_that: {summary(good)}")
+    return 0
 
 
 if __name__ == "__main__":
