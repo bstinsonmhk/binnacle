@@ -5,11 +5,12 @@
 # Usage: blocking.sh IMAGE DNS_ADDRESS DNS_PORT HTTP_ADDRESS:PORT
 #
 # The list comes from a web server on this machine. The container has a read-only
-# root, an unprivileged user and one volume. Three runs:
+# root, an unprivileged user and one volume, whose files belong to that user. Runs:
 #   1. blocks, allows and logs, and a list server on a public address cannot
 #      redirect it to a private one
 #   2. a volume without space: DNS works, and the lost log rows are counted
 #   3. the first volume with the list server gone: the saved copy blocks at once
+#   4. the same volume mounted read-only: that still works, and there is no log
 #
 # Exit codes: 0 pass, 1 failure, 75 the runner cannot reach the DNS.
 set -euo pipefail
@@ -27,7 +28,11 @@ volume=binnacle-blocking
 work=$(mktemp -d)
 failed=0
 
-# The flags and metrics this relies on. tests/hermetic/interface.rs has the same.
+# The directory that the image prepares for its state. tests/hermetic/interface.rs
+# has the same flags and metrics.
+state=/state
+# What turns the query log on, besides a state directory. Nothing at present.
+log_flags=()
 dropped_metric=binnacle_query_log_dropped_total
 
 cleanup() {
@@ -89,14 +94,11 @@ stop() {
     [ "$code" = 0 ] || bad "exit code $code after SIGTERM, expected 0"
 }
 
-# The image has to say where its state goes, so that people can mount a volume.
-state=$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$image" |
-    sed -n 's/^BINNACLE_STATE_DIR=//p')
-if [ -z "$state" ]; then
-    bad "the image does not set BINNACLE_STATE_DIR, so there is no volume to mount"
-    exit 1
+# Storing who looks up what is for whoever runs the image to decide.
+if docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$image" |
+    grep '^BINNACLE_STATE_DIR='; then
+    bad "the image turns the query log on by itself"
 fi
-echo "state directory of the image: $state"
 
 "$here/../live/preflight.sh"
 
@@ -131,10 +133,10 @@ flags=(--allow-http-blocklists "--allow-blocklist-net=$gateway/32"
     "--blocklist=http://$gateway:$web_port/ads.txt"
     "--blocklist=http://$public:$public_port/public.txt"
     "--blocklist=http://$public:$public_port/to-private"
-    --allow=dns.google)
+    --allow=dns.google "--state-dir=$state" "${log_flags[@]}")
 
 echo "== a listed name is blocked, an allowed one is not"
-# A named volume starts as a copy of the image's directory, with its owner.
+# A named volume starts as a copy of the image's directory, with its ownership.
 docker volume create "$volume" >/dev/null
 "$here/run.sh" "$name" "$image" "$address:$port" "$http" \
     --network "$network" --volume "$volume:$state" -- "${flags[@]}"
@@ -173,6 +175,7 @@ uid=$(docker image inspect --format '{{.Config.User}}' "$image" | cut -d: -f1)
 wait_for_list
 /usr/bin/python3 "$here/flood.py" "$address" "$port" 20000 ads.example.com || bad "queries went unanswered with a full disk"
 dropped=$(metric "$dropped_metric")
+[ "$(metric binnacle_query_log_up)" = 0 ] || bad "binnacle_query_log_up is not 0 with a full disk"
 if [ "${dropped:-0}" -gt 0 ]; then
     echo "ok    $dropped log rows were dropped and counted"
 else
@@ -189,6 +192,19 @@ docker rm "$name" >/dev/null
 "$here/run.sh" "$name" "$image" "$address:$port" "$http" \
     --network "$network" --volume "$volume:$state" -- "${flags[@]}"
 check "the saved copy blocks from the first query on" '^0\.0\.0\.0$' +short ads.example.com A
+stop
+
+echo "== with a read-only volume"
+docker rm "$name" >/dev/null
+"$here/run.sh" "$name" "$image" "$address:$port" "$http" \
+    --network "$network" --volume "$volume:$state:ro" -- "${flags[@]}"
+check "the saved copy blocks" '^0\.0\.0\.0$' +short ads.example.com A
+check "names resolve" '^8\.8\.8\.8$' +short dns.google A
+if [ "$(metric binnacle_query_log_up)" = 0 ]; then
+    echo "ok    the metrics say that there is no log"
+else
+    bad "binnacle_query_log_up is not 0 although the volume is read-only"
+fi
 stop
 
 echo "blocking test: $failed failed"

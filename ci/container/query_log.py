@@ -12,8 +12,8 @@ import sqlite3
 import sys
 
 # tests/hermetic/interface.rs has the same names.
-TABLE = "queries"
-NAME = "qname"
+VIEW = "query_log"
+NAME = "name"
 OUTCOME = "outcome"
 
 
@@ -27,7 +27,7 @@ def main() -> int:
         return 1
     log = sqlite3.connect(logs[0])
     log.row_factory = sqlite3.Row
-    rows = [dict(row) for row in log.execute(f"SELECT * FROM {TABLE}")]
+    rows = [dict(row) for row in log.execute(f"SELECT * FROM {VIEW} ORDER BY id")]
     missing = 0
     for name, outcome in wanted:
         found = [row for row in rows if row[NAME].rstrip(".").lower() == name]
@@ -36,7 +36,7 @@ def main() -> int:
         else:
             missing += 1
             print(f"FAIL  {name} is not in the log as {outcome}")
-        for row in found:
+        for row in found[:3]:
             print(f"      | {row}")
     return min(missing, 1)
 
