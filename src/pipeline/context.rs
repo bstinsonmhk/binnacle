@@ -2,17 +2,18 @@
 
 use std::{
     net::IpAddr,
-    time::{Duration, Instant},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime},
 };
 
 use hickory_proto::op::ResponseCode;
 
 use crate::{
-    dns::{DnssecStatus, QueryFlags, Question, Reply},
+    dns::{DnssecStatus, ExtendedError, QueryFlags, Question, Reply},
     resolve::ResolveError,
 };
 
-/// How a query arrived.
+/// How a query arrived. DNS over HTTPS joins these in milestone 5.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Transport {
     /// DNS over UDP.
@@ -34,6 +35,70 @@ pub enum Stage {
     Cache,
     /// Recursion or forwarding.
     Resolver,
+}
+
+/// Where the content of a reply came from, as the query log shows it.
+///
+/// Not the same as [`Outcome`]: a remembered failure has the outcome `Failed`
+/// and the source `Cache`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Source {
+    /// The local zone.
+    Local,
+    /// The cache.
+    Cache,
+    /// Other name servers, asked from the root down.
+    Recursion,
+    /// An upstream resolver. Nothing produces this until forwarding exists.
+    Forward,
+    /// The blocklist, or whatever else decides without knowing the real answer.
+    Policy,
+}
+
+/// What the allowlist and blocklist made of a query.
+///
+/// They arrive in milestone 2; until then every query has the default value. The
+/// allowlist and the blocklist can both match one name, and the query log shows
+/// both ("allowed, otherwise blocked by ..."), so the parts are separate.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PolicyMatch {
+    /// What was decided.
+    pub verdict: Verdict,
+    /// The single entry that decided, if it was one a person wrote. A match in a
+    /// downloaded list has only [`lists`](Self::lists).
+    pub rule: Option<Rule>,
+    /// The ids of all blocklists that hold the name, whatever the verdict.
+    pub lists: Vec<Arc<str>>,
+}
+
+/// The decision in a [`PolicyMatch`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Verdict {
+    /// Neither list knows the name.
+    #[default]
+    NoMatch,
+    /// Exempt from blocking.
+    Allowed,
+    /// Blocked.
+    Blocked,
+}
+
+/// One entry of the allowlist or blocklist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rule {
+    /// The entry's id.
+    pub id: Arc<str>,
+    /// Which layer of the configuration it is in.
+    pub origin: Origin,
+}
+
+/// The two layers of configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Origin {
+    /// The seed file.
+    Seed,
+    /// A change made while running.
+    Runtime,
 }
 
 /// How a query ended. The labels appear in metrics and later in events.
@@ -58,6 +123,9 @@ pub enum CacheLookup {
     Hit,
     /// The cache did not have the reply.
     Miss,
+    /// The cache had a reply past its TTL, and it was used because resolving
+    /// failed.
+    Stale,
 }
 
 /// A query on its way through the pipeline.
@@ -65,18 +133,25 @@ pub enum CacheLookup {
 pub struct QueryContext {
     /// The client's address. IPv4-mapped IPv6 addresses are converted to IPv4.
     pub client: IpAddr,
+    /// The address at the other end of the socket. The same as `client` until a
+    /// trusted proxy can speak for the client.
+    pub peer: IpAddr,
+    /// When the query arrived, by the wall clock. For display and sorting only;
+    /// the wall clock can jump.
+    pub received: SystemTime,
     /// How the query arrived.
     pub transport: Transport,
     /// What was asked.
     pub question: Question,
     /// The request bits that affect the answer.
     pub flags: QueryFlags,
-    /// Set by the allowlist to exempt this query from the blocklist.
-    pub allowed: bool,
+    /// What the allowlist and blocklist stages found. The allowlist sets
+    /// [`Verdict::Allowed`] here to exempt the query from blocking.
+    pub policy: PolicyMatch,
     pub(super) cache: CacheLookup,
     pub(super) upstream: Option<Duration>,
     pub(super) error: Option<ResolveError>,
-    received_at: Instant,
+    started: Instant,
 }
 
 impl QueryContext {
@@ -87,16 +162,19 @@ impl QueryContext {
         question: Question,
         flags: QueryFlags,
     ) -> Self {
+        let client = client.to_canonical();
         Self {
-            client: client.to_canonical(),
+            client,
+            peer: client,
+            received: SystemTime::now(),
             transport,
             question,
             flags,
-            allowed: false,
+            policy: PolicyMatch::default(),
             cache: CacheLookup::NotConsulted,
             upstream: None,
             error: None,
-            received_at: Instant::now(),
+            started: Instant::now(),
         }
     }
 
@@ -104,15 +182,25 @@ impl QueryContext {
     pub(super) fn finish(self, stage: Stage, outcome: Outcome, reply: &Reply) -> QueryRecord {
         QueryRecord {
             client: self.client,
+            peer: self.peer,
+            received: self.received,
             transport: self.transport,
             question: self.question,
             flags: self.flags,
             response_code: reply.response_code,
             dnssec: reply.dnssec,
+            extended_error: reply.extended_error,
             stage,
+            source: match stage {
+                Stage::LocalZone => Source::Local,
+                Stage::Allowlist | Stage::Blocklist => Source::Policy,
+                Stage::Cache => Source::Cache,
+                Stage::Resolver => Source::Recursion,
+            },
+            policy: self.policy,
             outcome,
             cache: self.cache,
-            total: self.received_at.elapsed(),
+            total: self.started.elapsed(),
             upstream: self.upstream,
             error: self.error,
         }
@@ -125,6 +213,10 @@ impl QueryContext {
 pub struct QueryRecord {
     /// The client's address.
     pub client: IpAddr,
+    /// The address at the other end of the socket.
+    pub peer: IpAddr,
+    /// When the query arrived, by the wall clock.
+    pub received: SystemTime,
     /// How the query arrived.
     pub transport: Transport,
     /// What was asked.
@@ -135,8 +227,15 @@ pub struct QueryRecord {
     pub response_code: ResponseCode,
     /// What validation concluded.
     pub dnssec: DnssecStatus,
+    /// The extended error in the reply. Set even when the client did not use
+    /// EDNS and so did not get to see it.
+    pub extended_error: Option<ExtendedError>,
     /// The stage that produced the reply.
     pub stage: Stage,
+    /// Where the content of the reply came from.
+    pub source: Source,
+    /// What the allowlist and blocklist found.
+    pub policy: PolicyMatch,
     /// How the query ended.
     pub outcome: Outcome,
     /// What the cache did.
@@ -148,4 +247,108 @@ pub struct QueryRecord {
     pub upstream: Option<Duration>,
     /// Why the query failed, if resolving is what failed.
     pub error: Option<ResolveError>,
+}
+
+impl QueryRecord {
+    /// Why the query failed, as a label that never changes its meaning: metrics
+    /// use it now, the query log and events will. `None` unless it failed.
+    ///
+    /// Finer than the extended error where an operator would act differently.
+    pub fn failure_reason(&self) -> Option<&'static str> {
+        if self.outcome != Outcome::Failed {
+            return None;
+        }
+        Some(match (&self.error, self.extended_error) {
+            (_, Some(ExtendedError::SignatureExpired)) => "dnssec_expired",
+            (_, Some(ExtendedError::SignatureNotYetValid)) => "dnssec_not_yet_valid",
+            (Some(ResolveError::Bogus), _) => "dnssec_bogus",
+            (Some(ResolveError::Timeout), _) => "timeout",
+            (Some(ResolveError::Unreachable(_)), _) => "unreachable",
+            (Some(ResolveError::Upstream(ResponseCode::Refused)), _) => "upstream_refused",
+            (Some(ResolveError::Upstream(_)), _) => "upstream_failed",
+            (Some(ResolveError::LimitExceeded(_)), _) => "limit_exceeded",
+            (Some(ResolveError::Internal(_)), _) => "internal",
+            // The resolver passed on a failure as if it were an answer.
+            (None, _) => "upstream_failed",
+        })
+    }
+}
+
+impl From<&ResolveError> for ExtendedError {
+    // No catch-all, so that whoever adds a cause has to choose its code.
+    fn from(error: &ResolveError) -> Self {
+        match error {
+            ResolveError::Bogus => Self::DnssecBogus,
+            ResolveError::Timeout | ResolveError::Unreachable(_) => Self::NoReachableAuthority,
+            ResolveError::Upstream(_) => Self::NetworkError,
+            ResolveError::LimitExceeded(_) | ResolveError::Internal(_) => Self::Other,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use hickory_proto::rr::{DNSClass, RecordType};
+
+    use super::*;
+
+    fn failed(error: ResolveError, extended_error: Option<ExtendedError>) -> QueryRecord {
+        let mut context = QueryContext::new(
+            IpAddr::V6(Ipv4Addr::new(192, 168, 1, 7).to_ipv6_mapped()),
+            Transport::Tcp,
+            Question {
+                name: "example.com.".parse().unwrap(),
+                record_type: RecordType::A,
+                class: DNSClass::IN,
+            },
+            QueryFlags::default(),
+        );
+        context.error = Some(error);
+        let reply = Reply {
+            extended_error,
+            ..Reply::empty(ResponseCode::ServFail)
+        };
+        context.finish(Stage::Resolver, Outcome::Failed, &reply)
+    }
+
+    #[test]
+    fn a_record_holds_what_the_query_log_needs() {
+        let before = SystemTime::now();
+        let record = failed(ResolveError::Timeout, None);
+        assert_eq!(record.client, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 7)));
+        assert_eq!(record.peer, record.client);
+        assert!(record.received >= before && record.received <= SystemTime::now());
+        assert_eq!(record.source, Source::Recursion);
+        assert_eq!(record.policy, PolicyMatch::default());
+    }
+
+    #[test]
+    fn failures_have_stable_reasons() {
+        for (error, extended, reason) in [
+            (ResolveError::Timeout, None, "timeout"),
+            (
+                ResolveError::Upstream(ResponseCode::Refused),
+                Some(ExtendedError::NetworkError),
+                "upstream_refused",
+            ),
+            (ResolveError::Bogus, None, "dnssec_bogus"),
+            (
+                ResolveError::Bogus,
+                Some(ExtendedError::SignatureExpired),
+                "dnssec_expired",
+            ),
+            (
+                ResolveError::LimitExceeded("loop".to_owned()),
+                None,
+                "limit_exceeded",
+            ),
+        ] {
+            assert_eq!(failed(error, extended).failure_reason(), Some(reason));
+        }
+        let mut answered = failed(ResolveError::Timeout, None);
+        answered.outcome = Outcome::Answered;
+        assert_eq!(answered.failure_reason(), None);
+    }
 }

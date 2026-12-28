@@ -20,7 +20,10 @@ use hickory_proto::op::ResponseCode;
 pub use self::{
     allowlist::Allowlist,
     blocklist::Blocklist,
-    context::{CacheLookup, Outcome, QueryContext, QueryRecord, Stage, Transport},
+    context::{
+        CacheLookup, Origin, Outcome, PolicyMatch, QueryContext, QueryRecord, Rule, Source, Stage,
+        Transport, Verdict,
+    },
     local_zone::LocalZone,
 };
 use crate::{
@@ -66,7 +69,10 @@ impl Pipeline {
     /// cannot be answered gets SERVFAIL.
     pub async fn run(&self, mut context: QueryContext) -> (Reply, QueryRecord) {
         let (stage, reply) = self.decide(&mut context).await;
-        let reply = withhold_bogus(&mut context, reply);
+        let mut reply = withhold_bogus(&mut context, reply);
+        if reply.extended_error.is_none() {
+            reply.extended_error = context.error.as_ref().map(Into::into);
+        }
         let outcome = match (stage, reply.response_code) {
             (Stage::Blocklist, _) => Outcome::Blocked,
             (Stage::Cache, ResponseCode::NoError | ResponseCode::NXDomain) => Outcome::Cached,
@@ -84,7 +90,7 @@ impl Pipeline {
         if let Some(reply) = self.allowlist.check(context) {
             return (Stage::Allowlist, reply);
         }
-        if !context.allowed
+        if context.policy.verdict != Verdict::Allowed
             && let Some(reply) = self.blocklist.check(context)
         {
             return (Stage::Blocklist, reply);
@@ -136,6 +142,7 @@ fn withhold_bogus(context: &mut QueryContext, reply: Reply) -> Reply {
         context.error = Some(ResolveError::Bogus);
         return Reply {
             dnssec: DnssecStatus::Bogus,
+            extended_error: reply.extended_error,
             ..Reply::empty(ResponseCode::ServFail)
         };
     }
@@ -150,7 +157,7 @@ mod tests {
     use hickory_proto::rr::{DNSClass, RecordType};
 
     use super::*;
-    use crate::dns::{QueryFlags, Question};
+    use crate::dns::{ExtendedError, QueryFlags, Question};
 
     /// Answers every query with the given reply.
     struct Always(Reply);
@@ -182,7 +189,7 @@ mod tests {
 
     impl Filter for AllowEverything {
         fn check(&self, context: &mut QueryContext) -> Option<Reply> {
-            context.allowed = true;
+            context.policy.verdict = Verdict::Allowed;
             None
         }
     }
@@ -280,6 +287,7 @@ mod tests {
             assert_eq!(reply.response_code, ResponseCode::ServFail);
             assert_eq!(record.outcome, Outcome::Failed);
             assert_eq!(record.error, Some(ResolveError::Bogus));
+            assert_eq!(reply.extended_error, Some(ExtendedError::DnssecBogus));
 
             let (reply, _) = pipeline.run(context(true)).await;
             assert_eq!(reply.response_code, ResponseCode::NoError);
