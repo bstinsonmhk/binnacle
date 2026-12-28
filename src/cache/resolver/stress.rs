@@ -13,24 +13,13 @@ use std::{
 use async_trait::async_trait;
 
 use super::*;
-use crate::{
-    cache::testing::{ME, bogus, client, positive, question},
-    dns::QueryFlags,
-};
+use crate::cache::testing::{ME, bogus, client, positive, question};
 
 const S: Duration = Duration::from_secs(1);
 const MS: Duration = Duration::from_millis(1);
 
 fn now() -> std::time::Instant {
     std::time::Instant::now()
-}
-
-fn request_for(name: &str) -> ResolveRequest {
-    ResolveRequest {
-        question: question(name),
-        flags: QueryFlags::default(),
-        stats: Arc::default(),
-    }
 }
 
 /// What the fake does for a question, chosen by its name and the call number.
@@ -77,8 +66,12 @@ impl Drop for Running {
 
 #[async_trait]
 impl<F: Fn(&str, usize) -> Act + Send + Sync + 'static> Resolver for Fake<F> {
-    async fn resolve(&self, request: &ResolveRequest) -> Result<Reply, ResolveError> {
-        let name = request.question.name.to_string();
+    async fn resolve(
+        &self,
+        question: &Question,
+        _: &Arc<ResolveStats>,
+    ) -> Result<Reply, ResolveError> {
+        let name = question.name.to_string();
         let call = {
             let mut names = self.seen.names.lock().unwrap();
             let entry = names.entry(name.clone()).or_default();
@@ -158,7 +151,7 @@ mod fixed {
             } else {
                 t + 270 * S + hit * 10 * MS
             };
-            let answer = resolver.answer(&request_for("a.test."), ME, at).await;
+            let answer = resolver.answer(&question("a.test."), ME, at).await;
             assert_eq!(answer.reply.unwrap().dnssec, DnssecStatus::Secure);
             tokio::time::sleep(MS).await;
         }
@@ -180,15 +173,15 @@ mod fixed {
             1 => Act::Give(3 * S, Ok(bogus(300))),
             _ => Act::Give(Duration::ZERO, Err(ResolveError::Timeout)),
         });
-        let (t, request) = (now(), request_for("a.test."));
-        resolver.answer(&request, ME, t).await.reply.unwrap();
+        let (t, question) = (now(), question("a.test."));
+        resolver.answer(&question, ME, t).await.reply.unwrap();
         resolver
-            .answer(&request, ME, t + 299 * S)
+            .answer(&question, ME, t + 299 * S)
             .await
             .reply
             .unwrap(); // starts it
         tokio::time::sleep(4 * S).await; // it lands at 302
-        let later = resolver.answer(&request, ME, t + 303 * S).await;
+        let later = resolver.answer(&question, ME, t + 303 * S).await;
         assert!(
             later.cache != CacheLookup::Stale,
             "validation failed at 302 s, yet the old data came back: {later:?}"
@@ -201,7 +194,7 @@ mod fixed {
         let (resolver, seen) = rig(CachePolicy::default(), |_, _| Act::Panic(Duration::ZERO));
         let t = now();
         for _ in 0..20 {
-            let _ = resolver.answer(&request_for("a.test."), ME, t).await;
+            let _ = resolver.answer(&question("a.test."), ME, t).await;
         }
         assert_eq!(seen.calls.load(SeqCst), 1);
     }
@@ -216,7 +209,7 @@ mod fixed {
             });
             let t = now();
             resolver
-                .answer(&request_for("a.test."), ME, t)
+                .answer(&question("a.test."), ME, t)
                 .await
                 .reply
                 .unwrap();
@@ -224,9 +217,7 @@ mod fixed {
                 .map(|_| {
                     let resolver = resolver.clone();
                     tokio::spawn(async move {
-                        resolver
-                            .answer(&request_for("a.test."), ME, t + 280 * S)
-                            .await
+                        resolver.answer(&question("a.test."), ME, t + 280 * S).await
                     })
                 })
                 .collect();
@@ -266,14 +257,14 @@ mod fixed {
         resolutions.shutdown_background();
 
         async fn main_test(resolver: CachingResolver) {
-            let hot = request_for("hot.test.");
+            let hot = question("hot.test.");
             assert!(resolver.answer(&hot, ME, now()).await.reply.is_ok());
             let begin = Instant::now();
             let computing = ["cpu1.test.", "cpu2.test."].map(|name| {
                 let resolver = resolver.clone();
                 tokio::spawn(async move {
-                    let request = request_for(name);
-                    let answer = resolver.resolve(&request, ME, now(), S / 5).await;
+                    let question = question(name);
+                    let answer = resolver.resolve(&question, ME, now(), S / 5).await;
                     (answer.reply.unwrap_err(), begin.elapsed())
                 })
             });
@@ -281,8 +272,8 @@ mod fixed {
             let other = {
                 let resolver = resolver.clone();
                 tokio::spawn(async move {
-                    let request = request_for("slow.test.");
-                    resolver.answer(&request, ME, now()).await
+                    let question = question("slow.test.");
+                    resolver.answer(&question, ME, now()).await
                 })
             };
             let mut worst = Duration::ZERO;
@@ -300,7 +291,7 @@ mod fixed {
                 assert!(waited < S, "let go only after {waited:?}");
             }
             assert!(other.await.unwrap().reply.is_ok());
-            assert!(begin.elapsed() >= 2 * S - 100 * MS, "nothing was held up");
+            assert!(begin.elapsed() >= 1900 * MS, "nothing was held up");
         }
     }
 
@@ -315,7 +306,7 @@ mod fixed {
             let (resolver, waiting) = (resolver.clone(), waiting.clone());
             tokio::spawn(async move {
                 waiting.fetch_add(1, SeqCst);
-                let _ = resolver.answer(&request_for("a.test."), ME, t).await;
+                let _ = resolver.answer(&question("a.test."), ME, t).await;
                 waiting.fetch_sub(1, SeqCst);
             });
         }
@@ -342,16 +333,16 @@ mod fixed {
             let at = t + begin.elapsed();
             tokio::spawn(async move {
                 let _ = attacker
-                    .answer(&request_for(&format!("x{i}.test.")), client(1), at)
+                    .answer(&question(&format!("x{i}.test.")), client(1), at)
                     .await;
             });
             tokio::time::sleep(MS * pause).await; // 100 a second
             if i * pause > 6_000 && i % 13 == 0 {
-                let request = request_for(&format!("good{i}.test."));
+                let question = question(&format!("good{i}.test."));
                 asked += 1;
                 failed += usize::from(
                     resolver
-                        .answer(&request, ME, t + begin.elapsed())
+                        .answer(&question, ME, t + begin.elapsed())
                         .await
                         .reply
                         .is_err(),
@@ -394,10 +385,10 @@ mod holds {
                 tokio::spawn(async move {
                     for i in 0..2_000 {
                         let dice = mix(number * 100_003 + i);
-                        let request = request_for(&format!("n{}.test.", dice % names));
+                        let question = question(&format!("n{}.test.", dice % names));
                         // Time moves on, so that entries and failures expire.
                         let at = t + MS * u32::try_from(i * 10).unwrap();
-                        let ask = resolver.answer(&request, client(number / 4), at);
+                        let ask = resolver.answer(&question, client(number / 4), at);
                         if dice.is_multiple_of(7) {
                             let _ = timeout(Duration::from_micros(300), ask).await;
                         } else {
@@ -428,9 +419,9 @@ mod holds {
                 .map(|i| {
                     let resolver = resolver.clone();
                     tokio::spawn(async move {
-                        let request = request_for(&format!("n{i}.test."));
+                        let question = question(&format!("n{i}.test."));
                         resolver
-                            .answer(&request, client(i / 8), now())
+                            .answer(&question, client(i / 8), now())
                             .await
                             .reply
                             .is_ok()
@@ -444,7 +435,7 @@ mod holds {
             let stats = resolver.stats();
             assert!(seen.most.load(SeqCst) <= MAX_RESOLUTIONS);
             assert_eq!(answered, seen.calls.load(SeqCst));
-            assert_eq!(stats.shed as usize, 2_000 - answered);
+            assert_eq!(stats.shed, 2_000 - answered as u64);
             assert_eq!(stats.in_flight, 0);
         }
     }
@@ -467,7 +458,7 @@ mod holds {
                                 std::hint::spin_loop();
                             }
                             for _ in 0..12 {
-                                let _ = resolver.answer(&request_for("a.test."), ME, t).await;
+                                let _ = resolver.answer(&question("a.test."), ME, t).await;
                             }
                         })
                     })
@@ -497,7 +488,7 @@ mod holds {
         });
         let ask = |resolver: CachingResolver| async move {
             let begin = Instant::now();
-            let result = resolver.answer(&request_for("a.test."), ME, now()).await;
+            let result = resolver.answer(&question("a.test."), ME, now()).await;
             (result, begin.elapsed())
         };
         first.spawn(ask(resolver.clone()));
@@ -517,11 +508,7 @@ mod holds {
         // A task spawned on a stopped runtime is dropped inside `spawn`, which
         // runs the drop guard there. It must not meet its own lock.
         let guard = handle.enter();
-        assert!(
-            resolver
-                .join(&request_for("b.test."), ME, now(), 256)
-                .is_ok()
-        );
+        assert!(resolver.join(&question("b.test."), ME, now(), 256).is_ok());
         drop(guard);
         assert_eq!(resolver.stats().in_flight, 0);
     }
@@ -532,9 +519,9 @@ mod holds {
         let (resolver, _) = rig(CachePolicy::default(), |_, _| {
             Act::Give(Duration::ZERO, Ok(positive(300)))
         });
-        let request = request_for("a.test.");
-        let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut answer = pin!(resolver.answer(&request, ME, now()));
+        let question = question("a.test.");
+        let attempt = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let mut answer = pin!(resolver.answer(&question, ME, now()));
             let poll = answer
                 .as_mut()
                 .poll(&mut Context::from_waker(Waker::noop()));
@@ -555,8 +542,8 @@ mod holds {
             for i in 0..300 {
                 let resolver = resolver.clone();
                 tokio::spawn(async move {
-                    let request = request_for(&format!("w{wave}-{i}.test."));
-                    let _ = resolver.answer(&request, client(i / 60), now()).await;
+                    let question = question(&format!("w{wave}-{i}.test."));
+                    let _ = resolver.answer(&question, client(i / 60), now()).await;
                 });
             }
             tokio::time::sleep(S).await;
@@ -576,22 +563,21 @@ mod holds {
         });
         let t = now();
         for i in 0..24_000 {
-            let request = request_for(&format!("x{}.test.", i / 4));
-            let _ = resolver.answer(&request, ME, t).await;
+            let question = question(&format!("x{}.test.", i / 4));
+            let _ = resolver.answer(&question, ME, t).await;
         }
-        let mut again = 0;
-        for round in 0..5 {
+        // The memory favours names it saw often, and guesses how often from a
+        // sketch with random collisions. So it may take a few failures until a new
+        // name displaces an old one, but then the name stays.
+        for _ in 0..20 {
             for i in 0..100 {
-                let name = format!("victim{i}.test.");
-                let before = seen.calls(&name);
-                let _ = resolver.answer(&request_for(&name), ME, t).await;
-                again += if round > 0 {
-                    seen.calls(&name) - before
-                } else {
-                    0
-                };
+                let question = question(&format!("victim{i}.test."));
+                let _ = resolver.answer(&question, ME, t).await;
             }
         }
-        assert!(again <= 100, "{again} of 400 repeats were resolved again");
+        for i in 0..100 {
+            let calls = seen.calls(&format!("victim{i}.test."));
+            assert!(calls <= 5, "victim{i} was resolved {calls} times in 20");
+        }
     }
 }

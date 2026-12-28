@@ -589,9 +589,10 @@ mod tests {
         impl resolve::Resolver for Partial {
             async fn resolve(
                 &self,
-                request: &resolve::ResolveRequest,
+                question: &Question,
+                stats: &Arc<resolve::ResolveStats>,
             ) -> Result<Reply, ResolveError> {
-                request.stats.add(resolve::ResolveCounts {
+                stats.add(resolve::ResolveCounts {
                     queries: 1,
                     timeouts: 2,
                     refusals: 3,
@@ -599,7 +600,7 @@ mod tests {
                     second_attempts: 5,
                     limits_reached: 6,
                 });
-                let name = request.question.name.to_string();
+                let name = question.name.to_string();
                 if !name.ends_with("good.") {
                     std::future::pending::<()>().await;
                 }
@@ -616,16 +617,12 @@ mod tests {
         let ask = |name: String, index: u32| {
             let client = IpAddr::from(Ipv4Addr::from_bits(index / 64)).into();
             let cache = cache.clone();
-            let request = resolve::ResolveRequest {
-                question: Question {
-                    name: name.parse().unwrap(),
-                    record_type: RecordType::A,
-                    class: DNSClass::IN,
-                },
-                flags: QueryFlags::default(),
-                stats: Arc::default(),
+            let question = Question {
+                name: name.parse().unwrap(),
+                record_type: RecordType::A,
+                class: DNSClass::IN,
             };
-            tokio::spawn(async move { cache.answer(&request, client, Instant::now()).await })
+            tokio::spawn(async move { cache.answer(&question, client, Instant::now()).await })
         };
         let soon = || tokio::time::sleep(Duration::from_millis(1));
         let value = |series: &str| -> u64 {

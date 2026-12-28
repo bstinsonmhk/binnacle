@@ -20,7 +20,7 @@ impl From<IpAddr> for ClientGroup {
         // IPv4-mapped addresses become IPv4 ones, or all of them would share.
         Self(match address.to_canonical() {
             IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 64))),
-            v4 => v4,
+            v4 @ IpAddr::V4(_) => v4,
         })
     }
 }

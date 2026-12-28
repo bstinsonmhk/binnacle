@@ -26,7 +26,7 @@ use super::{
 use crate::{
     client::ClientGroup,
     dns::{DnssecStatus, Question, Reply},
-    resolve::{ResolveError, ResolveRequest, ResolveStats, Resolver},
+    resolve::{ResolveError, ResolveStats, Resolver},
 };
 
 /// How long a client waits for a fresh answer when there is a stale one.
@@ -189,11 +189,10 @@ impl CachingResolver {
     /// `client` is who pays for a resolution that this question starts.
     pub async fn answer(
         &self,
-        request: &ResolveRequest,
+        question: &Question,
         client: ClientGroup,
         now: std::time::Instant,
     ) -> Answer {
-        let question = &request.question;
         let Shared {
             store, counters, ..
         } = &*self.shared;
@@ -201,7 +200,7 @@ impl CachingResolver {
         let stale = match store.lookup(question, now) {
             Lookup::Fresh { reply, refresh } => {
                 if refresh {
-                    self.prefetch(request, client, now);
+                    self.prefetch(question, client, now);
                 }
                 count(&counters.hits);
                 return Answer {
@@ -225,7 +224,7 @@ impl CachingResolver {
                 Some(_) => STALE_CLIENT_TIMEOUT,
                 None => RESOLVE_DEADLINE,
             };
-            self.resolve(request, client, now, patience).await
+            self.resolve(question, client, now, patience).await
         };
 
         if let (Err(error), Some(reply)) = (&answer.reply, stale)
@@ -273,7 +272,7 @@ impl CachingResolver {
     /// happens on another runtime, this one lets the client go in time.
     async fn resolve(
         &self,
-        request: &ResolveRequest,
+        question: &Question,
         client: ClientGroup,
         now: std::time::Instant,
         patience: Duration,
@@ -291,7 +290,7 @@ impl CachingResolver {
         let Ok(_place) = self.shared.waiting.try_acquire() else {
             return shed();
         };
-        let mut flight = match self.join(request, client, now, MAX_RESOLUTIONS) {
+        let mut flight = match self.join(question, client, now, MAX_RESOLUTIONS) {
             Ok((flight, started)) => {
                 if !started {
                     count(&self.shared.counters.coalesced);
@@ -319,10 +318,10 @@ impl CachingResolver {
     }
 
     /// Resolves in the background, unless the server has better things to do.
-    fn prefetch(&self, request: &ResolveRequest, client: ClientGroup, now: std::time::Instant) {
-        if self.shared.store.failure(&request.question, now).is_none() {
+    fn prefetch(&self, question: &Question, client: ClientGroup, now: std::time::Instant) {
+        if self.shared.store.failure(question, now).is_none() {
             // Nobody waits for it, so it does not matter whether it started.
-            let _ = self.join(request, client, now, MAX_RESOLUTIONS_FOR_PREFETCH);
+            let _ = self.join(question, client, now, MAX_RESOLUTIONS_FOR_PREFETCH);
         }
     }
 
@@ -330,12 +329,11 @@ impl CachingResolver {
     /// fewer than `limit` are in progress. Says whether it started it.
     fn join(
         &self,
-        request: &ResolveRequest,
+        question: &Question,
         client: ClientGroup,
         now: std::time::Instant,
         limit: usize,
     ) -> Result<(Flight, bool), Full> {
-        let question = &request.question;
         let sender = {
             let mut flights = self.shared.flights();
             if let Some(flight) = flights.by_question.get(question) {
@@ -354,10 +352,9 @@ impl CachingResolver {
             sender,
             landed: None,
         };
-        let request = request.clone();
         let runtime = self.shared.runtime.clone();
         let task = async move {
-            let landed = landing.shared.fly(&request, now).await;
+            let landed = landing.shared.fly(&landing.question, now).await;
             landing.land(landed);
         };
         match runtime {
@@ -407,8 +404,7 @@ impl Shared {
     }
 
     /// Resolves one question and stores the outcome.
-    async fn fly(&self, request: &ResolveRequest, now: std::time::Instant) -> Landed {
-        let question = &request.question;
+    async fn fly(&self, question: &Question, now: std::time::Instant) -> Landed {
         // An earlier flight may have landed between our client's lookup and the
         // start of this one. Its result is good enough.
         let early = match self.store.lookup(question, now) {
@@ -435,11 +431,11 @@ impl Shared {
             count(&self.counters.prefetches);
         }
         let started = Instant::now();
-        let before = request.stats.counts();
+        let stats = Arc::default();
         // A resolver should not panic. One that does is a failure like any other,
         // so that whatever set it off cannot be repeated at full speed.
         // Unwinding cannot leave anything half done here: we hold nothing.
-        let resolving = AssertUnwindSafe(self.resolver.resolve(request)).catch_unwind();
+        let resolving = AssertUnwindSafe(self.resolver.resolve(question, &stats)).catch_unwind();
         let result = match timeout(RESOLVE_DEADLINE, resolving).await {
             Ok(Ok(result)) => result.and_then(usable).map_err(AnswerError::from),
             Ok(Err(_panic)) => {
@@ -452,10 +448,7 @@ impl Shared {
             }
         };
         let landed = now + started.elapsed();
-        // The difference, in case the request was used before.
-        self.counters
-            .resolver
-            .add(request.stats.counts().since(before));
+        self.counters.resolver.add(stats.counts());
         match result {
             Ok(mut reply) => {
                 let lifetime = self.store.apply_policy(&mut reply, question);
@@ -542,7 +535,6 @@ mod tests {
     use super::*;
     use crate::{
         cache::testing::{ME, bogus, client, positive, question, reply, ttl},
-        dns::QueryFlags,
         resolve::ResolveCounts,
     };
 
@@ -566,13 +558,17 @@ mod tests {
     where
         F: Fn(usize) -> Result<Reply, ResolveError> + Send + Sync + 'static,
     {
-        async fn resolve(&self, request: &ResolveRequest) -> Result<Reply, ResolveError> {
+        async fn resolve(
+            &self,
+            _: &Question,
+            stats: &Arc<ResolveStats>,
+        ) -> Result<Reply, ResolveError> {
             let call = self.calls.fetch_add(1, Relaxed);
             let one = ResolveCounts {
                 queries: 1,
                 ..ResolveCounts::default()
             };
-            request.stats.add(one);
+            stats.add(one);
             tokio::time::sleep(self.delay).await;
             (self.f)(call)
         }
@@ -605,16 +601,9 @@ mod tests {
         }
     }
 
-    fn request_for(name: &str) -> ResolveRequest {
-        ResolveRequest {
-            question: question(name),
-            flags: QueryFlags::default(),
-            stats: Arc::default(),
-        }
-    }
-
-    fn request() -> ResolveRequest {
-        request_for("a.test.")
+    /// The question of tests that need only one.
+    fn usual() -> Question {
+        question("a.test.")
     }
 
     fn now() -> std::time::Instant {
@@ -623,20 +612,20 @@ mod tests {
 
     fn ask(
         resolver: &CachingResolver,
-        request: ResolveRequest,
+        question: Question,
         now: std::time::Instant,
     ) -> tokio::task::JoinHandle<Answer> {
-        ask_as(ME, resolver, request, now)
+        ask_as(ME, resolver, question, now)
     }
 
     fn ask_as(
         client: ClientGroup,
         resolver: &CachingResolver,
-        request: ResolveRequest,
+        question: Question,
         now: std::time::Instant,
     ) -> tokio::task::JoinHandle<Answer> {
         let resolver = resolver.clone();
-        tokio::spawn(async move { resolver.answer(&request, client, now).await })
+        tokio::spawn(async move { resolver.answer(&question, client, now).await })
     }
 
     /// Starts `count` resolutions of different names and lets them begin. They
@@ -648,8 +637,8 @@ mod tests {
     ) -> Vec<tokio::task::JoinHandle<Answer>> {
         let clients = (0..count)
             .map(|i| {
-                let request = request_for(&format!("x{i}.test."));
-                ask_as(client(1 + i / 64), resolver, request, now)
+                let question = question(&format!("x{i}.test."));
+                ask_as(client(1 + i / 64), resolver, question, now)
             })
             .collect();
         tokio::time::sleep(S / 100).await;
@@ -661,7 +650,7 @@ mod tests {
         // TTL 0, so nothing is stored and only the flight can serve the others.
         let (resolver, fake) = rig(S / 5, |_| Ok(positive(0)));
         let t = now();
-        let clients: Vec<_> = (0..100).map(|_| ask(&resolver, request(), t)).collect();
+        let clients: Vec<_> = (0..100).map(|_| ask(&resolver, usual(), t)).collect();
         for client in clients {
             let answer = client.await.unwrap();
             assert!(answer.reply.is_ok());
@@ -682,7 +671,7 @@ mod tests {
                 let outcome = outcome.clone();
                 let (resolver, fake) = rig(Duration::ZERO, move |_| outcome.clone());
                 let t = now();
-                let clients: Vec<_> = (0..32).map(|_| ask(&resolver, request(), t)).collect();
+                let clients: Vec<_> = (0..32).map(|_| ask(&resolver, usual(), t)).collect();
                 for client in clients {
                     let _ = client.await.unwrap();
                 }
@@ -703,7 +692,7 @@ mod tests {
             let (resolver, fake) = rig(Duration::ZERO, move |_| outcome.clone());
             let t = now();
             for (cache, asked) in [(CacheLookup::Miss, true), (landed, false)] {
-                let answer = resolver.resolve(&request(), ME, t, S).await;
+                let answer = resolver.resolve(&usual(), ME, t, S).await;
                 assert_eq!(answer.reply.is_ok(), landed == CacheLookup::Hit);
                 assert_eq!((answer.cache, answer.upstream.is_some()), (cache, asked));
             }
@@ -717,16 +706,16 @@ mod tests {
         let t = now();
         // The first client starts the resolution; the second joins; the first
         // is dropped, as when its connection closes.
-        let first = ask(&resolver, request(), t);
+        let first = ask(&resolver, usual(), t);
         tokio::time::sleep(S / 10).await;
-        let second = ask(&resolver, request(), t);
+        let second = ask(&resolver, usual(), t);
         tokio::time::sleep(S / 10).await;
         first.abort();
         assert!(first.await.unwrap_err().is_cancelled());
         assert!(second.await.unwrap().reply.is_ok());
 
         // And with nobody left at all, the result is still cached.
-        let alone = request_for("b.test.");
+        let alone = question("b.test.");
         timeout(S / 10, resolver.answer(&alone, ME, t))
             .await
             .unwrap_err();
@@ -747,7 +736,7 @@ mod tests {
         });
         let t = now();
         for (at, cache) in [(0, CacheLookup::Miss), (4, CacheLookup::RememberedFailure)] {
-            let answer = resolver.answer(&request(), ME, t + at * S).await;
+            let answer = resolver.answer(&usual(), ME, t + at * S).await;
             assert_eq!(answer.cache, cache);
             assert!(matches!(
                 answer.reply.unwrap_err(),
@@ -755,7 +744,7 @@ mod tests {
             ));
             assert_eq!((fake.calls(), resolver.stats().in_flight), (1, 0));
         }
-        let answer = resolver.answer(&request(), ME, t + 6 * S).await;
+        let answer = resolver.answer(&usual(), ME, t + 6 * S).await;
         assert!(answer.reply.is_ok());
     }
 
@@ -764,9 +753,9 @@ mod tests {
         let (resolver, fake) = rig(1000 * S, |_| Ok(positive(300)));
         let (t, begin) = (now(), Instant::now());
         // The second client joins late and must not wait for longer.
-        let first = ask(&resolver, request(), t);
+        let first = ask(&resolver, usual(), t);
         tokio::time::sleep(3 * S).await;
-        let second = ask(&resolver, request(), t + 3 * S);
+        let second = ask(&resolver, usual(), t + 3 * S);
         for (client, waited) in [(first, 5), (second, 2)] {
             let answer = client.await.unwrap();
             assert_eq!(answer.reply.unwrap_err(), AnswerError::Deadline);
@@ -779,15 +768,15 @@ mod tests {
         assert_eq!((stats.deadline_timeouts, stats.in_flight), (1, 0));
 
         // The delay before the next try counts from the end of this one.
-        let answer = resolver.answer(&request(), ME, t + 9 * S).await;
+        let answer = resolver.answer(&usual(), ME, t + 9 * S).await;
         assert_eq!(answer.reply.unwrap_err(), AnswerError::Deadline);
         assert_eq!(answer.cache, CacheLookup::RememberedFailure);
         assert_eq!(answer.upstream, None);
         assert_eq!(fake.calls(), 1);
         assert_eq!(resolver.stats().remembered_failures, 1);
         // Another name is tried at once, and this one again when its time is up.
-        let _other = ask(&resolver, request_for("b.test."), t + 9 * S);
-        let _again = ask(&resolver, request(), t + 11 * S);
+        let _other = ask(&resolver, question("b.test."), t + 9 * S);
+        let _again = ask(&resolver, usual(), t + 11 * S);
         tokio::time::sleep(S).await;
         assert_eq!(fake.calls(), 3);
     }
@@ -796,22 +785,22 @@ mod tests {
     async fn too_many_resolutions_are_shed_at_once_and_not_remembered() {
         let (resolver, fake) = rig(S, |_| Ok(positive(300)));
         let t = now();
-        let hot = resolver.answer(&request_for("hot.test."), ME, t).await;
+        let hot = resolver.answer(&question("hot.test."), ME, t).await;
         assert!(hot.reply.is_ok());
 
         let running = fill(&resolver, MAX_RESOLUTIONS, t).await;
         assert_eq!(resolver.stats().in_flight, 256);
 
         let begin = Instant::now();
-        let answer = resolver.answer(&request(), ME, t).await;
+        let answer = resolver.answer(&usual(), ME, t).await;
         assert_eq!(answer.reply.unwrap_err(), AnswerError::Shed);
         assert_eq!((answer.cache, answer.upstream), (CacheLookup::Miss, None));
         assert_eq!(begin.elapsed(), Duration::ZERO);
         assert_eq!(resolver.stats().shed, 1);
         // Full or not, a cached answer is served and a client may join.
-        let hot = resolver.answer(&request_for("hot.test."), ME, t).await;
+        let hot = resolver.answer(&question("hot.test."), ME, t).await;
         assert_eq!(hot.cache, CacheLookup::Hit);
-        let joined = ask(&resolver, request_for("x0.test."), t);
+        let joined = ask(&resolver, question("x0.test."), t);
 
         for client in running {
             assert!(client.await.unwrap().reply.is_ok());
@@ -819,7 +808,7 @@ mod tests {
         assert!(joined.await.unwrap().reply.is_ok());
         assert_eq!(fake.calls(), 1 + 256);
         // The question that was shed is fine as soon as there is room.
-        assert!(resolver.answer(&request(), ME, t).await.reply.is_ok());
+        assert!(resolver.answer(&usual(), ME, t).await.reply.is_ok());
         assert_eq!(resolver.stats().shed, 1);
     }
 
@@ -827,11 +816,11 @@ mod tests {
     async fn waiting_clients_do_not_use_up_the_limit() {
         let (resolver, fake) = rig(S, |_| Ok(positive(300)));
         let t = now();
-        let clients: Vec<_> = (0..1000).map(|_| ask(&resolver, request(), t)).collect();
+        let clients: Vec<_> = (0..1000).map(|_| ask(&resolver, usual(), t)).collect();
         tokio::time::sleep(S / 10).await;
         assert!(
             resolver
-                .answer(&request_for("b.test."), ME, t)
+                .answer(&question("b.test."), ME, t)
                 .await
                 .reply
                 .is_ok()
@@ -850,15 +839,13 @@ mod tests {
             _ => Ok(positive(300)),
         });
         let t = now();
-        // The same request each time: only what is new may be added.
-        let request = request();
         for call in 0..3 {
-            let _ = resolver.answer(&request, ME, t + 60 * call * S).await;
+            let _ = resolver.answer(&usual(), ME, t + 60 * call * S).await;
         }
         // From the cache, and coalesced.
-        let _ = resolver.answer(&request, ME, t + 121 * S).await;
+        let _ = resolver.answer(&usual(), ME, t + 121 * S).await;
         let others: Vec<_> = (0..5)
-            .map(|_| ask(&resolver, request_for("b.test."), t))
+            .map(|_| ask(&resolver, question("b.test."), t))
             .collect();
         for other in others {
             other.await.unwrap();
@@ -894,13 +881,13 @@ mod tests {
                 (0, CacheLookup::Hit),
                 (9, CacheLookup::Hit),
             ] {
-                let answer = resolver.answer(&request(), ME, t + at * S).await;
+                let answer = resolver.answer(&usual(), ME, t + at * S).await;
                 assert_eq!(answer.cache, cache);
                 assert_eq!(answer.reply.unwrap().dnssec, DnssecStatus::Bogus);
             }
             assert_eq!(fake.calls(), 1);
             // Expired: asked again, and not kept as a stale answer.
-            let answer = resolver.answer(&request(), ME, t + 10 * S).await;
+            let answer = resolver.answer(&usual(), ME, t + 10 * S).await;
             assert_eq!(answer.reply.unwrap_err(), ResolveError::Timeout.into());
             assert_eq!(fake.calls(), 2);
         }
@@ -910,14 +897,7 @@ mod tests {
     async fn clients_that_share_a_bogus_resolution_all_learn_its_status() {
         let (resolver, _) = rig(S, |_| Ok(bogus(300)));
         let t = now();
-        let clients: Vec<_> = [true, false, true]
-            .into_iter()
-            .map(|checking_disabled| {
-                let mut request = request();
-                request.flags.checking_disabled = checking_disabled;
-                ask(&resolver, request, t)
-            })
-            .collect();
+        let clients: Vec<_> = (0..3).map(|_| ask(&resolver, usual(), t)).collect();
         for client in clients {
             let answer = client.await.unwrap();
             assert_eq!(answer.reply.unwrap().dnssec, DnssecStatus::Bogus);
@@ -931,7 +911,7 @@ mod tests {
         });
         let t = now();
         for at in [0, 4] {
-            let answer = resolver.answer(&request(), ME, t + at * S).await;
+            let answer = resolver.answer(&usual(), ME, t + at * S).await;
             let error = ResolveError::Upstream(ResponseCode::Refused);
             assert_eq!(answer.reply.unwrap_err(), error.into());
         }
@@ -945,12 +925,12 @@ mod tests {
             _ => Err(ResolveError::Timeout),
         });
         let t = now();
-        assert!(resolver.answer(&request(), ME, t).await.reply.is_ok());
+        assert!(resolver.answer(&usual(), ME, t).await.reply.is_ok());
         for (at, cache, asked) in [
             (300, CacheLookup::Miss, true),
             (304, CacheLookup::RememberedFailure, false),
         ] {
-            let answer = resolver.answer(&request(), ME, t + at * S).await;
+            let answer = resolver.answer(&usual(), ME, t + at * S).await;
             assert_eq!(answer.reply.unwrap_err(), ResolveError::Timeout.into());
             assert_eq!((answer.cache, answer.upstream.is_some()), (cache, asked));
         }
@@ -967,10 +947,10 @@ mod tests {
             _ => Err(ResolveError::Timeout),
         });
         let t = now();
-        assert!(resolver.answer(&request(), ME, t).await.reply.is_ok());
+        assert!(resolver.answer(&usual(), ME, t).await.reply.is_ok());
         // Expired, and the attempt fails: stale. No new attempt for 5 s.
         for (at, waited) in [(300, true), (304, false)] {
-            let answer = resolver.answer(&request(), ME, t + at * S).await;
+            let answer = resolver.answer(&usual(), ME, t + at * S).await;
             assert_eq!(answer.cache, CacheLookup::Stale);
             assert_eq!(answer.upstream.is_some(), waited);
             assert_eq!(ttl(&answer.reply.unwrap()), Some(30));
@@ -982,7 +962,7 @@ mod tests {
             (307, ResolveError::Bogus, 3),
             (330, ResolveError::Timeout, 4),
         ] {
-            let answer = resolver.answer(&request(), ME, t + at * S).await;
+            let answer = resolver.answer(&usual(), ME, t + at * S).await;
             assert_eq!(answer.reply.unwrap_err(), error.into(), "at {at}");
             assert_eq!(fake.calls(), calls, "at {at}");
         }
@@ -995,14 +975,14 @@ mod tests {
     async fn a_slow_refresh_yields_stale_after_the_client_timeout() {
         let (resolver, _) = rig_with(stale_on(), 4 * S, |_| Ok(positive(300)));
         let t = now();
-        assert!(resolver.answer(&request(), ME, t).await.reply.is_ok());
-        let answer = resolver.answer(&request(), ME, t + 300 * S).await;
+        assert!(resolver.answer(&usual(), ME, t).await.reply.is_ok());
+        let answer = resolver.answer(&usual(), ME, t + 300 * S).await;
         assert_eq!(answer.cache, CacheLookup::Stale);
         // Tokio's timers count whole milliseconds.
         let waited = answer.upstream.unwrap();
         assert!(waited >= STALE_CLIENT_TIMEOUT && waited < STALE_CLIENT_TIMEOUT + S / 100);
         tokio::time::sleep(4 * S).await;
-        let answer = resolver.answer(&request(), ME, t + 301 * S).await;
+        let answer = resolver.answer(&usual(), ME, t + 301 * S).await;
         assert_eq!(answer.cache, CacheLookup::Hit);
     }
 
@@ -1017,7 +997,7 @@ mod tests {
         for (at, calls) in [(0, 1), (269, 1), (270, 2), (271, 2), (539, 2), (540, 3)] {
             assert!(
                 resolver
-                    .answer(&request(), ME, t + at * S)
+                    .answer(&usual(), ME, t + at * S)
                     .await
                     .reply
                     .is_ok()
@@ -1040,9 +1020,9 @@ mod tests {
             }),
         });
         let t = now();
-        resolver.answer(&request(), ME, t).await.reply.unwrap();
+        resolver.answer(&usual(), ME, t).await.reply.unwrap();
         for at in [300, 301] {
-            let answer = resolver.answer(&request(), ME, t + at * S).await;
+            let answer = resolver.answer(&usual(), ME, t + at * S).await;
             assert_eq!(
                 answer.reply.unwrap_err(),
                 ResolveError::Bogus.into(),
@@ -1061,9 +1041,9 @@ mod tests {
             };
             let (resolver, _) = rig_with(policy, S, |_| Ok(positive(300)));
             let t = now();
-            resolver.answer(&request(), ME, t).await.reply.unwrap();
+            resolver.answer(&usual(), ME, t).await.reply.unwrap();
             let clients = fill(&resolver, busy, t).await;
-            let answer = resolver.answer(&request(), ME, t + 280 * S).await;
+            let answer = resolver.answer(&usual(), ME, t + 280 * S).await;
             assert_eq!(answer.cache, CacheLookup::Hit);
             tokio::time::sleep(S / 100).await;
             assert_eq!(resolver.stats().prefetches, refreshes, "{busy} busy");
@@ -1085,7 +1065,7 @@ mod tests {
     async fn a_client_gets_its_share_of_resolutions_and_no_more() {
         let (resolver, fake) = rig(S, |_| Ok(positive(300)));
         let t = now();
-        let greedy = |i: usize| ask(&resolver, request_for(&format!("x{i}.test.")), t);
+        let greedy = |i: usize| ask(&resolver, question(&format!("x{i}.test.")), t);
         let running: Vec<_> = (0..64).map(greedy).collect();
         tokio::time::sleep(S / 10).await;
 
@@ -1097,8 +1077,8 @@ mod tests {
         let joined = greedy(0);
         // Somebody else is not affected, and is not charged for joining either.
         let other = client(1);
-        let theirs = ask_as(other, &resolver, request_for("y.test."), t);
-        let shared = ask_as(other, &resolver, request_for("x1.test."), t);
+        let theirs = ask_as(other, &resolver, question("y.test."), t);
+        let shared = ask_as(other, &resolver, question("x1.test."), t);
         tokio::time::sleep(S / 10).await;
         assert_eq!(resolver.shared.flights().by_client.get(&other), Some(&1));
 
@@ -1123,9 +1103,9 @@ mod tests {
     async fn clients_over_the_limit_on_waiting_are_shed() {
         let (resolver, fake) = rig(S, |_| Ok(positive(300)));
         let t = now();
-        let waiting: Vec<_> = (0..4096).map(|_| ask(&resolver, request(), t)).collect();
+        let waiting: Vec<_> = (0..4096).map(|_| ask(&resolver, usual(), t)).collect();
         tokio::time::sleep(S / 10).await;
-        let one_more = resolver.answer(&request(), ME, t).await;
+        let one_more = resolver.answer(&usual(), ME, t).await;
         assert_eq!(one_more.reply.unwrap_err(), AnswerError::Shed);
         let stats = resolver.stats();
         assert_eq!((stats.shed, stats.shed_over_share), (1, 0));
@@ -1133,7 +1113,7 @@ mod tests {
         // Those who leave make room.
         waiting[17].abort();
         tokio::time::sleep(S / 10).await;
-        let next = ask(&resolver, request(), t);
+        let next = ask(&resolver, usual(), t);
         for (i, client) in waiting.into_iter().enumerate() {
             assert!(i == 17 || client.await.unwrap().reply.is_ok());
         }

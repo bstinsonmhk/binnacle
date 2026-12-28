@@ -266,7 +266,7 @@ impl Store {
             }
             let refresh = self.policy.prefetch
                 && entry.lifetime >= PREFETCH_MIN_LIFETIME
-                && entry.lifetime - age <= entry.lifetime / 10;
+                && entry.lifetime.saturating_sub(age) <= entry.lifetime / 10;
             Lookup::Fresh { reply, refresh }
         } else if age < entry.retain {
             let mut reply = entry.reply.clone();
@@ -375,7 +375,10 @@ mod tests {
     use crate::cache::testing::{a, bogus, cname, positive, question, record, reply, soa, ttl};
 
     const S: Duration = Duration::from_secs(1);
-    const NS: Duration = Duration::from_nanos(1);
+
+    fn before(limit: Duration) -> Duration {
+        limit.saturating_sub(Duration::from_nanos(1))
+    }
 
     fn store() -> Store {
         Store::new(CachePolicy::default())
@@ -410,9 +413,9 @@ mod tests {
         let (store, q, t) = (store(), question("a.test."), Instant::now());
         put(&store, &q, positive(300), t);
         assert_eq!(fresh_ttl(&store, &q, t), Some(300));
-        assert_eq!(fresh_ttl(&store, &q, t + S - NS), Some(300));
+        assert_eq!(fresh_ttl(&store, &q, t + before(S)), Some(300));
         assert_eq!(fresh_ttl(&store, &q, t + S), Some(299));
-        assert_eq!(fresh_ttl(&store, &q, t + 300 * S - NS), Some(1));
+        assert_eq!(fresh_ttl(&store, &q, t + before(300 * S)), Some(1));
         // Stale answers are off by default.
         assert!(matches!(store.lookup(&q, t + 300 * S), Lookup::Miss));
         // A clock reading from before the insert must not underflow.
@@ -530,7 +533,7 @@ mod tests {
             put(&store, &q, positive(300), t);
             let t = t + 300 * S;
             put(&store, &q, bogus(3600), t);
-            for age in [Duration::ZERO, 5 * S, 10 * S - NS] {
+            for age in [Duration::ZERO, 5 * S, before(10 * S)] {
                 let found = fresh(&store, &q, t + age).unwrap();
                 assert_eq!(found.dnssec, DnssecStatus::Bogus);
             }
@@ -571,7 +574,7 @@ mod tests {
         let (store, q, mut t) = (store(), question("a.test."), Instant::now());
         for delay in [5, 10, 20, 30, 30] {
             store.insert_failure(&q, ResolveError::Timeout.into(), t);
-            assert!(store.failure(&q, t + delay * S - NS).is_some());
+            assert!(store.failure(&q, t + before(delay * S)).is_some());
             t += delay * S;
             assert!(store.failure(&q, t).is_none());
         }
