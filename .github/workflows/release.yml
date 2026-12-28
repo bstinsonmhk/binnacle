@@ -185,15 +185,7 @@ jobs:
           [ -z "$WARNING" ] || printf '**Warning.** %s\n\n' "$WARNING" >>"$GITHUB_STEP_SUMMARY"
           cat out/notes.md >>"$GITHUB_STEP_SUMMARY"
       - name: Gather the files and their checksums
-        run: |
-          mkdir files
-          cp image/image-digests.txt files/
-          cp image/licenses/THIRD-PARTY.txt files/third-party-licenses.txt
-          cp image/licenses/COPYRIGHT-library.html files/rust-standard-library-licenses.html
-          cd files
-          sha256sum -- * >../SHA256SUMS
-          mv ../SHA256SUMS .
-          cat SHA256SUMS
+        run: ci/release/files.sh image files
       # Creates the tag as well, on exactly this commit.
       - name: Create the tag and the release
         run: |
