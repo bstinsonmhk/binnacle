@@ -8,6 +8,12 @@
 
 <!-- Only for a pull request that releases a version. The release notes start with this text. -->
 
+## How to merge
+
+<!-- Keep one line. -->
+Milestone: merge with a merge commit, not squash.
+Anything else: squash.
+
 ## Done-condition
 
 <!-- Copy it from the milestone's tracking issue. Say for each part which test or run shows it. -->

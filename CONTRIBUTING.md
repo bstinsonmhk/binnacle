@@ -19,7 +19,7 @@ Security problems are the exception. See [SECURITY.md](SECURITY.md).
 | `main` | The default branch: accepted work. Releases are cut from it. |
 | Development branch | Where the current milestone is built. At the moment it is `claude/eloquent-goodall-l1un1i`. |
 
-Each milestone reaches `main` through one pull request, which the maintainer reviews and merges. Use a merge commit, not a squash, because the development branch continues afterwards.
+Each milestone reaches `main` through one pull request, which the maintainer reviews and merges. That one gets a merge commit, not a squash, so that its commits keep their hashes and the development branch can continue. Other pull requests to `main` have one purpose and are squashed. Rebase merging is not used.
 
 If you contribute from a fork, open your pull request against `main`.
 
