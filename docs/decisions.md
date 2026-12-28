@@ -21,7 +21,11 @@ Choices that shape the project. The first list describes the code today. **Every
 
 ## Planned
 
+- **DNSSEC keys of blocked names:** due in milestone 2. DS and DNSKEY queries for a blocked name will be answered as usual, and every other type stays blocked. A program that checks DNSSEC itself needs those keys for names below, which may not be blocked, and they contain no addresses.
+- **Expired answers:** due in milestone 2. Up to one day after it expired, an answer will still be used if a fresh lookup fails or takes too long ("serve stale"). It never replaces data that failed DNSSEC validation. Looking names up again shortly before they expire ("prefetch") stays off. There will be an option for each.
 - **Seed file:** versioned YAML, kept in Git. Every entry can have a `note`, which survives an export. Exports have a fixed order and drop comments.
+- **Local zones that also exist in public DNS:** a name that is missing from the local zone will be looked up publicly. Otherwise public names in the same zone, such as `www` or the records for a certificate, would stop working at home. The price is that a mistyped local name can get a public answer, and that public name servers see it. A zone can be put in "lockdown": then only its local names exist, and every other name in it gets NXDOMAIN. The seed file will have a field for this.
+- **Changes made while running:** they will win over the seed file, even if Git changes the same record later. The difference is called drift. Binnacle will report it for the seed file and show it in the web interface.
 - **Equal instances:** one shared store of records, and no primary. How that will work is not designed yet.
 - **Outside a cluster:** an instance reads only the seed file, and its web interface is read-only.
 - **Sign-in:** any provider with OIDC discovery, tested with Dex, or a local secret. The MCP server will never accept the local secret from outside the home network.
