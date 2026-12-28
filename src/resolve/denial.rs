@@ -415,20 +415,33 @@ mod tests {
         hash.unwrap().as_ref().to_vec()
     }
 
+    /// An NSEC3 record at the hash of `at` itself.
+    fn nsec3_at(at: &str, opt_out: bool) -> [Record; 2] {
+        let [mut record, signature] = nsec3(at, at, 0, opt_out);
+        let label = data_encoding::BASE32HEX_NOPAD.encode(&hash_of(at));
+        record.name = name(&format!("{label}.z."));
+        [record, signature]
+    }
+
     #[test]
     fn opt_out_makes_missing_names_uncertain() {
-        let doubt =
-            |code, authorities: &[Record]| opt_out_leaves_doubt(&name("x.z."), code, authorities);
-        let (nx, ok) = (ResponseCode::NXDomain, ResponseCode::NoError);
-        assert!(!doubt(nx, &nsec3("x.z.", "x.z.", 0, false)));
-        assert!(doubt(nx, &nsec3("x.z.", "x.z.", 0, true)));
-        assert!(doubt(ok, &nsec3("x.z.", "x.z.", 0, true)));
-        // A record at the very name: it exists, so there is no doubt.
-        let mut exact = nsec3("x.z.", "x.z.", 0, true);
-        let label = data_encoding::BASE32HEX_NOPAD.encode(&hash_of("x.z."));
-        exact[0].name = name(&format!("{label}.z."));
-        assert!(!doubt(ok, &exact));
-        assert!(doubt(nx, &exact));
+        let doubt = |sets: &[[Record; 2]]| opt_out_leaves_doubt(&name("a.x.z."), &sets.concat());
+        for others in [true, false] {
+            let encloser = nsec3_at("z.", others);
+            let wildcard = nsec3("*.z.", "*.z.", 0, others);
+            // `x` is the name that would be delegated. Only its record matters.
+            for covering in [true, false] {
+                let covering_x = nsec3("x.z.", "x.z.", 0, covering);
+                let sets = [covering_x, encloser.clone(), wildcard.clone()];
+                assert_eq!(doubt(&sets), covering, "{others}");
+            }
+        }
+        // Without a record that covers it, or an encloser, nothing is certain.
+        assert!(doubt(&[nsec3_at("z.", true)]));
+        assert!(doubt(&[nsec3("x.z.", "x.z.", 0, true)]));
+        // The name exists, so there is no doubt.
+        assert!(!doubt(&[nsec3_at("a.x.z.", true)]));
+        assert!(!doubt(&[]));
     }
 
     #[test]

@@ -141,8 +141,8 @@ mod tests {
     /// parse, so the only claim is that nothing panics.
     #[test]
     fn truncated_hints_do_not_panic() {
-        for end in 0..ROOT_HINTS.len().min(600) {
-            let _ = parse_hints(&ROOT_HINTS[..end]);
+        for hints in (0..600).filter_map(|end| ROOT_HINTS.get(..end)) {
+            let _ = parse_hints(hints);
         }
     }
 

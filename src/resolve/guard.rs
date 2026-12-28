@@ -75,8 +75,7 @@ pub(super) const MAX_REPLY_RECORDS: usize = 500;
 /// How long one server may take to accept a connection, and again to answer.
 pub(super) const SERVER_TIMEOUT: Duration = Duration::from_millis(1500);
 
-/// How long to wait for a reply over UDP before trying TCP, or the next server.
-/// By then Hickory has sent the packet three times and will not do so again.
+/// How long to wait for a reply over UDP before trying TCP as well.
 const UDP_PATIENCE: Duration = Duration::from_millis(750);
 
 /// How long to wait before asking again a server that has more to say than it sends
@@ -655,16 +654,7 @@ impl<P: ConnectionProvider> ConnectionProvider for Guard<P> {
             if !over_udp && CURRENT.try_with(|usage| usage.skips(ip, &memory)) == Ok(true) {
                 return Err(NetError::Timeout);
             }
-            let connected = timeout(SERVER_TIMEOUT, connecting).await;
-            if !over_udp {
-                let accepts = matches!(connected, Ok(Ok(_)));
-                memory.remember_tcp(ip, accepts);
-                if !accepts {
-                    // The second attempt gets more out of UDP.
-                    let _ = CURRENT.try_with(|usage| usage.tolerates());
-                }
-            }
-            match connected {
+            match timeout(SERVER_TIMEOUT, connecting).await {
                 Ok(connection) => Ok(GuardedConnection {
                     connection: connection?,
                     runtime,
@@ -787,8 +777,7 @@ impl<H: DnsHandle, R: RuntimeProvider> GuardedConnection<H, R> {
                 sleep(pause).await;
             }
             let response = self.exchange_once(usage, question, request.clone()).await?;
-            let is_final =
-                !response.truncation || !self.over_udp || self.has_tcp_for(question).await;
+            let is_final = !response.truncation || !self.over_udp || self.accepts_tcp().await;
             last = Ok(response);
             if is_final {
                 break;
@@ -807,55 +796,34 @@ impl<H: DnsHandle, R: RuntimeProvider> GuardedConnection<H, R> {
             return Err(usage.exceed(limit).await);
         }
         let mut replies = self.connection.send(request);
-        // Large replies may get lost on the way every time. Then TCP helps. Without
-        // it, only a very slow server would still answer.
+        // Large replies may get lost on the way every time.
         let tcp_instead = async {
-            if !self.over_udp {
-                return std::future::pending().await;
+            sleep(UDP_PATIENCE).await;
+            if !self.over_udp || !self.accepts_tcp().await {
+                std::future::pending::<()>().await;
             }
-            sleep(UDP_PATIENCE / 2).await;
-            let (accepts, ()) = tokio::join!(self.accepts_tcp(), sleep(UDP_PATIENCE / 2));
-            if !accepts && usage.tolerates() {
-                return std::future::pending().await;
-            }
-            accepts
         };
         let reply = tokio::select! {
             biased;
-            reply = timeout(SERVER_TIMEOUT, replies.next()) => {
-                reply.unwrap_or(Some(Err(NetError::Timeout)))
-            }
-            use_tcp = tcp_instead => {
-                if use_tcp {
-                    let mut truncated = nothing(question);
-                    truncated.metadata.truncation = true;
-                    return Ok(DnsResponse::from_message(truncated)?);
-                }
-                Some(Err(NetError::Timeout))
+            reply = timeout(SERVER_TIMEOUT, replies.next()) => reply,
+            () = tcp_instead => {
+                let mut truncated = nothing(question);
+                truncated.metadata.truncation = true;
+                return Ok(DnsResponse::from_message(truncated)?);
             }
         };
         match reply {
-            Some(Ok(response)) => {
+            Ok(Some(Ok(response))) => {
                 self.memory.answered(self.server);
                 Ok(undo_random_case(response))
             }
-            Some(Err(NetError::Timeout)) => {
+            Ok(Some(Err(NetError::Timeout))) | Err(_) => {
                 self.memory.silent(self.server);
                 usage.time_out();
                 Err(NetError::Timeout)
             }
-            Some(Err(error)) => Err(error),
-            None => Err(NetError::ConnectionClosed),
-        }
-    }
-
-    /// Whether to ask over TCP after a truncated reply. If that is not known, the
-    /// attempt will tell, and saves a round trip. But one failure to get a key makes
-    /// Hickory call a zone bogus for a while, so for keys, find out first.
-    async fn has_tcp_for(&self, question: &Query) -> bool {
-        match self.memory.accepts_tcp(self.server) {
-            Some(known) => known,
-            None => !is_about_keys(question.query_type()) || self.accepts_tcp().await,
+            Ok(Some(Err(error))) => Err(error),
+            Ok(None) => Err(NetError::ConnectionClosed),
         }
     }
 

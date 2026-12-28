@@ -181,7 +181,7 @@ async fn replies_carry_the_alias_chain_and_the_denial() {
     let owners: Vec<String> = reply.answers.iter().map(|r| r.name.to_string()).collect();
     let [c1, c2, www] = ["c1.signed.test.", "c2.signed.test.", "www.signed.test."];
     assert_eq!(owners, [c1, c1, c2, c2, www, www], "in order and lowercase");
-    assert!(reply.authorities.is_empty());
+    assert_eq!(reply.authorities, vec![]);
     assert!(!reply.authoritative);
 
     let reply = lab.ask("alias.signed.test.", AAAA).await.unwrap();
@@ -449,7 +449,7 @@ async fn records_of_another_class_are_the_servers_fault() {
     assert_eq!(error, ResolveError::Upstream(ResponseCode::FormErr));
 }
 
-/// Zones shaped like the ones above 2001:4860:4860::8888. `refuses` lets the last
+/// Zones shaped like the ones above `2001:4860:4860::8888`. `refuses` lets the last
 /// server refuse questions about names above its zone, although the zone was
 /// delegated to it from further up.
 fn reverse(refuses: bool) -> (Vec<Zone>, String) {
@@ -1107,66 +1107,76 @@ async fn ds_records_below_an_insecure_zone_do_not_matter() {
     }
 }
 
+/// Ways to make secure zones look insecure, for an attacker without their keys.
+const FORGERIES: u8 = 5;
+
+fn forge(attack: u8, query: &Query, zone: &Zone, reply: &mut Message) {
+    let is_denial = |r: &Record| matches!(r.record_type(), RecordType::NSEC | RecordType::NSEC3);
+    let kind = query.query_type();
+    let is_signature = |r: &Record| r.record_type() == RecordType::RRSIG;
+    for section in [&mut reply.answers, &mut reply.authorities] {
+        match attack {
+            // No signatures at all.
+            0 => section.retain(|r| !is_signature(r)),
+            // Nor denials, nor DS records.
+            1 => section
+                .retain(|r| !is_signature(r) && !is_denial(r) && r.record_type() != RecordType::DS),
+            // Only data is unsigned.
+            2 if !matches!(kind, RecordType::DS | RecordType::DNSKEY) => {
+                section.retain(|r| !is_signature(r));
+            }
+            // Signatures are said to be by the zone above.
+            3 => {
+                for record in section.iter_mut() {
+                    if let RData::DNSSEC(DNSSECRData::RRSIG(signature)) = &record.data {
+                        let mut input = signature.input().clone();
+                        input.signer_name = zone.origin.base_name();
+                        let sig = signature.sig().to_vec();
+                        let forged = DNSSECRData::RRSIG(RRSIG::from_sig(input, sig));
+                        record.data = RData::DNSSEC(forged);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // An unsigned SOA record of every zone there is, for good measure.
+    if matches!(kind, RecordType::SOA | RecordType::DNSKEY) && attack != 2 {
+        for mut soa in zone.soa().into_iter().filter(|r| !is_signature(r)) {
+            soa.name = query.name().clone();
+            reply.answers.retain(|r| attack != 4 && !is_signature(r));
+            if kind == RecordType::SOA {
+                reply.answers = vec![soa];
+            } else {
+                reply.authorities.push(soa);
+            }
+        }
+    }
+    for record in &mut reply.answers {
+        if let RData::A(address) = &mut record.data {
+            *address = Ipv4Addr::new(6, 6, 6, 6).into();
+        }
+    }
+}
+
 /// The attacker controls everything below test., and wants it to look like the
 /// zones in the test above.
+async fn forged(attack: u8) -> Lab {
+    let forge = move |query: &Query, zone: &Zone, reply: &mut Message| {
+        forge(attack, query, zone, reply);
+    };
+    Lab::new([
+        Zone::signed("top.test.").tamper(forge),
+        Zone::signed("b.top.test.").tamper(forge),
+        leaf(Zone::signed("a.b.top.test.")).tamper(forge),
+    ])
+    .await
+}
+
 #[tokio::test]
 async fn secure_zones_cannot_be_made_to_look_insecure() {
-    let is_denial = |r: &Record| matches!(r.record_type(), RecordType::NSEC | RecordType::NSEC3);
-    for attack in 0..5 {
-        let forge = move |query: &Query, zone: &Zone, reply: &mut Message| {
-            let kind = query.query_type();
-            let is_signature = |r: &Record| r.record_type() == RecordType::RRSIG;
-            for section in [&mut reply.answers, &mut reply.authorities] {
-                match attack {
-                    // No signatures at all.
-                    0 => section.retain(|r| !is_signature(r)),
-                    // Nor denials, nor DS records.
-                    1 => section.retain(|r| {
-                        !is_signature(r) && !is_denial(r) && r.record_type() != RecordType::DS
-                    }),
-                    // Only data is unsigned.
-                    2 if !matches!(kind, RecordType::DS | RecordType::DNSKEY) => {
-                        section.retain(|r| !is_signature(r));
-                    }
-                    // Signatures are said to be by the zone above.
-                    3 => {
-                        for record in section.iter_mut() {
-                            if let RData::DNSSEC(DNSSECRData::RRSIG(signature)) = &record.data {
-                                let mut input = signature.input().clone();
-                                input.signer_name = zone.origin.base_name();
-                                let sig = signature.sig().to_vec();
-                                let forged = DNSSECRData::RRSIG(RRSIG::from_sig(input, sig));
-                                record.data = RData::DNSSEC(forged);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            // An unsigned SOA record of every zone there is, for good measure.
-            if matches!(kind, RecordType::SOA | RecordType::DNSKEY) && attack != 2 {
-                for mut soa in zone.soa().into_iter().filter(|r| !is_signature(r)) {
-                    soa.name = query.name().clone();
-                    reply.answers.retain(|r| attack != 4 && !is_signature(r));
-                    if kind == RecordType::SOA {
-                        reply.answers = vec![soa];
-                    } else {
-                        reply.authorities.push(soa);
-                    }
-                }
-            }
-            for record in &mut reply.answers {
-                if let RData::A(address) = &mut record.data {
-                    *address = Ipv4Addr::new(6, 6, 6, 6).into();
-                }
-            }
-        };
-        let lab = Lab::new([
-            Zone::signed("top.test.").tamper(forge),
-            Zone::signed("b.top.test.").tamper(forge),
-            leaf(Zone::signed("a.b.top.test.")).tamper(forge),
-        ])
-        .await;
+    for attack in 0..FORGERIES {
+        let lab = forged(attack).await;
         for name in ["www.a.b.top.test.", "nope.a.b.top.test.", "b.top.test."] {
             for kind in [A, AAAA, RecordType::SOA] {
                 match lab.ask(name, kind).await {
@@ -1180,6 +1190,63 @@ async fn secure_zones_cannot_be_made_to_look_insecure() {
             }
         }
     }
+}
+
+/// A canary for upgrades of Hickory. `chase` calls an answer insecure if Hickory
+/// says so of the SOA record of a zone above. If this fails, forged data may be
+/// accepted, and that shortcut has to go.
+#[tokio::test]
+async fn hickory_never_calls_the_soa_of_a_secure_zone_insecure() {
+    let usage = || Arc::new(Usage::default());
+    for attack in 0..FORGERIES {
+        let lab = forged(attack).await;
+        for zone in ["test.", "top.test.", "b.top.test.", "a.b.top.test."] {
+            let result = lab
+                .resolver
+                .ask(name(zone), RecordType::SOA, &usage())
+                .await;
+            // Errors carry their records too, and print them.
+            let text = format!("{result:?}");
+            assert!(!text.contains("proof: Insecure"), "{attack} {zone}: {text}");
+        }
+    }
+    // It does say so where it is true, in a form that the above would notice.
+    let lab = Lab::new([Zone::signed("top.test.").island()]).await;
+    let usage = usage();
+    let asked = lab.resolver.ask(name("top.test."), RecordType::SOA, &usage);
+    let result = asked.await;
+    let text = format!("{result:?}");
+    assert!(text.contains("proof: Insecure"), "{text}");
+}
+
+/// Every alias is fine, but what the last leads to is forged. Hickory calls the
+/// whole chain bogus at each step. No two zones share a parent, so nothing learned
+/// at one step helps at the next.
+#[tokio::test]
+async fn aliases_to_forged_data_cost_one_rescue() {
+    const HOPS: usize = 4;
+    let mut zones = Vec::new();
+    for hop in 0..=HOPS {
+        zones.push(Zone::signed(&format!("p{hop}.test.")));
+        let zone = Zone::signed(&format!("z.p{hop}.test."));
+        let name = format!("www.z.p{hop}.test.");
+        zones.push(if hop < HOPS {
+            zone.with(cname(&name, &format!("www.z.p{}.test.", hop + 1)))
+        } else {
+            zone.with(a(&name, 1)).tamper(|query, _, reply| {
+                if query.query_type() == A {
+                    reply
+                        .answers
+                        .retain(|r| r.record_type() != RecordType::RRSIG);
+                }
+            })
+        });
+    }
+    let lab = Lab::new(zones).await;
+    assert_eq!(lab.verdict("www.z.p0.test.", A).await, "Bogus NoError 1");
+    let log = lab.internet.take_log();
+    let rescues = log.iter().filter(|seen| seen.kind == RecordType::SOA);
+    assert_eq!(rescues.count(), 1, "{log:?}");
 }
 
 /// RFC 2308 section 2.2 allows a denial to list the zone's own name servers.

@@ -98,7 +98,7 @@ pub(super) fn examine(
         Err(RecursorError::Net(NetError::Dns(DnsError::NoRecordsFound(none)))) => denial(
             name,
             none.response_code,
-            none.soa.map(|soa| soa.into_record_of_rdata()),
+            none.soa.map(|soa| soa.into_record_of_rdata()).as_ref(),
             none.authorities.as_deref().unwrap_or_default(),
         )?,
         Err(RecursorError::Negative(none)) => denial(
@@ -108,7 +108,7 @@ pub(super) fn examine(
             } else {
                 ResponseCode::NoError
             },
-            none.soa.map(|soa| soa.into_record_of_rdata()),
+            none.soa.map(|soa| soa.into_record_of_rdata()).as_ref(),
             none.authorities.as_deref().unwrap_or_default(),
         )?,
         Err(error) => return Err(failure(&error, usage)),
@@ -342,7 +342,7 @@ fn rrset_status(
 fn denial(
     name: &Name,
     code: ResponseCode,
-    soa: Option<Record>,
+    soa: Option<&Record>,
     authorities: &[Record],
 ) -> Result<Finding, ResolveError> {
     if !matches!(code, ResponseCode::NoError | ResponseCode::NXDomain) {
@@ -381,8 +381,8 @@ fn denial(
 }
 
 /// Picks the records that belong to a denial. The SOA record comes first.
-fn nothing(code: ResponseCode, soa: Option<Record>, authorities: &[Record]) -> Nothing {
-    let soa = soa.as_ref().or_else(|| {
+fn nothing(code: ResponseCode, soa: Option<&Record>, authorities: &[Record]) -> Nothing {
+    let soa = soa.or_else(|| {
         authorities
             .iter()
             .find(|record| record.record_type() == RecordType::SOA)
@@ -539,6 +539,13 @@ fn failure(error: &RecursorError, usage: &Usage) -> ResolveError {
 /// on that text. If an upgrade changes the wording, the failure stays a failure
 /// and only its description gets vaguer.
 fn from_text(text: &str, usage: &Usage) -> ResolveError {
+    const UNREACHABLE: [&str; 5] = [
+        "no nameserver found",
+        "no glue found",
+        "no connections available",
+        "connection closed",
+        "io error",
+    ];
     const LIMITS: [(&str, &str); 6] = [
         ("maximum recursion limit", "recursion depth"),
         ("query budget exceeded", "upstream queries"),
@@ -562,13 +569,6 @@ fn from_text(text: &str, usage: &Usage) -> ResolveError {
     if let Some(cause) = from_usage(usage) {
         return cause;
     }
-    const UNREACHABLE: [&str; 5] = [
-        "no nameserver found",
-        "no glue found",
-        "no connections available",
-        "connection closed",
-        "io error",
-    ];
     if UNREACHABLE.iter().any(|phrase| text.contains(phrase)) {
         return ResolveError::Unreachable("no usable name server for the zone".into());
     }
@@ -758,36 +758,36 @@ mod tests {
         );
 
         // Hickory rejects this correct proof; it may be overruled for that alone.
-        let rejected = |answers, authorities, proof| {
-            super::rejected(&name("x.w.z."), A, message(answers, authorities), proof)
+        let verdict = |answers, authorities, proof| {
+            rejected(&name("x.w.z."), A, message(answers, authorities), proof)
         };
         let bogus = Proof::Bogus;
         assert_eq!(
-            summary(rejected(wildcard.clone(), denial.clone(), bogus)),
+            summary(verdict(wildcard.clone(), denial.clone(), bogus)),
             "answer Secure"
         );
-        assert_eq!(summary(rejected(wildcard.clone(), vec![], bogus)), "bogus");
+        assert_eq!(summary(verdict(wildcard.clone(), vec![], bogus)), "bogus");
         let exact = vec![wildcard[0].clone(), secure_signature("x.w.z.", A, 3, "z.")];
-        assert_eq!(summary(rejected(exact, denial.clone(), bogus)), "bogus");
+        assert_eq!(summary(verdict(exact, denial.clone(), bogus)), "bogus");
         let unsigned = vec![proven(a("x.w.z.", 1), Proof::Insecure)];
-        assert_eq!(summary(rejected(unsigned.clone(), denial, bogus)), "bogus");
-        assert_eq!(summary(rejected(vec![], vec![], bogus)), "bogus");
+        assert_eq!(summary(verdict(unsigned.clone(), denial, bogus)), "bogus");
+        assert_eq!(summary(verdict(vec![], vec![], bogus)), "bogus");
         assert_eq!(
-            summary(rejected(vec![], vec![], Proof::Indeterminate)),
+            summary(verdict(vec![], vec![], Proof::Indeterminate)),
             "bogus"
         );
         // Too many NSEC3 iterations: insecure, whatever the records say.
         let insecure = Proof::Insecure;
         assert_eq!(
-            summary(rejected(wildcard.clone(), vec![], insecure)),
+            summary(verdict(wildcard.clone(), vec![], insecure)),
             "bogus"
         );
         assert_eq!(
-            summary(rejected(unsigned, vec![], insecure)),
+            summary(verdict(unsigned, vec![], insecure)),
             "answer Insecure"
         );
         assert_eq!(
-            summary(rejected(vec![], vec![], insecure)),
+            summary(verdict(vec![], vec![], insecure)),
             "NoError Insecure"
         );
     }
