@@ -451,3 +451,50 @@ fn a_killed_process_leaves_whole_batches() {
         stored = batches;
     }
 }
+
+/// Retention is a promise about what the file holds, not only about what SQL shows.
+#[test]
+fn a_deleted_query_is_gone_from_the_file() {
+    let directory = Directory::new();
+    let old = record("very-private-name.test.", at(0));
+    let mut store = filled(&directory, vec![old, record("new.test.", at(40 * DAY))]);
+    maintain(&mut store, at(40 * DAY), &limits(30, 1 << 30));
+    assert_eq!(count(&store, "SELECT count(*) FROM query_log"), 1);
+    drop(store);
+    let content = fs::read(directory.log()).unwrap();
+    let left = content
+        .windows(17)
+        .any(|window| window == b"very-private-name");
+    assert!(!left, "the name is still in the file");
+}
+
+/// What was stored while the clock was wrong must not outlive the retention.
+#[test]
+fn a_query_from_a_wrong_future_is_deleted_in_time() {
+    let directory = Directory::new();
+    let ahead = record("ahead.test.", at(10 * 365 * DAY));
+    let mut store = filled(&directory, vec![record("true.test.", at(0)), ahead]);
+    maintain(&mut store, at(60 * DAY), &limits(30, 1 << 30));
+    assert_eq!(count(&store, "SELECT count(*) FROM query_log"), 0);
+}
+
+/// How many queries it takes to push everybody else's out of a log of 1 GiB.
+#[test]
+#[ignore = "a measurement"]
+fn measure_hostile_names() {
+    let directory = Directory::new();
+    let mut store = Store::open(&directory.log()).unwrap();
+    for batch in 0..50_u64 {
+        let records = (0..1000_u64).map(|n| {
+            let unique = (batch * 1000 + n).to_be_bytes();
+            let filler = [0xff; 63];
+            let labels: [&[u8]; 4] = [&unique, &filler, &filler, &filler];
+            named(Name::from_labels(labels).unwrap(), at(batch))
+        });
+        store
+            .write(&run(), &events(batch * 1000, records), false)
+            .unwrap();
+    }
+    let bytes = store.usage().unwrap().live_bytes;
+    eprintln!("{} bytes for each query", bytes / 50_000);
+}
