@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Collects the licence texts of everything that is compiled into the program.
-# The Dockerfile runs this; needs cargo-about, and the crates already fetched.
+# The Containerfile runs this; needs cargo-about, and the crates already fetched.
 #
 # Usage: generate.sh OUTPUT_DIR    (from the repository root)
 set -euo pipefail

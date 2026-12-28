@@ -5,6 +5,7 @@ Choices that shape the project. The first list describes the code today. **Every
 ## In the code today
 
 - **Names:** the repository is `bstinsonmhk/binnacle`. The crate, binary and image are `binnacle-dns`. Published images will be `ghcr.io/bstinsonmhk/binnacle-dns`, starting with version 0.2.0.
+- **First target:** a k3s cluster of ordinary x86 mini PCs. The arm64 image is built as well, and gets a short test in an emulator. No speed is promised for small boards such as the Raspberry Pi.
 - **Recursion:** Hickory DNS, behind an interface of our own so that it can be replaced. Its recursive resolver is labelled experimental.
 - **DNSSEC cryptography:** `ring` rather than `aws-lc-rs`. It cross-compiles to arm64 with only a C compiler. It is also smaller: a minimal validating resolver was 2.8 MB with `ring` and 5.0 MB with `aws-lc-rs` (amd64, December 2026).
 - **Settings:** environment variables hold listen addresses, the instance name and the log filter. Flags hold the client list, everything about blocking, what the query log keeps, and test options. Blocklists, allowed names, the state directory and the switch of the query log can be given either way until the seed file exists.
@@ -12,11 +13,12 @@ Choices that shape the project. The first list describes the code today. **Every
 - **Blocked answers:** the null address for A and AAAA and an empty answer for other types, or NXDOMAIN if configured, with a TTL of 2 seconds. DS and DNSKEY queries are answered normally, so that clients which validate can check names that are not blocked in the same zone. Negative ones carry an SOA record, or clients would not keep them at all.
 - **Expired answers:** up to one day after it expired, an answer is still used if a fresh lookup fails or takes too long ("serve stale"). It never replaces data that failed DNSSEC validation. Looking names up again shortly before they expire ("prefetch") is off. `--serve-stale` and `--prefetch` change either.
 - **HTTPS client:** `hyper` with `rustls` on `ring`, so that there is one cryptography library. `ring` has no post-quantum key exchange, which does not matter for downloading public lists.
-- **Query log:** off unless asked for, because it shows who looks up what. A state directory alone does not turn it on. SQLite, one file per instance, full client addresses, 30 days and 1 GiB by default, with an option to shorten addresses. It may lose the last moments in a power failure, which spares SD cards. If it cannot keep up or the disk is full, queries go missing from the log, and DNS never waits.
+- **Query log:** off unless asked for, because it shows who looks up what. A state directory alone does not turn it on. SQLite, one file per instance, full client addresses, 30 days and 1 GiB by default, with an option to shorten addresses. It may lose the last moments in a power failure, which saves many writes to the disk. If it cannot keep up or the disk is full, queries go missing from the log, and DNS never waits.
 - **Query events:** JSON on stdout, off by default, with field names of the Elastic Common Schema.
 - **The image stores nothing by default.** It declares a volume at `/state`, but whoever runs it has to name that directory, and to turn on the query log.
 - **Container images are Red Hat's.** Binnacle is compiled in Universal Base Image 9 (UBI) and runs on its smallest variant, `ubi9-micro`. Both have the same C library, so the binary fits. `ubi9-micro` has a shell but no package manager. Any base image has to be UBI or a Red Hat Hardened Image. On amd64, UBI 9 needs a processor with x86-64-v2.
-- **Rust comes from rustup,** not from Red Hat's packages, so that the image is built with the version that CI tests. Dependabot does not see that version, so it is raised by hand, in the Dockerfile and in `ci.yml` together.
+- **`Containerfile` and `.containerignore`,** the names that do not belong to one tool. Docker does not read the second, so `.dockerignore` is a link to it.
+- **Rust comes from rustup,** not from Red Hat's packages, so that the image is built with the version that CI tests. Dependabot does not see that version, so it is raised by hand, in the Containerfile and in `ci.yml` together.
 - **Tests:** whatever needs the internet or a container runtime runs in GitHub Actions. Everything else runs anywhere.
 - **Licence:** MIT.
 
@@ -32,5 +34,5 @@ Choices that shape the project. The first list describes the code today. **Every
 - **DNS over HTTPS in a cluster:** Traefik will handle TLS and speak plain HTTP/2 to the pod. The binary will also be able to serve TLS itself.
 - **DNS over TLS and DNS over QUIC:** not in the first version.
 - **Log export:** Graylog will be the tested target.
-- **Performance target:** enforced on the standard GitHub Actions runner. A Raspberry Pi 4 figure will be given too, marked as unverified.
+- **Performance target:** enforced on the standard GitHub Actions runner.
 - **Helm chart:** it will be called `binnacle-dns`.

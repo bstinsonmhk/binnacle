@@ -26,7 +26,7 @@ Even once Binnacle is finished, these remain the better choice if one server is 
 - A list of networks whose clients are answered. Everybody else is refused.
 - Limits on the work that one client or one query can cause.
 - Prometheus metrics and health endpoints.
-- A container image for amd64 and arm64. Build it yourself for now; published ones start with version 0.2.0.
+- A container image for amd64 and arm64. The first target is a k3s cluster of ordinary x86 mini PCs; the arm64 image only gets a short test. Build it yourself for now; published ones start with version 0.2.0.
 
 ## Quick start
 
@@ -74,7 +74,7 @@ dig @127.0.0.1 -p 5300 www.googleadservices.com    # listed but allowed: a real 
 Build the image, then start it with a blocklist, a query log and a volume to keep both:
 
 ```sh
-docker build -t binnacle-dns .
+docker build -f Containerfile -t binnacle-dns .     # or: podman build -t binnacle-dns .
 docker run -d --name binnacle \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 192.168.1.10:53:1053/udp -p 192.168.1.10:53:1053/tcp \
