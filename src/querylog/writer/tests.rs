@@ -179,7 +179,6 @@ fn an_unusable_directory_only_costs_the_log() {
     assert_eq!((metrics.written.get(), metrics.dropped.get()), (10, 0));
 }
 
-/// Stopping does not wait for a log that does not work, and counts what is lost.
 /// However long the disk was full, the log is back this soon after.
 #[test]
 fn the_wait_between_attempts_is_bounded() {
@@ -190,6 +189,7 @@ fn the_wait_between_attempts_is_bounded() {
     }
 }
 
+/// Stopping does not wait for a log that does not work, and counts what is lost.
 #[test]
 fn stopping_gives_up_on_a_log_that_does_not_work() {
     let directory = Directory::new();
@@ -210,16 +210,28 @@ fn a_deleted_log_is_started_again() {
     let mut log = Running::start(&path, 5000);
     log.push(1000);
     log.wait("the first batch", |metrics| metrics.written.get() == 1000);
-    for suffix in ["", "-wal", "-shm"] {
+    // The database last, so that these cannot be the files of the new log.
+    for suffix in ["-wal", "-shm", ""] {
         let _ = fs::remove_file(schema::beside(&path, suffix));
     }
-    // Noticed after the next batch at the latest, which is lost with the file.
+    // Noticed after the next batch at the latest, which is then lost with the file.
+    // But the writer may still be busy with the maintenance that follows the first
+    // batch, and notice it there. Then nothing more is lost.
     log.push(1000);
     log.wait("the second batch", |metrics| metrics.written.get() == 2000);
     log.push(1000);
     log.wait("the third batch", |metrics| metrics.written.get() == 3000);
     log.stop();
-    assert_eq!(rows(&path), 1000);
+    let store = Store::open(&path).unwrap();
+    let batches = [0, 1000, 2000].map(|first| {
+        let last = first + 999;
+        let sql = format!("SELECT count(*) FROM queries WHERE sequence BETWEEN {first} AND {last}");
+        count(&store, &sql)
+    });
+    let [first, second, third] = batches;
+    assert_eq!((first, third), (0, 1000), "{batches:?}");
+    assert!(second == 0 || second == 1000, "{batches:?}");
+    assert_eq!(count(&store, "SELECT count(*) FROM queries"), second + 1000);
 }
 
 /// SQLite reports a database that may not grow as it does a full disk.
@@ -450,9 +462,15 @@ fn the_size_is_capped_although_somebody_reads() {
     // It goes on once the reader is done.
     let written = metrics.written.get();
     reader.execute_batch("COMMIT").unwrap();
-    let after = flood(Duration::from_secs(4));
+    let released = Instant::now();
+    let mut after = 0;
+    // How long that takes depends on the machine and on what else it is doing.
+    while metrics.written.get() < written + 10_000 {
+        assert!(released.elapsed() < PATIENCE, "still not writing");
+        after = flood(Duration::from_millis(500)).max(after);
+    }
     assert!(after <= CAP * 5 / 4, "{after}");
-    assert!(metrics.written.get() > written + 10_000);
+    eprintln!("wrote again within {:?}", released.elapsed());
     eprintln!("{alone} alone, {blocked} with a reader, {after} afterwards");
     drop(worker.stop());
 }

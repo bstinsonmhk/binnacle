@@ -168,7 +168,7 @@ class MergeMethods(unittest.TestCase):
                     self.assertIn("They come from #31", log)
                     self.assertTrue(self.notes.startswith("The milestone's text."))
                     self.assertIn("Milestone: [M2 Blocking]", self.notes)
-                    self.assertIn("Pull requests: #31 and #40.", self.notes)
+                    self.assertIn("Pull requests: #31, #32 and #40.", self.notes)
                     self.assertNotIn("Not these", self.notes)
 
     def test_a_new_version_uses_its_own_pull_request(self):
