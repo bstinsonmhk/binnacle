@@ -628,6 +628,65 @@ class Verdict(unittest.TestCase):
                 self.assertEqual(self.run_script(**changes), (1, title))
 
 
+class ReleaseGate(unittest.TestCase):
+    """release-gate.sh, which differs from verdict.sh in one case only."""
+
+    def run_script(self, script="release-gate.sh", **changes):
+        env = {
+            "PATH": os.environ["PATH"], "READY": "true", "COMPARATOR": "success", "BUILD": "success",
+            "COMPARE": "success", "SELF_CHECK": "0", "CODES": "0 0 0", "CAN_GO_RED": "success", **changes,
+        }  # fmt: skip
+        return subprocess.run([LIVE / script], env=env, capture_output=True, text=True)
+
+    def test_green_passes_without_a_warning(self):
+        done = self.run_script()
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+
+    def test_an_inconclusive_self_check_passes_here_but_is_not_green(self):
+        changes = {"COMPARATOR": "failure", "SELF_CHECK": "75"}
+        done = self.run_script(**changes)
+        self.assertEqual(done.returncode, 0)
+        self.assertIn("warning: Good enough for a release, but not green", done.stderr)
+        self.assertEqual(self.run_script("verdict.sh", **changes).returncode, 1)
+
+    def test_everything_else_is_refused(self):
+        slow = {"COMPARATOR": "failure", "SELF_CHECK": "75"}
+        for changes in (
+            {"READY": "false"}, {"READY": ""},
+            {"BUILD": "failure"}, {"BUILD": "cancelled"},
+            {"COMPARE": "failure"}, {"COMPARE": "cancelled"}, {"COMPARE": "skipped"}, {"COMPARE": ""},
+            {"CODES": "0 1 0"}, {"CODES": "0 75 0"}, {"CODES": "0 none 0"}, {"CODES": ""},
+            {"CAN_GO_RED": "failure"}, {"CAN_GO_RED": "skipped"}, {"CAN_GO_RED": "cancelled"}, {"CAN_GO_RED": ""},
+        ):  # fmt: skip
+            for self_check in ({}, slow):
+                with self.subTest({**self_check, **changes}):
+                    self.assertEqual(self.run_script(**{**self_check, **changes}).returncode, 1)
+        for comparator, code in (
+            ("failure", "0"), ("failure", "1"), ("failure", "2"), ("failure", ""),
+            ("cancelled", "75"), ("cancelled", "0"), ("skipped", ""), ("success", "75"), ("success", ""),
+        ):  # fmt: skip
+            with self.subTest(comparator=comparator, code=code):
+                self.assertEqual(self.run_script(COMPARATOR=comparator, SELF_CHECK=code).returncode, 1)
+
+    def test_the_release_looks_for_the_job_by_their_names(self):
+        workflows = LIVE.parent.parent / ".github/workflows"
+        jobs = compare.yaml.safe_load((workflows / "live.yml").read_text("utf-8"))["jobs"]
+        self.assertIn(f'--judge "{jobs["release-gate"]["name"]}" "{jobs["no-red"]["name"]}"', (workflows / "release.yml").read_text("utf-8"))
+
+
+class NoRed(unittest.TestCase):
+    def test_only_a_wrong_answer_fails_the_job(self):
+        workflow = (LIVE.parent.parent / ".github/workflows/live.yml").read_text("utf-8")
+        script = compare.yaml.safe_load(workflow)["jobs"]["no-red"]["steps"][0]["run"]
+        for codes, code in (
+            ("0 0 0", 0), ("0 75 0", 0), ("none none none", 0), ("0 2 0", 0),
+            ("1 0 0", 1), ("0 75 1", 1), ("none 1 none", 1),
+        ):  # fmt: skip
+            with self.subTest(codes):
+                env = {"PATH": os.environ["PATH"], "CODES": codes}
+                self.assertEqual(subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True).returncode, code)
+
+
 class Tables(unittest.TestCase):
     """The committed tables can be read and keep the plan's rules."""
 

@@ -74,6 +74,8 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.release == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    outputs:
+      warning: ${{ steps.live.outputs.warning }}
     permissions:
       contents: read
       actions: read
@@ -86,8 +88,13 @@ jobs:
           persist-credentials: false
       - run: ci/wait-for-run.sh ci.yml 60 push "$GITHUB_SHA"
       - run: ci/wait-for-run.sh supply-chain.yml 20 push "$GITHUB_SHA"
-      # The network can make this one inconclusive. Then run it again first.
-      - run: ci/wait-for-run.sh live.yml 60 any "$GITHUB_SHA" "$TIP"
+      # Every comparison of Binnacle must have succeeded. If only two Unbounds were
+      # too slow to agree with each other, this goes on with a warning. A wrong answer
+      # on either commit stops it.
+      - id: live
+        run: >-
+          ci/wait-for-run.sh --judge "Good enough for a release" "No wrong answers"
+          live.yml 60 any "$GITHUB_SHA" "$TIP"
 
   image:
     name: Publish the image
@@ -169,9 +176,13 @@ jobs:
         with:
           name: image
           path: image
+      # Warnings are for the maintainer, on this page, and not in the public notes.
       - name: Write the notes
+        env:
+          WARNING: ${{ needs.checks.outputs.warning }}
         run: |
           /usr/bin/python3 ci/release/release.py notes out "$VERSION" "$IMAGE@$DIGEST"
+          [ -z "$WARNING" ] || printf '**Warning.** %s\n\n' "$WARNING" >>"$GITHUB_STEP_SUMMARY"
           cat out/notes.md >>"$GITHUB_STEP_SUMMARY"
       - name: Gather the files and their checksums
         run: |

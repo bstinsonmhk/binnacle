@@ -14,6 +14,7 @@ be written by strangers, and is treated as text.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -21,6 +22,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -59,8 +61,22 @@ def section(body: str | None, *titles: str) -> str:
     return ""
 
 
+def first_with_version(pulls: list[dict], version: str, version_at: Callable[[str], str]) -> dict | None:
+    """Of the pull requests merged into main, the one that brought this version.
+
+    If its release failed, a later one finishes it, but the notes still belong to
+    the first. Looks back from the newest until the version was a different one."""
+    found = None
+    merged = [p for p in pulls if p["merged_at"] and p["base"]["ref"] == "main"]
+    for pull in sorted(merged, key=lambda p: p["merged_at"], reverse=True):
+        if version_at(pull["merge_commit_sha"]) != version:
+            break
+        found = pull
+    return found
+
+
 def decide(version: str, tags: list[str], pull: dict | None, milestones: list[dict], from_development: bool) -> Plan:
-    """The rules. `from_development` is true for a milestone pull request, which
+    """The rules. `pull` is where the notes come from. `from_development` is true for a milestone pull request, which
     exists to be released, so for that a missing release is a mistake."""
     number = parse(version)
     reason = ""
@@ -79,7 +95,7 @@ def decide(version: str, tags: list[str], pull: dict | None, milestones: list[di
     if pull is None:
         raise Refused(f"{version} has no release, but this commit did not come from a merged pull request")
     if not section(pull.get("body"), "Highlights"):
-        raise Refused('the pull request has no "## Highlights" section, which starts the release notes')
+        raise Refused(f'pull request #{pull["number"]} has no "## Highlights" section, which starts the release notes')
 
     plan = Plan(True, version, f"{version} has no release yet")
     # 0.N.0 is milestone N. A fix release has none.
@@ -115,7 +131,7 @@ def plain(text: str) -> str:
     return text.replace("@", "@\u200b")
 
 
-def notes(version: str, pull: dict, milestone: dict | None, issues: list[dict], image: str) -> str:
+def notes(version: str, pull: dict, milestone: dict | None, issues: list[dict], image: str, last: int = 0) -> str:
     lines = [section(pull.get("body"), "Highlights"), ""]
     # Not what was closed without a change, and not the milestone's own issue.
     left = [
@@ -142,7 +158,8 @@ def notes(version: str, pull: dict, milestone: dict | None, issues: list[dict], 
         ]  # fmt: skip
     where = f"Milestone: [{plain(milestone['title'])}]({milestone['html_url']}?closed=1). " if milestone else ""
     warning = " Before 1.0, any 0.N.0 may change settings." if version.startswith("0.") else ""
-    lines.append(f"{where}Pull request: #{pull['number']}.{warning}")
+    requests = f"Pull requests: #{pull['number']} and #{last}" if last else f"Pull request: #{pull['number']}"
+    lines.append(f"{where}{requests}.{warning}")
     return "\n".join(lines).strip() + "\n"
 
 
@@ -163,6 +180,12 @@ def merged_pull(repository: str, commit: str) -> dict | None:
             if pull["merged_at"] and pull["base"]["ref"] == "main" and pull["merge_commit_sha"] == commit:
                 return pull
     return None
+
+
+def version_at(repository: str, commit: str) -> str:
+    """The version in Cargo.toml at an earlier commit, or "" if there is none."""
+    file = api(f"repos/{repository}/contents/Cargo.toml?ref={commit}")
+    return tomllib.loads(base64.b64decode(file["content"]).decode())["package"].get("version", "")
 
 
 def say(level: str, title: str, message: str) -> None:
@@ -207,9 +230,14 @@ def plan_command(out: Path) -> None:
             summarise(f"**Wrong merge method.** {badly_merged}.")
     tags = [ref["ref"].removeprefix("refs/tags/") for ref in api(f"repos/{repository}/git/matching-refs/tags/v")]
     milestones = api(f"repos/{repository}/milestones?state=all&per_page=100")
+    source = pull
+    if pull and f"v{version}" not in tags:
+        merged = api(f"repos/{repository}/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100")
+        source = first_with_version(merged, version, lambda commit: version_at(repository, commit)) or pull
+    last = pull["number"] if pull and pull["number"] != source["number"] else 0
     on_main = os.environ["GITHUB_REF"] == "refs/heads/main"
     try:
-        plan = decide(version, tags, pull, milestones, milestone_pull)
+        plan = decide(version, tags, source, milestones, milestone_pull)
     except Refused as refused:
         # Elsewhere this is only a rehearsal.
         level = "error" if on_main or milestone_pull or pull else "notice"
@@ -221,12 +249,15 @@ def plan_command(out: Path) -> None:
     if plan.release:
         what = "Releasing" if on_main else "Merging this will release"
         say("notice", "Release", f"{what} v{version}")
+        if last:
+            say("notice", "Release notes", f"They come from #{source['number']}, which brought v{version} but did not release it")
         for warning in plan.warnings:
             say("warning", "Release", warning)
     else:
         say("notice", "No release", plan.reason)
     out.mkdir(parents=True, exist_ok=True)
-    (out / "plan.json").write_text(json.dumps({"pull": pull, "milestone": plan.milestone, "badly_merged": badly_merged}), "utf-8")
+    saved = {"pull": source, "last": last, "milestone": plan.milestone, "badly_merged": badly_merged}
+    (out / "plan.json").write_text(json.dumps(saved), "utf-8")
     if "GITHUB_OUTPUT" in os.environ:
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
             print(f"version={version}", file=file)
@@ -244,7 +275,7 @@ def notes_command(out: Path, version: str, image: str = "") -> None:
     issues = []
     if milestone := saved["milestone"]:
         issues = api(f"repos/{repository}/issues?milestone={milestone['number']}&state=closed&per_page=100")
-    (out / "notes.md").write_text(notes(version, saved["pull"], milestone, issues, image), "utf-8")
+    (out / "notes.md").write_text(notes(version, saved["pull"], milestone, issues, image, saved["last"]), "utf-8")
 
 
 if __name__ == "__main__":

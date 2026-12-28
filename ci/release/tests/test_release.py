@@ -3,6 +3,7 @@
 Run from the repository root:  python3 -m unittest discover -s ci/release/tests
 """
 
+import base64
 import io
 import json
 import os
@@ -62,8 +63,8 @@ class Rules(unittest.TestCase):
             ({"version": "0.2.0; id"}, "form"),
             ({"version": "0.2.0", "tags": ["v0.3.0"]}, "lower"),
             ({"version": "0.2.0", "pull": None}, "merged pull request"),
-            ({"version": "0.2.0", "pull": {"body": "## Highlights\n<!-- hint -->\n## Next\nx"}}, "Highlights"),
-            ({"version": "0.2.0", "pull": {"body": None}}, "Highlights"),
+            ({"version": "0.2.0", "pull": {"number": 1, "body": "## Highlights\n<!-- hint -->\n## Next\nx"}}, "Highlights"),
+            ({"version": "0.2.0", "pull": {"number": 1, "body": None}}, "Highlights"),
             ({"version": "0.3.0"}, "M3"),
         ):
             with self.subTest(changes), self.assertRaisesRegex(Refused, why):
@@ -85,7 +86,8 @@ class MergeMethods(unittest.TestCase):
 
     TIP = "c" * 40
 
-    def run_plan(self, event, branch="development", parents=2, version="0.2.0", fork=False, merge_sha=TIP):
+    def run_plan(self, event, branch="development", parents=2, version="0.2.0", fork=False, merge_sha=TIP, earlier=()):
+        """`earlier`: (pull request, version) for what was merged before, oldest first."""
         pull = {
             **PULL, "merged_at": "2026-12-28T00:00:00Z", "merge_commit_sha": merge_sha, "base": {"ref": "main"},
             "head": {"ref": branch, "sha": "d" * 40, "repo": {"full_name": "stranger/r" if fork else "o/r"}},
@@ -98,6 +100,16 @@ class MergeMethods(unittest.TestCase):
             "repos/o/r/milestones?state=all&per_page=100": MILESTONES,
             "repos/o/r/issues?milestone=1&state=closed&per_page=100": [],
         }
+        merged, versions = [pull] if event == "push" else [], {merge_sha: version}
+        for number, (body, its_version) in enumerate(earlier, 30):
+            merged.append({"number": number, "body": body, "merged_at": f"2026-12-27T00:00:{number}Z",
+                           "merge_commit_sha": f"m{number}", "base": {"ref": "main"}})  # fmt: skip
+            versions[f"m{number}"] = its_version
+        merged.append({"number": 99, "merged_at": None, "base": {"ref": "main"}})
+        answers["repos/o/r/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100"] = merged
+        for commit, its_version in versions.items():
+            text = f'[package]\nversion = "{its_version}"\n'
+            answers[f"repos/o/r/contents/Cargo.toml?ref={commit}"] = {"content": base64.encodebytes(text.encode())}
         before = os.getcwd()
         with tempfile.TemporaryDirectory() as folder:
             paths = {name: Path(folder, name) for name in ("event", "output", "summary")}
@@ -140,6 +152,34 @@ class MergeMethods(unittest.TestCase):
         for page in (self.planned, self.published):
             self.assertIn("Merge main into development", page)
         self.assertNotIn("merge method", self.notes)
+
+    MILESTONE = "## Highlights\n\nThe milestone's text."
+
+    def test_a_later_pull_request_finishes_a_release_with_the_notes_of_the_first(self):
+        # As for 0.2.0: the milestone was merged, its release was stopped, and a fix
+        # with no highlights of its own follows. #30 belongs to the version before.
+        earlier = [("## Highlights\nold", "0.1.0"), (self.MILESTONE, "0.2.0"), ("a small one", "0.2.0")]
+        for event in ("pull_request", "push"):
+            for body in ("Only a fix.", "## Highlights\n\nNot these."):
+                with self.subTest(event=event, body=body), mock.patch.dict(PULL, body=body):
+                    log = self.run_plan(event, earlier=earlier)
+                    self.assertIn("release=true", self.output)
+                    self.assertIn(f"tip={'d' * 40}", self.output)  # What was tested is still the fix.
+                    self.assertIn("They come from #31", log)
+                    self.assertTrue(self.notes.startswith("The milestone's text."))
+                    self.assertIn("Milestone: [M2 Blocking]", self.notes)
+                    self.assertIn("Pull requests: #31 and #40.", self.notes)
+                    self.assertNotIn("Not these", self.notes)
+
+    def test_a_new_version_uses_its_own_pull_request(self):
+        for event in ("pull_request", "push"):
+            self.run_plan(event, earlier=[(self.MILESTONE, "0.1.0")])
+            self.assertTrue(self.notes.startswith("Blocks ads."))
+            self.assertIn("Pull request: #40.", self.notes)
+
+    def test_no_highlights_anywhere_is_refused(self):
+        with mock.patch.dict(PULL, body="Only a fix."), self.assertRaises(SystemExit):
+            self.run_plan("pull_request", earlier=[("nothing", "0.2.0")])
 
     def test_other_pull_requests_may_be_squashed(self):
         for changes in ({"branch": "fix"}, {"fork": True}):
@@ -225,6 +265,73 @@ class WaitForRun(unittest.TestCase):
         self.assertEqual(self.wait([done]), 0)
         self.assertEqual(self.wait([], [busy], [busy], [done]), 0)
         self.assertEqual(self.wait([("push", "completed", "failure"), done]), 0)
+
+    def accept(self, runs, jobs):
+        """Like `wait` with --judge. `runs` has the conclusion of each run, or None while
+        it goes on. `jobs` has those of its jobs "Good" and "No red", None for no such job."""
+        with tempfile.TemporaryDirectory() as folder:
+            items = [
+                {"id": n, "event": "push", "status": "completed" if c else "in_progress", "conclusion": c, "html_url": f"u{n}"}
+                for n, c in enumerate(runs)
+            ]
+            Path(folder, "runs.json").write_text(json.dumps({"workflow_runs": items}))
+            for n, conclusions in enumerate(jobs):
+                found = [{"name": "Live DNS verdict", "conclusion": "failure"}]
+                found += [{"name": k, "conclusion": c} for k, c in zip(("Good", "No red"), conclusions, strict=True) if c]
+                Path(folder, f"jobs{n}.json").write_text(json.dumps({"jobs": found}))
+            gh = Path(folder, "gh")
+            gh.write_text(
+                f'#!/bin/bash\ncd {folder}\ncase "$2" in\n'
+                '*/actions/runs/*/jobs*) n=${2#*/actions/runs/}; cat "jobs${n%%/*}.json" ;;\n*) cat runs.json ;;\nesac\n'
+            )
+            gh.chmod(gh.stat().st_mode | stat.S_IXUSR)
+            summary, output = Path(folder, "summary"), Path(folder, "output")
+            env = {"PATH": f"{folder}:{os.environ['PATH']}", "GITHUB_REPOSITORY": "o/r", "WAIT_PAUSE": "0.05",
+                   "WAIT_PATIENCE": "1", "GITHUB_STEP_SUMMARY": str(summary), "GITHUB_OUTPUT": str(output)}  # fmt: skip
+            # No minutes at all, so that a run that goes on is given up at once.
+            command = [RELEASE.parent / "wait-for-run.sh", "--judge", "Good", "No red", "live.yml", "0", "any", self.SHA]
+            code = subprocess.run(command, env=env, capture_output=True, text=True, timeout=50).returncode
+            warned = summary.exists() and "not green" in summary.read_text() and "warning=" in output.read_text()
+            return code, warned
+
+    # What the two jobs say after each kind of run.
+    GREEN = SLOW = ("success", "success")  # SLOW: only two Unbounds did not agree.
+    UNSURE = ("failure", "success")
+    RED = ("failure", "failure")
+    NONE = (None, None)
+
+    def test_one_good_run_is_enough(self):
+        self.assertEqual(self.accept(["success"], [self.GREEN]), (0, False))
+        self.assertEqual(self.accept(["failure"], [self.SLOW]), (0, True))
+        for other, jobs in (("failure", self.UNSURE), ("cancelled", self.NONE), ("cancelled", ("cancelled", "cancelled"))):
+            with self.subTest(other=other, jobs=jobs):
+                self.assertEqual(self.accept(["success", other], [self.GREEN, jobs]), (0, False))
+                self.assertEqual(self.accept([other, "failure"], [jobs, self.SLOW]), (0, True))
+
+    def test_a_wrong_answer_on_either_commit_stops_it(self):
+        for good, jobs in (("success", self.GREEN), ("failure", self.SLOW)):
+            for bad in ("failure", "cancelled", "timed_out"):
+                with self.subTest(good=good, bad=bad):
+                    self.assertEqual(self.accept([good, bad], [jobs, self.RED]), (1, False))
+                    self.assertEqual(self.accept([bad, good], [self.RED, jobs]), (1, False))
+            # No answer from a run that failed, or not yet, might be a wrong one.
+            self.assertEqual(self.accept([good, "failure"], [jobs, self.NONE]), (1, False))
+            self.assertEqual(self.accept([good, "failure"], [jobs]), (1, False))
+            self.assertEqual(self.accept([good, None], [jobs]), (1, False))
+
+    def test_nothing_good_is_not_enough(self):
+        for runs, jobs in (
+            ([], []),
+            (["failure"], [self.UNSURE]),
+            (["failure"], [("skipped", "success")]),
+            (["failure"], [("cancelled", "success")]),
+            (["failure"], [(None, "success")]),
+            (["cancelled"], [self.GREEN]),
+            (["timed_out"], [self.GREEN]),
+        ):
+            with self.subTest(runs=runs, jobs=jobs):
+                self.assertEqual(self.accept(runs, jobs), (1, False))
+        self.assertEqual(self.wait([("push", "completed", "failure")]), 1)
 
     def test_nothing_else_is_success(self):
         for conclusion in ("failure", "cancelled", "skipped", "timed_out"):
