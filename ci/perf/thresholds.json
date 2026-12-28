@@ -1,0 +1,22 @@
+{
+  "enforce": false,
+  "max_failed_share": 0.001,
+  "min_sound_windows": 3,
+  "limits": [
+    { "scenario": "cached", "measure": "p99_us", "max": null, "noise": null },
+    { "scenario": "cached", "measure": "capacity_qps", "min": null, "noise": null },
+    { "scenario": "cached", "measure": "cpu_vs_yardstick", "max": null, "noise": null },
+    { "scenario": "cached", "measure": "rss_mib", "max": null, "noise": null },
+    { "scenario": "blocked", "measure": "p99_us", "max": null, "noise": null },
+    { "scenario": "blocked", "measure": "capacity_qps", "min": null, "noise": null },
+    { "scenario": "blocked", "measure": "cpu_vs_yardstick", "max": null, "noise": null },
+    { "scenario": "query-log", "measure": "p99_us", "max": null, "noise": null },
+    { "scenario": "query-log", "measure": "cpu_vs_yardstick", "max": null, "noise": null },
+    { "scenario": "miss", "measure": "p99_us", "max": null, "noise": null },
+    { "scenario": "miss", "measure": "cpu_vs_yardstick", "max": null, "noise": null },
+    { "scenario": "miss-signed", "measure": "p99_us", "max": null, "noise": null },
+    { "scenario": "miss-signed", "measure": "cpu_vs_yardstick", "max": null, "noise": null },
+    { "scenario": "dead-upstream", "measure": "p99_us", "max": null, "noise": null },
+    { "scenario": "list-swap", "measure": "peak_rss_mib", "max": null, "noise": null }
+  ]
+}
