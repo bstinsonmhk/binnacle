@@ -53,13 +53,19 @@ COPY src src
 # Cargo compares timestamps, and the copied files may be older than the stubs.
 RUN touch src/lib.rs src/main.rs \
     && cargo build --release --locked --target "$(cat /triple)" \
-    && cp "target/$(cat /triple)/release/binnacle-dns" /binnacle-dns
+    && cp "target/$(cat /triple)/release/binnacle-dns" /binnacle-dns \
+    && mkdir /state
 
 # The same Debian release as the build stage, so the C library matches. Contains
 # no shell or package manager, and runs as user 65532.
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 COPY --from=licenses /licenses /licenses
 COPY --from=build /binnacle-dns /binnacle-dns
+# For BINNACLE_STATE_DIR. A new volume takes over the ownership of this directory,
+# so it has to be declared after the copy. The variable is not set here: storing
+# who looks up what is for whoever runs this to decide.
+COPY --from=build --chown=65532:65532 /state /state
+VOLUME /state
 
 # The port is above 1024 so that the container needs no capabilities at all. Map
 # port 53 to it: `docker run -p 53:1053/udp -p 53:1053/tcp`, or in a Service.

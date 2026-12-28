@@ -379,6 +379,11 @@ impl Metrics {
         self
     }
 
+    /// For parts of the server that register metrics of their own at startup.
+    pub fn registry_mut(&mut self) -> &mut Registry {
+        &mut self.registry
+    }
+
     /// Counts one finished query.
     pub fn observe(&self, record: &QueryRecord) {
         self.blocking.observe(record);
