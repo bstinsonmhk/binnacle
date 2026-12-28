@@ -111,7 +111,7 @@ impl<F: Fn(&str, usize) -> Act + Send + Sync + 'static> Resolver for Fake<F> {
     }
 }
 
-fn rig<F>(policy: CachePolicy, f: F) -> (CachingResolver, Arc<Seen>)
+fn rig<F>(policy: CacheConfig, f: F) -> (CachingResolver, Arc<Seen>)
 where
     F: Fn(&str, usize) -> Act + Send + Sync + 'static,
 {
@@ -139,10 +139,10 @@ async fn settled(resolver: &CachingResolver) {
     until("nothing is in flight", || resolver.stats().in_flight == 0).await;
 }
 
-fn prefetching() -> CachePolicy {
-    CachePolicy {
+fn prefetching() -> CacheConfig {
+    CacheConfig {
         prefetch: true,
-        ..CachePolicy::default()
+        ..CacheConfig::default()
     }
 }
 
@@ -203,7 +203,7 @@ mod fixed {
     /// Whatever makes the resolver panic cannot be repeated at full speed.
     #[tokio::test(start_paused = true)]
     async fn a_panicking_resolution_is_remembered_like_any_failure() {
-        let (resolver, seen) = rig(CachePolicy::default(), |_, _| Act::Panic(Duration::ZERO));
+        let (resolver, seen) = rig(CacheConfig::default(), |_, _| Act::Panic(Duration::ZERO));
         let t = now();
         for _ in 0..20 {
             let _ = resolver.answer(&question("a.test."), ME, t).await;
@@ -313,7 +313,7 @@ mod fixed {
     /// The limit on resolutions does not limit who waits for one.
     #[tokio::test(start_paused = true)]
     async fn clients_waiting_for_one_resolution_are_bounded() {
-        let (resolver, _) = rig(CachePolicy::default(), |_, _| {
+        let (resolver, _) = rig(CacheConfig::default(), |_, _| {
             Act::Give(4 * S, Ok(positive(300)))
         });
         let (t, waiting) = (now(), Arc::new(AtomicUsize::new(0)));
@@ -336,7 +336,7 @@ mod fixed {
     /// hold all 256 slots for their 5 s.
     #[tokio::test(start_paused = true)]
     async fn one_slow_client_does_not_shut_out_the_others() {
-        let (resolver, _) = rig(CachePolicy::default(), |name, _| {
+        let (resolver, _) = rig(CacheConfig::default(), |name, _| {
             let delay = if name.starts_with('x') { 1000 * S } else { MS };
             Act::Give(delay, Ok(positive(300)))
         });
@@ -383,7 +383,7 @@ mod holds {
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn a_storm_leaves_nothing_behind() {
         let names = 600;
-        let (resolver, seen) = rig(CachePolicy::default(), |name, call| {
+        let (resolver, seen) = rig(CacheConfig::default(), |name, call| {
             let dice = mix(name.len() * 31 + call * 7 + usize::from(name.as_bytes()[1]));
             let delay = MS * u32::try_from(dice % 4).unwrap();
             match dice % 5 {
@@ -427,7 +427,7 @@ mod holds {
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn the_cap_is_exact_under_contention() {
         for _ in 0..20 {
-            let (resolver, seen) = rig(CachePolicy::default(), |_, _| {
+            let (resolver, seen) = rig(CacheConfig::default(), |_, _| {
                 Act::Give(100 * MS, Ok(positive(300)))
             });
             let clients: Vec<_> = (0..2_000)
@@ -461,7 +461,7 @@ mod holds {
         for outcome in [Ok(positive(300)), Err(ResolveError::Timeout)] {
             for round in 0..1_000 {
                 let given = outcome.clone();
-                let (resolver, seen) = rig(CachePolicy::default(), move |_, _| {
+                let (resolver, seen) = rig(CacheConfig::default(), move |_, _| {
                     Act::Give(Duration::ZERO, given.clone())
                 });
                 let t = now();
@@ -498,7 +498,7 @@ mod holds {
                 .unwrap()
         };
         let (first, second) = (build(), build());
-        let (resolver, seen) = rig(CachePolicy::default(), |_, _| {
+        let (resolver, seen) = rig(CacheConfig::default(), |_, _| {
             Act::Give(1000 * S, Ok(positive(300)))
         });
         let ask = |resolver: CachingResolver| async move {
@@ -531,7 +531,7 @@ mod holds {
     /// `tokio::spawn` panics without a runtime. The slot must come back.
     #[test]
     fn a_failed_spawn_frees_its_slot() {
-        let (resolver, _) = rig(CachePolicy::default(), |_, _| {
+        let (resolver, _) = rig(CacheConfig::default(), |_, _| {
             Act::Give(Duration::ZERO, Ok(positive(300)))
         });
         let question = question("a.test.");
@@ -550,7 +550,7 @@ mod holds {
     /// given to someone else.
     #[tokio::test(start_paused = true)]
     async fn nothing_runs_on_after_the_deadline() {
-        let (resolver, seen) = rig(CachePolicy::default(), |_, _| {
+        let (resolver, seen) = rig(CacheConfig::default(), |_, _| {
             Act::Give(1000 * S, Ok(positive(300)))
         });
         for wave in 0..3 {
@@ -573,7 +573,7 @@ mod holds {
     /// newcomers in once they are asked for again.
     #[tokio::test(start_paused = true)]
     async fn a_flood_of_failing_names_does_not_switch_off_failure_memory() {
-        let (resolver, seen) = rig(CachePolicy::default(), |_, _| {
+        let (resolver, seen) = rig(CacheConfig::default(), |_, _| {
             Act::Give(Duration::ZERO, Err(ResolveError::Timeout))
         });
         let t = now();

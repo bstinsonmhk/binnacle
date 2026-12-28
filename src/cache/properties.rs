@@ -13,12 +13,12 @@ use hickory_proto::{
 use proptest::{collection::vec, prelude::*};
 
 use super::{
-    CachePolicy,
     store::{Lookup, Store},
     testing::{a, bogus, cname, positive, question, soa},
     weight::weigh,
 };
 use crate::{
+    config::CacheConfig,
     dns::{DnssecStatus, Question, Reply},
     resolve::ResolveError,
 };
@@ -73,7 +73,7 @@ fn any_reply() -> impl Strategy<Value = Reply> {
         })
 }
 
-fn any_policy() -> impl Strategy<Value = CachePolicy> {
+fn any_policy() -> impl Strategy<Value = CacheConfig> {
     (
         0_u64..120,
         1_u64..200_000,
@@ -81,13 +81,13 @@ fn any_policy() -> impl Strategy<Value = CachePolicy> {
         0_u64..100_000,
         any::<bool>(),
     )
-        .prop_map(|(min, max, negative, stale, prefetch)| CachePolicy {
+        .prop_map(|(min, max, negative, stale, prefetch)| CacheConfig {
             min_ttl: Duration::from_secs(min),
             max_ttl: Duration::from_secs(max),
             max_negative_ttl: Duration::from_secs(negative),
-            serve_stale_for: Duration::from_secs(stale),
+            serve_stale: Duration::from_secs(stale),
             prefetch,
-            ..CachePolicy::default()
+            ..CacheConfig::default()
         })
 }
 
@@ -112,7 +112,7 @@ proptest! {
         given in any_reply(),
         age_ms in prop_oneof![0_u64..700_000, 0_u64..400_000_000],
     ) {
-        let store = Store::new(policy.clone());
+        let store = Store::new(policy);
         let (q, t) = (question("a.test."), Instant::now());
         let mut shown = given.clone();
         let lifetime = store.apply_policy(&mut shown, &q);
@@ -150,12 +150,12 @@ proptest! {
             }
             Lookup::Stale(reply) => {
                 prop_assert!(!is_bogus);
-                prop_assert!(age >= lifetime && age < lifetime + policy.serve_stale_for);
+                prop_assert!(age >= lifetime && age < lifetime + policy.serve_stale);
                 prop_assert_eq!(reply.dnssec, DnssecStatus::Unchecked);
                 prop_assert!(records(&reply).all(|r| r.ttl <= 30));
             }
             Lookup::Miss => {
-                let retain = if is_bogus { lifetime } else { lifetime + policy.serve_stale_for };
+                let retain = if is_bogus { lifetime } else { lifetime + policy.serve_stale };
                 prop_assert!(lifetime.is_zero() || age >= retain, "lost a live entry");
             }
         }
@@ -168,9 +168,9 @@ proptest! {
         ttl in 0_u32..200,
         minimum in 0_u32..200,
     ) {
-        let store = Store::new(CachePolicy {
+        let store = Store::new(CacheConfig {
             min_ttl: Duration::from_secs(floor),
-            ..CachePolicy::default()
+            ..CacheConfig::default()
         });
         let mut nx = Reply {
             authorities: std::vec![soa(ttl, minimum)],
@@ -187,9 +187,9 @@ proptest! {
         steps in vec((0_u8..5, 0_u64..40), 1..40),
         stale in any::<bool>(),
     ) {
-        let store = Store::new(CachePolicy {
-            serve_stale_for: if stale { 86_400 * S } else { Duration::ZERO },
-            ..CachePolicy::default()
+        let store = Store::new(CacheConfig {
+            serve_stale: if stale { 86_400 * S } else { Duration::ZERO },
+            ..CacheConfig::default()
         });
         let (q, mut t) = (question("a.test."), Instant::now());
         // When the last good reply expires, unless failed validation replaced it.
@@ -268,7 +268,7 @@ proptest! {
         let mut other = labels.clone();
         let label = changed.index(other.len());
         other[label][0] = other[label][0].to_ascii_lowercase() ^ 0x80;
-        let (store, t) = (Store::new(CachePolicy::default()), Instant::now());
+        let (store, t) = (Store::new(CacheConfig::default()), Instant::now());
         store.insert(&plain, positive(300), 300 * S, t, t);
         let hit = matches!(store.lookup(&mixed, t), Lookup::Fresh { .. });
         prop_assert!(hit);
