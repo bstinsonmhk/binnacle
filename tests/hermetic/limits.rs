@@ -92,6 +92,25 @@ fn m6_a_flood_of_slow_questions_is_shed() {
 
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     socket.connect(lab.server.dns).unwrap();
+    // Read while sending, or the refusals overflow our own receive buffer.
+    let reader = socket.try_clone().unwrap();
+    reader
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let refusals = std::thread::spawn(move || {
+        let start = Instant::now();
+        let mut buffer = [0; 512];
+        let mut count = 0;
+        while start.elapsed() < Duration::from_secs(1) {
+            let Ok(length) = reader.recv(&mut buffer) else {
+                break;
+            };
+            let reply = Message::from_vec(&buffer[..length]).unwrap();
+            assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
+            count += 1;
+        }
+        count
+    });
     for n in 0..1_000 {
         let question = common::question(&format!("n{n}.dead.test."), A);
         socket.send(&question.to_vec().unwrap()).unwrap();
@@ -101,21 +120,7 @@ fn m6_a_flood_of_slow_questions_is_shed() {
     }
     let got = lab.check("www.plain.test.", A, cached);
     assert!(got.took < Duration::from_secs(1), "{:?}", got.took);
-
-    let start = Instant::now();
-    socket
-        .set_read_timeout(Some(Duration::from_millis(500)))
-        .unwrap();
-    let mut buffer = [0; 512];
-    let mut shed = 0;
-    while start.elapsed() < Duration::from_secs(1) {
-        let Ok(length) = socket.recv(&mut buffer) else {
-            break;
-        };
-        let reply = Message::from_vec(&buffer[..length]).unwrap();
-        assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
-        shed += 1;
-    }
+    let shed = refusals.join().unwrap();
     let asked: BTreeSet<_> = lab
         .net
         .seen_by(ip(20))

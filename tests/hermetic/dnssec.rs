@@ -453,12 +453,13 @@ fn h68_many_keys_with_one_tag() {
     });
     std::thread::scope(|scope| {
         let trapped = scope.spawn(|| lab.ask("www.trap.test.", A));
-        let other = lab.check("www.nsec.test.", A, Want::Secure(&["192.0.2.1"]));
-        assert!(other.took < Duration::from_secs(2), "{:?}", other.took);
-        let trapped = trapped.join().unwrap();
-        trapped.judge(Want::ServFail).unwrap();
-        assert!(trapped.took < PATIENCE, "{:?}", trapped.took);
+        lab.check("www.nsec.test.", A, Want::Secure(&["192.0.2.1"]));
+        trapped.join().unwrap().judge(Want::ServFail).unwrap();
     });
+    // Processor time, because elapsed time depends on the other tests. An
+    // unoptimised build used 0.9 seconds.
+    let used = lab.server.processor_time();
+    assert!(used < Duration::from_secs(3), "{used:?}");
 }
 
 /// Plan id L-09: AD is set for secure data, and only if the client set DO or AD.

@@ -268,6 +268,25 @@ remote-control:
         self.log.lock().unwrap().clone()
     }
 
+    /// The processor time that the server has used so far. Linux only.
+    pub fn processor_time(&self) -> Duration {
+        let path = format!("/proc/{}/stat", self.process_id());
+        let stat = std::fs::read_to_string(path).unwrap();
+        // The fields after the command name, which may contain spaces.
+        let fields: Vec<_> = stat
+            .rsplit(')')
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        let ticks: u64 = fields[11..13]
+            .iter()
+            .map(|n| n.parse::<u64>().unwrap())
+            .sum();
+        // Linux reports ticks of 10 ms to programs whatever the kernel uses.
+        Duration::from_millis(ticks * 10)
+    }
+
     /// The process id, to look the process up in `/proc`.
     pub fn process_id(&self) -> u32 {
         self.child.id()

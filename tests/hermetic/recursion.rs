@@ -97,6 +97,11 @@ fn h04_out_of_zone_extras_are_never_used() {
     lab.net.behave(
         ip(20),
         net::altered(|_, reply| {
+            // In a reply without answers the NS record would be a bad referral,
+            // which is H-07.
+            if reply.answers.is_empty() {
+                return;
+            }
             reply
                 .authorities
                 .push(ns_record(&name("plain.test."), "ns1.evil.test."));
@@ -639,7 +644,7 @@ fn h43_parents_learn_only_the_next_label() {
 /// goes on to ask for the full name. Pinned so that it cannot change unnoticed.
 #[test]
 fn h44_nxdomain_for_an_empty_non_terminal() {
-    if common::not_for_unbound("it retries with the full name") {
+    if common::not_for_unbound("it goes on to ask for the full name") {
         return;
     }
     let Some(lab) = lab(|_| {}) else { return };
