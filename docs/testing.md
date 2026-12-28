@@ -22,7 +22,7 @@ BINNACLE_TEST_SUBJECT=unbound cargo test --test hermetic
 | `supply-chain.yml` | `cargo deny`: known vulnerabilities, licences, banned crates, sources | as above, and daily on `main` |
 | `live.yml` | Compares the container with Unbound on real names | relevant pushes to `main` and the development branch, daily on `main`, and by hand. Never for pull requests |
 | `runner-dns.yml` | Measures how many DNS queries a hosted runner can send | by hand |
-| `release.yml` | Publishes a tag, release notes and the image | when a merge into `main` brings a new version. For a pull request to `main` it only says what would happen |
+| `release.yml` | Publishes a tag, release notes and the image | when a merge into `main` brings a new version. For a pull request to `main` it only says what would happen, and how to merge it. It warns if a milestone was squashed or rebased, but still releases it |
 
 The arm64 image is tested less. It runs in an emulator, which only shows that it starts and can write a query log.
 

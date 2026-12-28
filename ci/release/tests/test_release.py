@@ -3,17 +3,22 @@
 Run from the repository root:  python3 -m unittest discover -s ci/release/tests
 """
 
+import io
+import json
 import os
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 RELEASE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(RELEASE))
 
+import release  # noqa: E402
 from release import Refused, decide, notes, section  # noqa: E402
 
 PULL = {
@@ -69,6 +74,93 @@ class Rules(unittest.TestCase):
 
     def test_open_issues_are_mentioned(self):
         self.assertIn("3 open", plan("0.2.0", milestones=[{**MILESTONES[0], "open_issues": 3}]).warnings[0])
+
+
+class MergeMethods(unittest.TestCase):
+    """The whole `plan` command, with GitHub's answers after each kind of merge.
+
+    Assumes that merge_commit_sha is the new tip of main each time: the merge commit,
+    the squashed commit, or the last rebased one. If it is not, the plan is refused.
+    """
+
+    TIP = "c" * 40
+
+    def run_plan(self, event, branch="development", parents=2, version="0.2.0", fork=False, merge_sha=TIP):
+        pull = {
+            **PULL, "merged_at": "2026-12-28T00:00:00Z", "merge_commit_sha": merge_sha, "base": {"ref": "main"},
+            "head": {"ref": branch, "sha": "d" * 40, "repo": {"full_name": "stranger/r" if fork else "o/r"}},
+        }  # fmt: skip
+        answers = {
+            f"repos/o/r/commits/{self.TIP}/pulls": [pull],
+            "repos/o/r/pulls/40": pull,
+            f"repos/o/r/git/commits/{self.TIP}": {"parents": [{"sha": "e"}] * parents},
+            "repos/o/r/git/matching-refs/tags/v": [{"ref": "refs/tags/v0.1.0"}],
+            "repos/o/r/milestones?state=all&per_page=100": MILESTONES,
+            "repos/o/r/issues?milestone=1&state=closed&per_page=100": [],
+        }
+        before = os.getcwd()
+        with tempfile.TemporaryDirectory() as folder:
+            paths = {name: Path(folder, name) for name in ("event", "output", "summary")}
+            Path(folder, "Cargo.toml").write_text(f'[package]\nversion = "{version}"\n')
+            paths["event"].write_text(json.dumps({"pull_request": {"number": 40}}))
+            env = {
+                "GITHUB_REPOSITORY": "o/r", "GITHUB_EVENT_NAME": event, "GITHUB_SHA": self.TIP,
+                "GITHUB_REF": "refs/heads/main" if event == "push" else "refs/pull/40/merge",
+                "DEVELOPMENT_BRANCH": "development", "GITHUB_EVENT_PATH": str(paths["event"]),
+                "GITHUB_OUTPUT": str(paths["output"]), "GITHUB_STEP_SUMMARY": str(paths["summary"]),
+            }  # fmt: skip
+            os.chdir(folder)
+            try:
+                with (
+                    mock.patch.dict(os.environ, env), mock.patch.object(release, "api", answers.__getitem__),
+                    mock.patch.object(release.time, "sleep"), redirect_stdout(io.StringIO()) as log,
+                ):  # fmt: skip
+                    release.plan_command(Path("out"))
+                    self.planned = paths["summary"].read_text() if paths["summary"].exists() else ""
+                    paths["summary"].write_text("")
+                    self.notes, self.published = "", ""
+                    if "release=true" in paths["output"].read_text():
+                        release.notes_command(Path("out"), version)
+                        self.notes, self.published = Path("out/notes.md").read_text(), paths["summary"].read_text()
+                self.output = paths["output"].read_text()
+            finally:
+                os.chdir(before)
+        return log.getvalue()
+
+    def test_a_merge_commit_is_released_without_a_word(self):
+        log = self.run_plan("push", parents=2)
+        self.assertIn("release=true", self.output)
+        self.assertNotIn("Wrong merge method", log + self.planned + self.published)
+
+    def test_a_squash_or_a_rebase_is_released_with_a_loud_warning(self):
+        # They look the same from here: one parent, and the tip of main.
+        log = self.run_plan("push", parents=1)
+        self.assertIn("release=true", self.output)
+        self.assertIn("::warning title=Wrong merge method::", log)
+        for page in (self.planned, self.published):
+            self.assertIn("Merge main into development", page)
+        self.assertNotIn("merge method", self.notes)
+
+    def test_other_pull_requests_may_be_squashed(self):
+        for changes in ({"branch": "fix"}, {"fork": True}):
+            with self.subTest(changes):
+                log = self.run_plan("push", parents=1, version="0.1.0", **changes)
+                self.assertNotIn("Wrong merge method", log + self.planned)
+
+    def test_a_commit_that_is_not_the_result_of_the_merge_is_refused(self):
+        # Such as an earlier commit of a rebase.
+        with self.assertRaises(SystemExit):
+            self.run_plan("push", merge_sha="f" * 40)
+
+    def test_the_pull_request_says_how_to_merge_it(self):
+        for changes, method in (
+            ({}, "Create a merge commit"),
+            ({"branch": "fix", "version": "0.1.0"}, "Squash and merge"),
+            ({"fork": True}, "Squash and merge"),
+        ):
+            with self.subTest(changes):
+                self.assertIn(f'Merge this with "{method}"', self.run_plan("pull_request", **changes))
+                self.assertIn(method, self.planned)
 
 
 class Notes(unittest.TestCase):

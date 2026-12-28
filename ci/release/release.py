@@ -93,6 +93,22 @@ def decide(version: str, tags: list[str], pull: dict | None, milestones: list[di
     return plan
 
 
+def merge_warning(parents: int, branch: str) -> str:
+    """For a pull request from the development branch that is on main. It needs a
+    merge commit, which has two parents. A squash or a rebase leaves one.
+
+    Only a warning: the code is the same and was tested, and refusing would not
+    undo the merge."""
+    if parents > 1:
+        return ""
+    return (
+        "This pull request was squashed or rebased, but one from the development branch needs a merge commit. "
+        "The code on main is right, and a release goes on. But main now has copies instead of the commits that "
+        f"issues refer to. Do not rewrite main. Merge main into {branch} before work goes on there, or the "
+        "next milestone's pull request will list all of these commits again and may conflict"
+    )
+
+
 def plain(text: str) -> str:
     """A title as text: no markup, no mention that notifies somebody."""
     text = re.sub(r"([\\`*_\[\]<>#|~])", r"\\\1", " ".join(text.split()))
@@ -154,6 +170,13 @@ def say(level: str, title: str, message: str) -> None:
     print(f"::{level} title={title}::{message}")
 
 
+def summarise(*lines: str) -> None:
+    """Adds paragraphs to the page of this run."""
+    if path := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(path, "a", encoding="utf-8") as file:
+            file.writelines(f"{line}\n\n" for line in lines)
+
+
 def plan_command(out: Path) -> None:
     repository, event = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_EVENT_NAME"]
     with open("Cargo.toml", "rb") as file:
@@ -164,11 +187,24 @@ def plan_command(out: Path) -> None:
         pull = api(f"repos/{repository}/pulls/{payload['pull_request']['number']}")
     else:
         pull = merged_pull(repository, os.environ["GITHUB_SHA"])
-    milestone_pull = (
-        event == "pull_request"
-        and pull["head"]["ref"] == os.environ["DEVELOPMENT_BRANCH"]
+    branch = os.environ["DEVELOPMENT_BRANCH"]
+    from_development = bool(
+        pull
+        and pull["head"]["ref"] == branch
         and (pull["head"]["repo"] or {}).get("full_name") == repository
     )
+    milestone_pull = event == "pull_request" and from_development
+    badly_merged = ""
+    if event == "pull_request":
+        method = '"Create a merge commit"' if from_development else '"Squash and merge"'
+        say("notice", "Merge method", f"Merge this with {method}")
+        summarise(f"Merge this with **{method}**.")
+    elif from_development:
+        # Not the "commits" endpoint, which splits a large commit over several pages.
+        commit = api(f"repos/{repository}/git/commits/{os.environ['GITHUB_SHA']}")
+        if badly_merged := merge_warning(len(commit["parents"]), branch):
+            say("warning", "Wrong merge method", badly_merged)
+            summarise(f"**Wrong merge method.** {badly_merged}.")
     tags = [ref["ref"].removeprefix("refs/tags/") for ref in api(f"repos/{repository}/git/matching-refs/tags/v")]
     milestones = api(f"repos/{repository}/milestones?state=all&per_page=100")
     on_main = os.environ["GITHUB_REF"] == "refs/heads/main"
@@ -190,7 +226,7 @@ def plan_command(out: Path) -> None:
     else:
         say("notice", "No release", plan.reason)
     out.mkdir(parents=True, exist_ok=True)
-    (out / "plan.json").write_text(json.dumps({"pull": pull, "milestone": plan.milestone}), "utf-8")
+    (out / "plan.json").write_text(json.dumps({"pull": pull, "milestone": plan.milestone, "badly_merged": badly_merged}), "utf-8")
     if "GITHUB_OUTPUT" in os.environ:
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
             print(f"version={version}", file=file)
@@ -202,6 +238,9 @@ def plan_command(out: Path) -> None:
 def notes_command(out: Path, version: str, image: str = "") -> None:
     repository = os.environ["GITHUB_REPOSITORY"]
     saved = json.loads((out / "plan.json").read_text("utf-8"))
+    # On the page of the run, and not in the notes, which are for users.
+    if saved["badly_merged"]:
+        summarise(f"**Wrong merge method.** {saved['badly_merged']}.")
     issues = []
     if milestone := saved["milestone"]:
         issues = api(f"repos/{repository}/issues?milestone={milestone['number']}&state=closed&per_page=100")
