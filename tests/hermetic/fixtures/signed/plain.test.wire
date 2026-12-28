@@ -1,0 +1,10 @@
+; plain.test. Written by regenerate.py. Do not edit.
+a.b.ent.plain.test. 300 1 c0000207 ; A 192.0.2.7
+alias.plain.test. 300 5 0377777705706c61696e047465737400 ; CNAME www.plain.test.
+ns1.plain.test. 300 1 7f42000c ; A 127.66.0.12
+plain.test. 300 2 036e733105706c61696e047465737400 ; NS ns1.plain.test.
+plain.test. 300 6 036e733105706c61696e0474657374000561646d696e05706c61696e0474657374000000000100000e1000000258000151800000012c ; SOA ns1.plain.test. admin.plain.test. 1 3600 600 86400 300
+signed.plain.test. 300 5 03777777046e736563047465737400 ; CNAME www.nsec.test.
+tonx.plain.test. 300 5 076d697373696e6705706c61696e047465737400 ; CNAME missing.plain.test.
+www.plain.test. 300 1 c0000206 ; A 192.0.2.6
+www.plain.test. 300 16 05706c61696e ; TXT "plain"

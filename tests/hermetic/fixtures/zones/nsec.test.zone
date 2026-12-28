@@ -1,0 +1,21 @@
+; A leaf signed with NSEC. nsec3.test.zone holds the same names.
+$TTL 300
+@          SOA    ns1 admin 1 3600 600 86400 300
+@          NS     ns1
+ns1        A      127.66.0.10
+www        A      192.0.2.1
+www        TXT    "hello"
+other      A      192.0.2.2
+both       A      192.0.2.3
+both       AAAA   2001:db8::3
+alias      CNAME  www
+tonx       CNAME  missing
+ext        CNAME  www.remote.lab.
+extnx      CNAME  missing.remote.lab.
+insecure   CNAME  www.plain.test.
+*.wild     A      192.0.2.4
+*.wcname   CNAME  www
+a.b.ent    A      192.0.2.5
+real.wcname A    192.0.2.10
+aboth      CNAME  both
+towild     CNAME  one.wild

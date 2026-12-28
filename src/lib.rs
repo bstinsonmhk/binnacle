@@ -17,6 +17,7 @@
 
 pub mod app;
 pub mod cache;
+pub mod client;
 pub mod config;
 pub mod dns;
 pub mod metrics;
