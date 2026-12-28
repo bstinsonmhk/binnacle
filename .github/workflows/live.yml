@@ -205,7 +205,7 @@ jobs:
         continue-on-error: true
         timeout-minutes: 12
         run: |
-          /usr/bin/python3 ci/live/explain_retries.py out/results.json out/binnacle.log out/port53.pcap || true
+          /usr/bin/python3 ci/live/explain_attempts.py out/results.json out/binnacle.log out/port53.pcap || true
           docker stop dns >/dev/null || true
           ci/live/explain-wrong.sh binnacle-dns:ci out/results.json out/explain
           sudo chown -R "$USER" out
