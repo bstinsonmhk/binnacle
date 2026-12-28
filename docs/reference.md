@@ -200,7 +200,7 @@ Requests that are refused without a lookup are not in the log, only in `binnacle
 | The directory cannot be written, or the disk is full | One error in the log, `binnacle_query_log_up` is 0, and it is tried again, at least every 30 seconds |
 | The file is damaged | It is renamed to `query-log.sqlite3.corrupt`, replacing an earlier one, and a new log starts. The renamed file is deleted after the retention time, or earlier if both together exceed the size limit. |
 | The file is from a newer version, or not a query log | It is left alone, and there is no log until you move it away |
-| The file is deleted while the server runs | A new one starts within about 10 seconds |
+| The file is deleted while the server runs | A new one starts within about 10 seconds. If the `-wal` or `-shm` file beside it is deleted, other programs may miss queries, or fail to open the log, for about as long. Then everything is there again, but a program that had the log open all the time has to open it again. |
 
 The directory must be on a local file system: SQLite's write-ahead log does not work over NFS or SMB. `--anonymise-clients` applies to new queries. It does not change what is already stored. If you turn the log off, the file stays as it is until you delete it.
 

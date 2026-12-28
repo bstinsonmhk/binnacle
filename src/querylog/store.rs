@@ -165,12 +165,31 @@ pub struct Maintained {
     pub full: bool,
 }
 
+/// What became of the files of an open database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Files {
+    /// They are where they were.
+    Intact,
+    /// The database itself was deleted or replaced.
+    Gone,
+    /// The database is there, but not the files beside it. We still see what is in
+    /// the write-ahead log, and nobody else does.
+    Detached,
+}
+
+/// Identifies the database and the two files that SQLite keeps beside it for as long
+/// as it is open.
+fn inodes(path: &Path) -> std::io::Result<[u64; 3]> {
+    let inode = |end| fs::metadata(beside(path, end)).map(|file| file.ino());
+    Ok([inode("")?, inode("-wal")?, inode("-shm")?])
+}
+
 /// The open database.
 pub struct Store {
     connection: Connection,
     path: PathBuf,
-    /// Tells whether the file at `path` is still the one we have open.
-    inode: u64,
+    /// Tell whether the files at `path` are still those we have open.
+    inodes: [u64; 3],
     /// What to delete until the lower mark is reached.
     pruning: Option<Pruned>,
 }
@@ -181,18 +200,26 @@ impl Store {
         let connection = schema::open(path)?;
         Ok(Self {
             connection,
-            inode: fs::metadata(path)?.ino(),
+            inodes: inodes(path)?,
             path: path.to_owned(),
             pruning: None,
         })
     }
 
-    /// Whether the file was deleted or replaced. Writing to it would then succeed,
+    /// Whether the files were deleted or replaced. Writing to them would then succeed,
     /// and lead nowhere.
-    pub fn is_gone(&self) -> bool {
-        match fs::metadata(&self.path) {
-            Ok(now) => now.ino() != self.inode,
-            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    pub fn files(&self) -> Files {
+        let [main, wal, shm] = self.inodes;
+        let same = |end, inode| match fs::metadata(beside(&self.path, end)) {
+            Ok(now) => now.ino() == inode,
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        };
+        if !same("", main) {
+            Files::Gone
+        } else if same("-wal", wal) && same("-shm", shm) {
+            Files::Intact
+        } else {
+            Files::Detached
         }
     }
 
@@ -411,7 +438,7 @@ impl Store {
     ///
     /// Does not wait for readers. If one is in the way, SQLite moves what it can, and
     /// the next round of maintenance tries again. Returns whether it is empty now.
-    fn checkpoint(&self) -> Result<bool, StoreError> {
+    pub fn checkpoint(&self) -> Result<bool, StoreError> {
         self.connection.busy_timeout(Duration::ZERO)?;
         let blocked = self
             .connection

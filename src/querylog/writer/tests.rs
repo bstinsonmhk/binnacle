@@ -234,6 +234,93 @@ fn a_deleted_log_is_started_again() {
     assert_eq!(count(&store, "SELECT count(*) FROM queries"), second + 1000);
 }
 
+/// A writer without its thread, to decide what happens in between.
+fn by_hand(path: &Path) -> Writer {
+    let settings = Settings {
+        path: path.to_owned(),
+        limits: Limits {
+            retention: Duration::from_secs(30 * 86_400),
+            max_bytes: 1 << 30,
+        },
+        anonymise: false,
+        run: run(),
+    };
+    Writer::new(settings, LogMetrics::register(&mut Registry::default()))
+}
+
+/// Stores ten queries.
+fn write_ten(writer: &mut Writer, first: u64) {
+    let names = (0..10).map(|n| record(&format!("n{n}.test."), SystemTime::now()));
+    writer.batch = events(first, names);
+    writer.write().unwrap();
+}
+
+/// What another program finds, or `None` if it cannot even open the log.
+fn seen(path: &Path) -> Option<i64> {
+    let reader = schema::open_read_only(path).ok()?;
+    let sql = "SELECT count(*) FROM query_log";
+    reader.query_row(sql, (), |row| row.get(0)).ok()
+}
+
+/// `rm query-log.sqlite3*` takes the files one by one, the database first. If the
+/// writer starts a new log in between, its other files are deleted at once.
+#[test]
+fn a_new_log_survives_the_end_of_the_deletion() {
+    for lost in [&["-wal"][..], &["-shm"], &["-shm", "-wal"]] {
+        let directory = Directory::new();
+        let path = directory.log();
+        let mut writer = by_hand(&path);
+        write_ten(&mut writer, 0);
+        fs::remove_file(&path).unwrap();
+        writer.maintain().unwrap();
+        for suffix in lost {
+            fs::remove_file(schema::beside(&path, suffix)).unwrap();
+        }
+        write_ten(&mut writer, 10);
+        writer.maintain().unwrap();
+        // While the writer goes on.
+        assert_eq!(seen(&path), Some(10), "{lost:?}");
+        write_ten(&mut writer, 20);
+        assert_eq!(seen(&path), Some(20), "{lost:?}");
+        assert_eq!(writer.metrics.errors.get(), 0);
+        // And after a restart.
+        drop(writer);
+        assert_eq!(rows(&path), 20);
+    }
+}
+
+/// Somebody was reading when the files went. Nothing is lost, but it takes until they
+/// are done.
+#[test]
+fn a_reader_only_delays_the_rescue_of_a_new_log() {
+    let directory = Directory::new();
+    let path = directory.log();
+    let mut writer = by_hand(&path);
+    write_ten(&mut writer, 0);
+    let reader = schema::open_read_only(&path).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM queries")
+        .unwrap();
+    write_ten(&mut writer, 10);
+    fs::remove_file(schema::beside(&path, "-wal")).unwrap();
+    fs::remove_file(schema::beside(&path, "-shm")).unwrap();
+    assert!(!writer.maintain().unwrap());
+    assert!(writer.full, "nothing may be added");
+
+    drop(reader);
+    writer.maintain().unwrap();
+    assert!(!writer.full);
+    assert_eq!(seen(&path), Some(20));
+    drop(writer);
+    let store = Store::open(&path).unwrap();
+    let whole: String = store
+        .connection()
+        .query_row("PRAGMA integrity_check", (), |row| row.get(0))
+        .unwrap();
+    assert_eq!(whole, "ok");
+    assert_eq!(rows(&path), 20);
+}
+
 /// SQLite reports a database that may not grow as it does a full disk.
 #[test]
 fn a_full_disk_stops_the_log_and_loses_nothing_stored() {
