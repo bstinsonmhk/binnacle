@@ -4,7 +4,7 @@ Binnacle (`binnacle-dns`) is a DNS server written in Rust. Today it is a caching
 
 **Why another one?** Most homelab DNS servers are built around one primary. To run two, you copy the primary's settings to a replica, with a built-in feature or a separate tool. Binnacle is meant to run as several equal instances that use one shared store of records, with no primary.
 
-**That shared part is not built yet.** Milestone 1 of 9, the resolver, is done. Blocking and the query log, which make up milestone 2, work and are being reviewed. An instance today knows nothing about any other instance and serves no local names.
+**That shared part is not built yet.** Milestones 1 and 2 of 9 are done: the resolver, and blocking with the query log. An instance today knows nothing about any other instance and serves no local names.
 
 ## Should you use it?
 
@@ -228,7 +228,7 @@ Milestones 1 and 2 exist. Everything below them is a plan and may change.
 | | Milestone | State |
 | --- | --- | --- |
 | 1 | **Resolver core:** recursion, DNSSEC, cache, metrics | done |
-| 2 | **Blocking and query log:** blocklists, allowlist, a log of queries | works, being reviewed |
+| 2 | **Blocking and query log:** blocklists, allowlist, a log of queries | done |
 | 3 | **Caching and performance:** tuned defaults and an enforced speed target | not built |
 | 4 | **Local zone and deployment:** a configuration file kept in Git ("seed file"), local names, Helm chart for k3s | not built |
 | 5 | **Encrypted transport:** DNS over HTTPS for clients, and forwarding to other resolvers over it | not built |
