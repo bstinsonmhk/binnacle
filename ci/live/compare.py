@@ -726,19 +726,40 @@ def _check_with_cd(
 # --- The whole run -----------------------------------------------------------
 
 
-def decide(results: list[Result], group: dict) -> tuple[int, list[str]]:
-    """The exit code for a group, and why. Red outranks inconclusive."""
-    gating = [r for r in results if r.row.gate]
-    red = [
-        f"{r.row.id} {r.row.name} {r.row.type} is {r.verdict}"
-        for r in results
-        if (r.row.gate and r.verdict in RED_VERDICTS) or r.verdict == "STALE-KNOWN"
-    ]
-    retried = [r.row.id for r in gating if r.verdict == "PASS-ON-RETRY"]
-    if len(retried) > MAX_RETRY_PASSES:
-        red.append(f"{len(retried)} rows passed only on a retry: {', '.join(retried)}")
+def got_nowhere(seen: Observation) -> bool:
+    """No reply, or a SERVFAIL that does not blame DNSSEC."""
+    return not seen.answered or (seen.rcode == "SERVFAIL" and not seen.says_bogus)
 
+
+def zones(rows: list[Row]) -> str:
+    """The domains that rows are in, by their last two labels, most rows first."""
+    count = Counter(".".join(row.name.rstrip(".").split(".")[-2:]) or "." for row in rows)
+    return ", ".join(f"{zone} ({n})" for zone, n in count.most_common())
+
+
+def decide(results: list[Result], group: dict, self_check: bool = False) -> tuple[int, list[str]]:
+    """The exit code for a group, and why. Red outranks inconclusive.
+
+    In a self-check the subject is a second Unbound. If that gets no answer, or
+    gets it late, the network is to blame, so it is inconclusive and not red. Two
+    Unbounds that answer differently are still red: then the comparison is wrong.
+    """
+    gating = [r for r in results if r.row.gate]
+    red = []
     unclear = []
+    for r in results:
+        if (r.row.gate and r.verdict in RED_VERDICTS) or r.verdict == "STALE-KNOWN":
+            late = self_check and (r.verdict == "SLOW" or got_nowhere(r.last.subject))
+            why = f"{r.row.id} {r.row.name} {r.row.type} is {r.verdict}"
+            (unclear if late else red).append(why)
+    retried = [r for r in gating if r.verdict == "PASS-ON-RETRY"]
+    if len(retried) > MAX_RETRY_PASSES:
+        why = f"{len(retried)} rows passed only on a retry: {', '.join(r.row.id for r in retried)}"
+        # An answer that changed is a finding. One that was missing is not.
+        failed = [a for r in retried for a in r.attempts if a.verdict in ("WRONG", "DISAGREE")]
+        late = self_check and all(got_nowhere(a.subject) for a in failed)
+        (unclear if late else red).append(why)
+
     if not gating:
         unclear.append("no gating rows ran")
     else:
@@ -754,6 +775,9 @@ def decide(results: list[Result], group: dict) -> tuple[int, list[str]]:
     confirmed = {r.row.name for r in results if r.confirmed_bogus}
     if len(confirmed) < (floor := group.get("min_confirmed_bogus", 0)):
         unclear.append(f"only {len(confirmed)} names were confirmed bogus; at least {floor} are needed")
+    if self_check and unclear:
+        late_rows = [r.row for r in results if r.verdict not in ("PASS", "KNOWN")]
+        unclear.append(f"domains to look at: {zones(late_rows) or 'none'}")
 
     if red:
         return RED, red + [f"also inconclusive: {why}" for why in unclear]
@@ -905,6 +929,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", type=Path, help="write everything observed to this file")
     parser.add_argument("--summary", type=Path, help="append a Markdown table to this file")
     parser.add_argument("--no-retries", action="store_true", help="judge the first attempt")
+    parser.add_argument(
+        "--self-check", action="store_true", help="the subject is a second Unbound, not Binnacle"
+    )
     parser.add_argument("--witness", action="store_true", help="ask dns.google about odd rows")
     args = parser.parse_args(argv)
     args.started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -950,7 +977,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             time.sleep(PACING)
 
-    status, why = decide(results, group)
+    status, why = decide(results, group, args.self_check)
+    if args.self_check and status != GREEN:
+        why.append("Binnacle took no part in this check, so this says nothing against it")
     title = f"{args.label} against Unbound, group {args.group}"
     print()
     for result in results:
