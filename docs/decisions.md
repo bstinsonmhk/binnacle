@@ -4,7 +4,7 @@ Choices that shape the project. The first list describes the code today. **Every
 
 ## In the code today
 
-- **Names:** the repository is `bstinsonmhk/binnacle`. The crate, binary and image are `binnacle-dns`. Published images will be `ghcr.io/bstinsonmhk/binnacle-dns`, starting with version 0.2.0.
+- **Names:** the repository is `bstinsonmhk/binnacle`. The crate, binary and image are `binnacle-dns`. Published images are `ghcr.io/bstinsonmhk/binnacle-dns`, starting with version 0.2.0.
 - **First target:** a k3s cluster of ordinary x86 mini PCs. The arm64 image is built as well, and gets a short test in an emulator. No speed is promised for small boards such as the Raspberry Pi.
 - **Recursion:** Hickory DNS, behind an interface of our own so that it can be replaced. Its recursive resolver is labelled experimental.
 - **DNSSEC cryptography:** `ring` rather than `aws-lc-rs`. It cross-compiles to arm64 with only a C compiler. It is also smaller: a minimal validating resolver was 2.8 MB with `ring` and 5.0 MB with `aws-lc-rs` (amd64, December 2026).
