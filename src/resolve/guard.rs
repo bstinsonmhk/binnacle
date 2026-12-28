@@ -29,7 +29,7 @@ use std::{
     fmt,
     future::Future,
     io,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering::Relaxed},
@@ -48,10 +48,13 @@ use hickory_proto::{
 };
 use hickory_resolver::{
     ConnectionProvider, PoolContext,
-    config::ConnectionConfig,
-    net::{NetError, xfer::DnsHandle},
+    config::{ConnectionConfig, ProtocolConfig},
+    net::{NetError, runtime::RuntimeProvider, xfer::DnsHandle},
 };
-use tokio::{sync::Notify, time::timeout};
+use tokio::{
+    sync::Notify,
+    time::{sleep, timeout},
+};
 
 use super::{
     denial::signature,
@@ -70,6 +73,20 @@ pub(super) const MAX_REPLY_RECORDS: usize = 500;
 
 /// How long one server may take to accept a connection, and again to answer.
 pub(super) const SERVER_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// How long to wait for a reply over UDP before trying TCP as well.
+const UDP_PATIENCE: Duration = Duration::from_millis(750);
+
+/// How long to wait before asking again a server that has more to say than it sends
+/// over UDP, but cannot be reached over TCP.
+///
+/// Servers that limit their rate of replies do this: they drop most of what is
+/// above the limit, and truncate the rest to make genuine clients use TCP.
+const PAUSES: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+];
 
 /// How long to pass over a server that did not answer.
 const SUSPICION: Duration = Duration::from_secs(60);
@@ -95,6 +112,8 @@ const MAX_REFERRAL_RECORDS: usize = 40;
 struct Memory {
     /// Servers that did not answer, and when they were first silent.
     silent: Mutex<HashMap<IpAddr, Instant>>,
+    /// Whether servers accept TCP connections, and when that was found out.
+    tcp: Mutex<HashMap<IpAddr, (Instant, bool)>>,
     /// What the parent said about a zone's name servers, and when.
     referrals: Mutex<HashMap<Name, (Instant, DnsResponse)>>,
 }
@@ -117,6 +136,19 @@ impl Memory {
 
     fn answered(&self, server: IpAddr) {
         locked(&self.silent).remove(&server);
+    }
+
+    fn accepts_tcp(&self, server: IpAddr) -> Option<bool> {
+        let (since, accepts) = locked(&self.tcp).get(&server).copied()?;
+        (since.elapsed() < SUSPICION).then_some(accepts)
+    }
+
+    fn remember_tcp(&self, server: IpAddr, accepts: bool) {
+        let mut tcp = locked(&self.tcp);
+        tcp.retain(|_, (since, _)| since.elapsed() < SUSPICION);
+        if tcp.len() < MAX_REMEMBERED {
+            tcp.insert(server, (Instant::now(), accepts));
+        }
     }
 
     /// Remembers a referral to `zone`, if `response` is one.
@@ -180,8 +212,25 @@ fn remaining_ttl(since: Instant, referral: &DnsResponse) -> u32 {
     ttl.saturating_sub(age)
 }
 
+/// A reply that says nothing.
+fn nothing(question: &Query) -> Message {
+    let mut message = Message::query().into_response();
+    message.queries = vec![question.clone()];
+    message
+}
+
 fn is_ns_of(record: &Record, zone: &Name) -> bool {
     record.record_type() == RecordType::NS && record.name == *zone
+}
+
+/// Whether questions for this type are about where zones begin.
+fn is_about_cuts(kind: RecordType) -> bool {
+    matches!(kind, RecordType::NS | RecordType::DS)
+}
+
+/// Whether questions for this type are about how to validate something else.
+fn is_about_keys(kind: RecordType) -> bool {
+    matches!(kind, RecordType::DS | RecordType::DNSKEY)
 }
 
 fn count(response: &DnsResponse) -> usize {
@@ -304,11 +353,7 @@ impl Usage {
         let settled = locked(&self.walk).settled(question.name())?;
         match settled {
             Settled::Cut => memory.referral(question),
-            Settled::NoCut => {
-                let mut nothing = Message::query().into_response();
-                nothing.queries = vec![question.clone()];
-                DnsResponse::from_message(nothing).ok()
-            }
+            Settled::NoCut => DnsResponse::from_message(nothing(question)).ok(),
         }
     }
 
@@ -317,7 +362,7 @@ impl Usage {
         if self.queries.fetch_add(1, Relaxed) >= MAX_UPSTREAM_QUERIES {
             return Err("upstream queries");
         }
-        if matches!(question.query_type(), RecordType::DS | RecordType::DNSKEY) {
+        if is_about_keys(question.query_type()) {
             let zone = question.name();
             let mut secured = locked(&self.secured);
             if !secured.contains(zone) {
@@ -361,8 +406,8 @@ impl Usage {
             if let Some(referral) = memory.referral(question) {
                 return Ok(referral);
             }
-            let is_about_cuts = matches!(question.query_type(), RecordType::NS | RecordType::DS);
-            let is_bearable = is_about_cuts || matches!(objection, Objection::SaysNothing);
+            let is_bearable =
+                is_about_cuts(question.query_type()) || matches!(objection, Objection::SaysNothing);
             if !is_bearable || !self.tolerates() {
                 return Err(NetError::from(io::Error::other(objection.to_string())));
             }
@@ -464,6 +509,19 @@ impl fmt::Display for Objection {
 fn prune(question: &Query, response: &mut DnsResponse) {
     let (name, kind) = (question.name(), question.query_type());
     let is_proof = |kind| matches!(kind, RecordType::NSEC | RecordType::NSEC3);
+    // Hickory takes any NS record in a reply without an answer for a referral, and
+    // fails unless it was looking for one. But servers also add their own zone's to
+    // a denial, and old ones refer to the child when asked for its DS record.
+    let is_denial = response.authoritative
+        || (response.authorities.iter()).any(|record| record.record_type() == RecordType::SOA);
+    if response.answers.is_empty() && (is_about_cuts(kind) || is_denial) {
+        response
+            .authorities
+            .retain(|record| match record.record_type() {
+                RecordType::NS => kind == RecordType::NS && record.name == *name,
+                _ => true,
+            });
+    }
     if kind != RecordType::NS {
         // Only a referral needs addresses.
         response.additionals.clear();
@@ -475,7 +533,7 @@ fn prune(question: &Query, response: &mut DnsResponse) {
             });
         }
     }
-    if !matches!(kind, RecordType::DS | RecordType::DNSKEY) {
+    if !is_about_keys(kind) {
         return;
     }
     let may_sign = |signer: &Name| {
@@ -522,7 +580,7 @@ impl<P> Guard<P> {
 }
 
 impl<P: ConnectionProvider> ConnectionProvider for Guard<P> {
-    type Conn = GuardedConnection<P::Conn>;
+    type Conn = GuardedConnection<P::Conn, P::RuntimeProvider>;
     type FutureConn = BoxFuture<'static, Result<Self::Conn, NetError>>;
     type RuntimeProvider = P::RuntimeProvider;
 
@@ -534,15 +592,25 @@ impl<P: ConnectionProvider> ConnectionProvider for Guard<P> {
     ) -> Result<Self::FutureConn, NetError> {
         let connecting = self.provider.new_connection(ip, config, context)?;
         let memory = self.memory.clone();
+        let runtime = self.runtime_provider().clone();
+        let address = SocketAddr::new(ip, config.port);
+        let over_udp = matches!(config.protocol, ProtocolConfig::Udp);
         Ok(async move {
             // Checked here too, because a connection may be all there is to wait for.
-            let tolerates = CURRENT.try_with(|usage| !memory.is_silent(ip) || usage.tolerates());
+            let tolerates = if over_udp {
+                Ok(true)
+            } else {
+                CURRENT.try_with(|usage| !memory.is_silent(ip) || usage.tolerates())
+            };
             if tolerates == Ok(false) {
                 return Err(NetError::Timeout);
             }
             match timeout(SERVER_TIMEOUT, connecting).await {
                 Ok(connection) => Ok(GuardedConnection {
                     connection: connection?,
+                    runtime,
+                    address,
+                    over_udp,
                     server: ip,
                     memory,
                 }),
@@ -563,13 +631,16 @@ impl<P: ConnectionProvider> ConnectionProvider for Guard<P> {
 
 /// A connection whose requests are counted, timed and inspected.
 #[derive(Clone)]
-pub(super) struct GuardedConnection<H> {
+pub(super) struct GuardedConnection<H, R> {
     connection: H,
+    runtime: R,
+    address: SocketAddr,
+    over_udp: bool,
     server: IpAddr,
     memory: Arc<Memory>,
 }
 
-impl<H: DnsHandle> DnsHandle for GuardedConnection<H> {
+impl<H: DnsHandle, R: RuntimeProvider> DnsHandle for GuardedConnection<H, R> {
     type Response = BoxStream<'static, Result<DnsResponse, NetError>>;
     type Runtime = H::Runtime;
 
@@ -584,7 +655,11 @@ impl<H: DnsHandle> DnsHandle for GuardedConnection<H> {
                 return Ok(settled);
             }
             // As if it had timed out again: the pool moves on to the next server.
-            if connection.memory.is_silent(connection.server) && !usage.tolerates() {
+            // Not with keys: Hickory would call the zone bogus, and remember it.
+            if connection.memory.is_silent(connection.server)
+                && !is_about_keys(question.query_type())
+                && !usage.tolerates()
+            {
                 return Err(NetError::Timeout);
             }
             if connection.look_ahead(&usage, &question, &request).await?
@@ -611,7 +686,7 @@ impl<H: DnsHandle> DnsHandle for GuardedConnection<H> {
     }
 }
 
-impl<H: DnsHandle> GuardedConnection<H> {
+impl<H: DnsHandle, R: RuntimeProvider> GuardedConnection<H, R> {
     /// Asks about a longer name than `question` does, if [`Walk`] recommends it.
     /// Returns whether it did.
     async fn look_ahead(
@@ -629,6 +704,9 @@ impl<H: DnsHandle> GuardedConnection<H> {
         let probe = Query::query(further.clone(), RecordType::NS);
         let request = DnsRequest::from_query(probe.clone(), *request.options());
         let response = self.exchange(usage, &probe, request).await?;
+        if response.truncation {
+            return Ok(false);
+        }
         // Whatever is wrong with it, `learn` finds nothing of use in it then.
         let cut = locked(&usage.walk).learn(question.name(), &further, &response);
         if let Some(cut) = cut {
@@ -637,7 +715,30 @@ impl<H: DnsHandle> GuardedConnection<H> {
         Ok(true)
     }
 
+    /// Asks this server, and gets as much out of UDP as possible if it does not
+    /// accept TCP. A truncated reply makes the pool ask again over TCP.
     async fn exchange(
+        &self,
+        usage: &Usage,
+        question: &Query,
+        request: DnsRequest,
+    ) -> Result<DnsResponse, NetError> {
+        let mut last = Err(NetError::Timeout);
+        for pause in PAUSES {
+            if !pause.is_zero() {
+                sleep(pause).await;
+            }
+            let response = self.exchange_once(usage, question, request.clone()).await?;
+            let is_final = !response.truncation || !self.over_udp || self.accepts_tcp().await;
+            last = Ok(response);
+            if is_final {
+                break;
+            }
+        }
+        last
+    }
+
+    async fn exchange_once(
         &self,
         usage: &Usage,
         question: &Query,
@@ -647,7 +748,23 @@ impl<H: DnsHandle> GuardedConnection<H> {
             return Err(usage.exceed(limit).await);
         }
         let mut replies = self.connection.send(request);
-        match timeout(SERVER_TIMEOUT, replies.next()).await {
+        // Large replies may get lost on the way every time.
+        let tcp_instead = async {
+            sleep(UDP_PATIENCE).await;
+            if !self.over_udp || !self.accepts_tcp().await {
+                std::future::pending::<()>().await;
+            }
+        };
+        let reply = tokio::select! {
+            biased;
+            reply = timeout(SERVER_TIMEOUT, replies.next()) => reply,
+            () = tcp_instead => {
+                let mut truncated = nothing(question);
+                truncated.metadata.truncation = true;
+                return Ok(DnsResponse::from_message(truncated)?);
+            }
+        };
+        match reply {
             Ok(Some(Ok(response))) => {
                 self.memory.answered(self.server);
                 Ok(undo_random_case(response))
@@ -660,5 +777,16 @@ impl<H: DnsHandle> GuardedConnection<H> {
             Ok(Some(Err(error))) => Err(error),
             Ok(None) => Err(NetError::ConnectionClosed),
         }
+    }
+
+    /// Whether this server can be reached over TCP. Finds out if necessary.
+    async fn accepts_tcp(&self) -> bool {
+        if let Some(known) = self.memory.accepts_tcp(self.server) {
+            return known;
+        }
+        let connecting = (self.runtime).connect_tcp(self.address, None, Some(UDP_PATIENCE));
+        let accepts = connecting.await.is_ok();
+        self.memory.remember_tcp(self.server, accepts);
+        accepts
     }
 }
