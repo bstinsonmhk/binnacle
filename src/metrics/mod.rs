@@ -3,17 +3,24 @@
 //! | Name | Type | Labels |
 //! | --- | --- | --- |
 //! | `binnacle_queries_total` | counter | `type`, `rcode`, `outcome` |
+//! | `binnacle_query_failures_total` | counter | `reason` |
+//! | `binnacle_requests_rejected_total` | counter | `reason` |
+//! | `binnacle_tcp_connections_rejected_total` | counter | `reason` |
 //! | `binnacle_query_duration_seconds` | histogram | `outcome` |
 //! | `binnacle_upstream_duration_seconds` | histogram | |
 //! | `binnacle_cache_lookups_total` | counter | `result` (`hit`, `stale`, `miss`) |
 //! | `binnacle_cache_entries` | gauge | |
+//!
+//! Every DNS request that arrives is counted once, in `queries_total` if it went
+//! through the pipeline and in `requests_rejected_total` if it did not.
 //!
 //! The hit rate is `cache_lookups_total{result="hit"}` over the sum of all
 //! results; Prometheus computes rates better than we can.
 //!
 //! Label values must come from a fixed set. A client chooses the record type, so
 //! a type outside `record_type_label`'s list is counted as `other`; otherwise
-//! one device could create 65,536 time series.
+//! one device could create 65,536 time series. Never add a label for the client,
+//! the name or the upstream server.
 
 use std::sync::Arc;
 
@@ -39,8 +46,9 @@ use crate::{
 
 /// Bucket bounds in seconds: fine enough below a millisecond to see a cached
 /// answer, and reaching past the point where a client gives up.
-const LATENCY_BUCKETS: [f64; 14] = [
-    0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 1.0, 5.0, 10.0,
+const LATENCY_BUCKETS: [f64; 17] = [
+    0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05,
+    0.1, 0.25, 1.0, 5.0, 10.0,
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, EncodeLabelSet)]
@@ -60,10 +68,102 @@ struct ResultLabel {
     result: &'static str,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash, EncodeLabelSet)]
+struct ReasonLabel {
+    reason: &'static str,
+}
+
+/// Why a DNS request did not reach the pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rejection {
+    /// The client is not on the access list.
+    ClientNotAllowed,
+    /// Not a readable request with one question, or from an impossible address.
+    Malformed,
+    /// It was a response.
+    NotAQuery,
+    /// An operation other than QUERY.
+    OpCode,
+    /// An EDNS version we do not know.
+    EdnsVersion,
+    /// A class other than IN.
+    Class,
+    /// A type that is a request for something else, such as a zone transfer.
+    RecordType,
+    /// The client did not ask for recursion.
+    NoRecursion,
+    /// An ANY query, which gets a minimal answer instead of a lookup.
+    Any,
+    /// Too many UDP queries in progress, in total or for this client.
+    Overloaded,
+}
+
+impl Rejection {
+    const ALL: [Self; 10] = [
+        Self::ClientNotAllowed,
+        Self::Malformed,
+        Self::NotAQuery,
+        Self::OpCode,
+        Self::EdnsVersion,
+        Self::Class,
+        Self::RecordType,
+        Self::NoRecursion,
+        Self::Any,
+        Self::Overloaded,
+    ];
+
+    fn label(self) -> ReasonLabel {
+        let reason = match self {
+            Self::ClientNotAllowed => "client_not_allowed",
+            Self::Malformed => "malformed",
+            Self::NotAQuery => "not_a_query",
+            Self::OpCode => "opcode",
+            Self::EdnsVersion => "edns_version",
+            Self::Class => "class",
+            Self::RecordType => "type",
+            Self::NoRecursion => "no_recursion",
+            Self::Any => "any",
+            Self::Overloaded => "overloaded",
+        };
+        ReasonLabel { reason }
+    }
+}
+
+/// Why a TCP connection for DNS was closed at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcpRejection {
+    /// The client is not on the access list.
+    ClientNotAllowed,
+    /// Too many connections in total.
+    TooMany,
+    /// Too many connections from this client.
+    TooManyFromClient,
+}
+
+impl TcpRejection {
+    const ALL: [Self; 3] = [
+        Self::ClientNotAllowed,
+        Self::TooMany,
+        Self::TooManyFromClient,
+    ];
+
+    fn label(self) -> ReasonLabel {
+        let reason = match self {
+            Self::ClientNotAllowed => "client_not_allowed",
+            Self::TooMany => "too_many",
+            Self::TooManyFromClient => "too_many_from_client",
+        };
+        ReasonLabel { reason }
+    }
+}
+
 /// The process's metrics. Shared through an `Arc`; every method takes `&self`.
 pub struct Metrics {
     registry: Registry,
     queries: Family<QueryLabels, Counter>,
+    query_failures: Family<ReasonLabel, Counter>,
+    requests_rejected: Family<ReasonLabel, Counter>,
+    connections_rejected: Family<ReasonLabel, Counter>,
     query_duration: Family<OutcomeLabel, Histogram>,
     upstream_duration: Histogram,
     cache_lookups: Family<ResultLabel, Counter>,
@@ -76,6 +176,17 @@ impl Metrics {
     pub fn new(cache: CachingResolver) -> Self {
         let mut registry = Registry::with_prefix(PROJECT_NAME.to_ascii_lowercase());
         let queries = Family::default();
+        let query_failures = Family::default();
+        let requests_rejected = Family::<ReasonLabel, Counter>::default();
+        let connections_rejected = Family::<ReasonLabel, Counter>::default();
+        // These start at zero rather than appearing with the first rejection,
+        // because Prometheus cannot see a counter's first step otherwise.
+        for rejection in Rejection::ALL {
+            drop(requests_rejected.get_or_create(&rejection.label()));
+        }
+        for rejection in TcpRejection::ALL {
+            drop(connections_rejected.get_or_create(&rejection.label()));
+        }
         let query_duration = Family::new_with_constructor(new_histogram as fn() -> Histogram);
         let upstream_duration = new_histogram();
         let cache_lookups = Family::default();
@@ -87,8 +198,24 @@ impl Metrics {
             queries.clone(),
         );
         registry.register(
+            "query_failures",
+            "Queries with the outcome failed, by reason",
+            query_failures.clone(),
+        );
+        registry.register(
+            "requests_rejected",
+            "DNS requests that were not looked up, by reason",
+            requests_rejected.clone(),
+        );
+        registry.register(
+            "tcp_connections_rejected",
+            "TCP connections for DNS that were closed at once, by reason",
+            connections_rejected.clone(),
+        );
+        registry.register(
             "query_duration_seconds",
-            "Time from receiving a query to having its reply",
+            "Time from having read a query to having its reply. Leaves out waiting in the \
+             socket, reading, writing and sending, so clients see more",
             query_duration.clone(),
         );
         registry.register(
@@ -110,6 +237,9 @@ impl Metrics {
         Self {
             registry,
             queries,
+            query_failures,
+            requests_rejected,
+            connections_rejected,
             query_duration,
             upstream_duration,
             cache_lookups,
@@ -128,6 +258,11 @@ impl Metrics {
                 outcome,
             })
             .inc();
+        if let Some(reason) = record.failure_reason() {
+            self.query_failures
+                .get_or_create(&ReasonLabel { reason })
+                .inc();
+        }
         self.query_duration
             .get_or_create(&OutcomeLabel { outcome })
             .observe(record.total.as_secs_f64());
@@ -142,6 +277,20 @@ impl Metrics {
         };
         self.cache_lookups
             .get_or_create(&ResultLabel { result })
+            .inc();
+    }
+
+    /// Counts one DNS request that did not reach the pipeline.
+    pub fn reject(&self, rejection: Rejection) {
+        self.requests_rejected
+            .get_or_create(&rejection.label())
+            .inc();
+    }
+
+    /// Counts one TCP connection that was closed at once.
+    pub fn reject_connection(&self, rejection: TcpRejection) {
+        self.connections_rejected
+            .get_or_create(&rejection.label())
             .inc();
     }
 
@@ -229,7 +378,7 @@ fn response_code_label(response_code: ResponseCode) -> &'static str {
 mod tests {
     use std::{
         net::{IpAddr, Ipv4Addr},
-        time::Duration,
+        time::{Duration, SystemTime},
     };
 
     use hickory_proto::rr::DNSClass;
@@ -237,7 +386,8 @@ mod tests {
     use super::*;
     use crate::{
         dns::{DnssecStatus, QueryFlags, Question},
-        pipeline::{Stage, Transport},
+        pipeline::{PolicyMatch, Source, Stage, Transport},
+        resolve::ResolveError,
     };
 
     fn empty_cache() -> CachingResolver {
@@ -247,6 +397,8 @@ mod tests {
     fn record(record_type: RecordType) -> QueryRecord {
         QueryRecord {
             client: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            peer: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            received: SystemTime::now(),
             transport: Transport::Udp,
             question: Question {
                 name: "example.com.".parse().unwrap(),
@@ -256,12 +408,15 @@ mod tests {
             flags: QueryFlags::default(),
             response_code: ResponseCode::ServFail,
             dnssec: DnssecStatus::Unchecked,
+            extended_error: None,
             stage: Stage::Resolver,
+            source: Source::Recursion,
+            policy: PolicyMatch::default(),
             outcome: Outcome::Failed,
             cache: CacheLookup::Miss,
             total: Duration::from_millis(3),
             upstream: Some(Duration::from_millis(2)),
-            error: None,
+            error: Some(ResolveError::Timeout),
         }
     }
 
@@ -272,10 +427,27 @@ mod tests {
         let text = metrics.render().unwrap();
         for line in [
             r#"binnacle_queries_total{type="A",rcode="SERVFAIL",outcome="failed"} 1"#,
+            r#"binnacle_query_failures_total{reason="timeout"} 1"#,
             r#"binnacle_query_duration_seconds_count{outcome="failed"} 1"#,
             "binnacle_upstream_duration_seconds_count 1",
             r#"binnacle_cache_lookups_total{result="miss"} 1"#,
             "binnacle_cache_entries 0",
+        ] {
+            assert!(text.lines().any(|l| l == line), "no {line:?} in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn rejections_are_counted_from_zero() {
+        let metrics = Metrics::new(empty_cache());
+        metrics.reject(Rejection::Malformed);
+        metrics.reject_connection(TcpRejection::TooMany);
+        let text = metrics.render().unwrap();
+        for line in [
+            r#"binnacle_requests_rejected_total{reason="malformed"} 1"#,
+            r#"binnacle_requests_rejected_total{reason="overloaded"} 0"#,
+            r#"binnacle_tcp_connections_rejected_total{reason="too_many"} 1"#,
+            r#"binnacle_tcp_connections_rejected_total{reason="client_not_allowed"} 0"#,
         ] {
             assert!(text.lines().any(|l| l == line), "no {line:?} in:\n{text}");
         }

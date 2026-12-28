@@ -7,19 +7,26 @@ use tokio::{net::TcpListener, sync::oneshot, time::timeout};
 use crate::{
     cache::CachingResolver,
     config::Config,
-    metrics::{self, Metrics},
+    metrics::Metrics,
     pipeline::Pipeline,
     resolve,
-    server::{DnsHandler, DnsServer, DnsSockets},
+    server::{
+        AccessList, DnsServer, DnsSockets, Edge,
+        http::{self, LimitedListener, Readiness},
+    },
 };
 
 /// The log message that announces each bound socket. The fields `service` and
 /// `address` follow it. Tests find the chosen ports by it.
 pub const LISTENING: &str = "listening";
 
-/// How long shutdown may take before remaining connections are dropped.
-/// Kubernetes kills a pod after 30 seconds.
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long queries in progress may take to finish at shutdown. Nearly the time
+/// that a client waits, and far below the 30 seconds after which Kubernetes kills
+/// a pod.
+const DNS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// How long HTTP requests may take to finish after that.
+const HTTP_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Why the server could not start or did not keep running.
 #[derive(Debug, thiserror::Error)]
@@ -53,6 +60,17 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
             "recursion overrides are active; they are meant for testing"
         );
     }
+    for network in config
+        .allow_clients
+        .iter()
+        .filter(|net| net.prefix_len() == 0)
+    {
+        tracing::warn!(
+            %network,
+            "everybody may use this server; if it can be reached from the internet, it will be \
+             abused to attack others"
+        );
+    }
     let answers = CachingResolver::new(resolve::build(&config.recursion)?);
     let metrics = Arc::new(Metrics::new(answers.clone()));
     let pipeline = Arc::new(Pipeline::new(answers));
@@ -83,34 +101,41 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
     }
     tracing::info!(service = "http", address = %http_address, "{LISTENING}");
 
-    let mut dns = DnsServer::start(sockets, DnsHandler::new(pipeline, metrics.clone()));
+    let edge = Edge::new(
+        AccessList::new(config.allow_clients),
+        pipeline,
+        metrics.clone(),
+    );
+    let mut dns = DnsServer::start(sockets, edge);
+    let readiness = Arc::new(Readiness::default());
     let (stop_http, http_stopping) = oneshot::channel::<()>();
     let mut http = tokio::spawn(
-        axum::serve(http, metrics::router(metrics))
-            .with_graceful_shutdown(async {
-                // An error means the sender is gone, which is also a reason to stop.
-                let _ = http_stopping.await;
-            })
-            .into_future(),
+        axum::serve(
+            LimitedListener::new(http),
+            http::router(metrics, readiness.clone()),
+        )
+        .with_graceful_shutdown(async {
+            // An error means the sender is gone, which is also a reason to stop.
+            let _ = http_stopping.await;
+        })
+        .into_future(),
     );
 
     tokio::select! {
         () = shutdown => {}
-        result = dns.wait() => return Err(AppError::DnsStopped(describe(result))),
+        reason = dns.failed() => return Err(AppError::DnsStopped(reason)),
         result = &mut http => return Err(AppError::HttpStopped(describe(result))),
     }
 
+    // HTTP goes last, to report that this instance is not ready meanwhile.
     tracing::info!("shutting down");
+    readiness.stop();
+    if !dns.stop(DNS_SHUTDOWN_TIMEOUT).await {
+        tracing::warn!("some queries took too long to finish and were dropped");
+    }
     let _ = stop_http.send(());
-    let stopped = timeout(SHUTDOWN_TIMEOUT, async {
-        if let Err(error) = dns.stop().await {
-            tracing::warn!(%error, "DNS listeners did not stop cleanly");
-        }
-        let _ = http.await;
-    })
-    .await;
-    if stopped.is_err() {
-        tracing::warn!("shutdown timed out; dropping remaining connections");
+    if timeout(HTTP_SHUTDOWN_TIMEOUT, http).await.is_err() {
+        tracing::debug!("dropped open HTTP connections");
     }
     Ok(())
 }

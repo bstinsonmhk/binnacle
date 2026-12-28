@@ -99,6 +99,7 @@ dependencies = [
  "moka",
  "once_cell",
  "prometheus-client",
+ "socket2",
  "thiserror",
  "tokio",
  "tracing",

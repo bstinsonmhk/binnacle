@@ -67,6 +67,9 @@ pub struct Reply {
     pub authoritative: bool,
     /// What validation concluded.
     pub dnssec: DnssecStatus,
+    /// More about a failure than the response code can say. Sent to clients that
+    /// use EDNS.
+    pub extended_error: Option<ExtendedError>,
 }
 
 impl Reply {
@@ -78,6 +81,53 @@ impl Reply {
             authorities: Vec::new(),
             authoritative: false,
             dnssec: DnssecStatus::Unchecked,
+            extended_error: None,
         }
     }
+
+    /// The same reply with an extended error attached.
+    pub fn with_error(mut self, error: ExtendedError) -> Self {
+        self.extended_error = Some(error);
+        self
+    }
+}
+
+/// An Extended DNS Error code (RFC 8914), limited to the ones we can mean.
+///
+/// `error as u16` is the code on the wire. Only the code is ever sent: the
+/// optional text would have to come from somewhere, and text from another name
+/// server must not be passed on as if it were ours.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum ExtendedError {
+    /// A failure no other code describes.
+    Other = 0,
+    /// The answer is older than its TTL allows.
+    StaleAnswer = 3,
+    /// DNSSEC validation failed, for a reason not covered below.
+    DnssecBogus = 6,
+    /// A signature needed for validation has expired.
+    SignatureExpired = 7,
+    /// A signature needed for validation is not valid yet.
+    SignatureNotYetValid = 8,
+    /// The parent's DS record matches no DNSKEY of the zone.
+    DnskeyMissing = 9,
+    /// A zone that must be signed sent no signatures.
+    RrsigsMissing = 10,
+    /// The proof that a name or type does not exist is missing.
+    NsecMissing = 12,
+    /// An earlier failure, remembered for a few seconds.
+    CachedError = 13,
+    /// The name is on a blocklist.
+    Blocked = 15,
+    /// This client may not use this server.
+    Prohibited = 18,
+    /// The client did not ask for recursion, and that is all we do.
+    NotAuthoritative = 20,
+    /// This server does not implement what was asked.
+    NotSupported = 21,
+    /// No name server for the zone answered.
+    NoReachableAuthority = 22,
+    /// A name server answered with something unusable.
+    NetworkError = 23,
 }
