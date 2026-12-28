@@ -1,0 +1,38 @@
+name: Work item
+description: A piece of work for the agents, ready to be picked up
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What
+      description: What to build, change or find out
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: What is wrong or missing without it, and how we know
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+      description: What somebody else can check, such as a test, a CI run or a number
+    validations:
+      required: true
+  - type: input
+    id: owner
+    attributes:
+      label: Owner
+      description: The role that does it. The board shows this line.
+      placeholder: resolver developer
+    validations:
+      required: true
+  - type: input
+    id: depends
+    attributes:
+      label: Depends on
+      description: Issues or events that have to come first. Leave it empty if there are none.
+      placeholder: "#17"

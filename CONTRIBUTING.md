@@ -33,10 +33,26 @@ cargo test
 
 `cargo test` needs no internet. [docs/testing.md](docs/testing.md) explains the tests, including those that run only in GitHub Actions. Add a test for what you change, and update the documentation in the same pull request.
 
-## Issues and the internal ledger
+## How the agents work with issues
 
-Binnacle is built with AI coding agents, which keep a working list of review findings while a milestone is in progress. That list is not in the repository. Issues are the public record:
+Binnacle is built with AI coding agents, under the maintainer's review. Every piece of their work is an issue first. A "Work item" says what, why, when it is done, who owns it and what it depends on. The owner is a role, such as "resolver developer".
 
-- A finding that is fixed within the same milestone stays in the working list.
-- A finding that is still open when the milestone's pull request is opened gets an issue, and the list notes its number.
-- At each milestone pull request the two are compared, and every open entry must have an issue or a written reason.
+| Step | Who | Status label |
+| --- | --- | --- |
+| Not ready to start | | none: the backlog |
+| Ready to start | Coordinator | `status:ready` |
+| Work begins. Each owner has at most one issue here. | Owner | `status:in-progress` |
+| The report is a comment on the issue: what changed, what was run, what is not verified, doubts | Owner | `status:in-review` |
+| Waits for something else. The issue says what. | Owner | `status:blocked` |
+| Merged into the development branch, and closed with that commit as evidence. Or sent back, with what is missing. | Coordinator | closed |
+
+- **A closed issue can still be missing from `main`.** The fix gets there with the milestone's pull request.
+- **A finding in somebody else's area becomes an issue for that owner,** not a remark in a report.
+- **A vulnerability that is not fixed yet never becomes a public issue.** It goes to the coordinator, and [SECURITY.md](SECURITY.md) applies.
+
+Each milestone has a board, which its `tracking` issue links to. It is made from the labels, so change those and not the board:
+
+```sh
+tools/board.py move bstinsonmhk/binnacle 17 in-review
+tools/board.py update bstinsonmhk/binnacle MILESTONE BOARD_ISSUE
+```
