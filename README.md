@@ -162,7 +162,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Binnacle is a personal homelab project with one maintainer. It is built with AI coding agents, under the maintainer's review. Issues and pull requests are both welcome, and are reviewed as time allows.
+Binnacle is a personal homelab project with one maintainer. It is built with AI coding agents, under the maintainer's review. Issues and pull requests are both welcome, and are reviewed as time allows. [CONTRIBUTING.md](CONTRIBUTING.md) says how.
 
 To report a security problem, see [SECURITY.md](SECURITY.md). Please do not open a public issue for it.
 
