@@ -32,7 +32,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
-        atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -57,6 +57,7 @@ use tokio::{
 };
 
 use super::{
+    ResolveStats,
     denial::signature,
     walk::{Settled, Walk},
 };
@@ -248,6 +249,7 @@ tokio::task_local! {
 /// charged to whichever sent it, and only that one sees the trouble noted here.
 #[derive(Debug, Default)]
 pub(super) struct Usage {
+    stats: Arc<ResolveStats>,
     queries: AtomicU32,
     /// The limit that ended this query.
     exceeded: OnceLock<&'static str>,
@@ -265,7 +267,20 @@ pub(super) struct Usage {
     walk: Mutex<Walk>,
 }
 
+/// Counts one more, for metrics.
+fn count_one(counter: &AtomicU64) {
+    counter.fetch_add(1, Relaxed);
+}
+
 impl Usage {
+    /// Also counts in `stats`.
+    pub(super) fn new(stats: Arc<ResolveStats>) -> Self {
+        Self {
+            stats,
+            ..Self::default()
+        }
+    }
+
     /// Runs `resolution`, charging what it sends to `self`. `None` if it hit a
     /// limit, which ends it at once: Hickory by itself would carry on.
     pub(super) async fn track<F: Future>(self: &Arc<Self>, resolution: F) -> Option<F::Output> {
@@ -312,9 +327,28 @@ impl Usage {
     /// None of this weakens validation, which sees the result as it would any
     /// other reply.
     pub(super) fn try_again(&self) -> bool {
-        self.exceeded().is_none()
+        let tries = self.exceeded().is_none()
             && self.held_back.load(Relaxed)
-            && !self.second_attempt.swap(true, Relaxed)
+            && !self.second_attempt.swap(true, Relaxed);
+        if tries {
+            count_one(&self.stats.second_attempts);
+        }
+        tries
+    }
+
+    /// Notes that a server did not answer in time.
+    fn time_out(&self) {
+        self.timed_out.store(true, Relaxed);
+        count_one(&self.stats.timeouts);
+    }
+
+    /// Whether to pass over a server that was silent recently.
+    fn skips(&self, server: IpAddr, memory: &Memory) -> bool {
+        let skips = memory.is_silent(server) && !self.tolerates();
+        if skips {
+            count_one(&self.stats.servers_skipped);
+        }
+        skips
     }
 
     /// Whether to put up with something odd. If not, notes that it was an option.
@@ -362,6 +396,7 @@ impl Usage {
         if self.queries.fetch_add(1, Relaxed) >= MAX_UPSTREAM_QUERIES {
             return Err("upstream queries");
         }
+        count_one(&self.stats.queries);
         if is_about_keys(question.query_type()) {
             let zone = question.name();
             let mut secured = locked(&self.secured);
@@ -379,7 +414,9 @@ impl Usage {
 
     /// Ends the client query because of `limit`.
     async fn exceed(&self, limit: &'static str) -> NetError {
-        let _ = self.exceeded.set(limit);
+        if self.exceeded.set(limit).is_ok() {
+            count_one(&self.stats.limits_reached);
+        }
         self.stop.notify_one();
         // Control has to get back to `track`. Others who share this request go on
         // with the error, which is not a transport error: asking more servers
@@ -434,6 +471,7 @@ impl Usage {
         let code = response.response_code;
         if !matches!(code, ResponseCode::NoError | ResponseCode::NXDomain) {
             self.failure_code.store(code.into(), Relaxed);
+            count_one(&self.stats.refusals);
             return Some(Objection::Fails(code));
         }
         if code == ResponseCode::NXDomain || !response.answers.is_empty() {
@@ -597,12 +635,7 @@ impl<P: ConnectionProvider> ConnectionProvider for Guard<P> {
         let over_udp = matches!(config.protocol, ProtocolConfig::Udp);
         Ok(async move {
             // Checked here too, because a connection may be all there is to wait for.
-            let tolerates = if over_udp {
-                Ok(true)
-            } else {
-                CURRENT.try_with(|usage| !memory.is_silent(ip) || usage.tolerates())
-            };
-            if tolerates == Ok(false) {
+            if !over_udp && CURRENT.try_with(|usage| usage.skips(ip, &memory)) == Ok(true) {
                 return Err(NetError::Timeout);
             }
             match timeout(SERVER_TIMEOUT, connecting).await {
@@ -616,7 +649,7 @@ impl<P: ConnectionProvider> ConnectionProvider for Guard<P> {
                 }),
                 Err(_) => {
                     memory.silent(ip);
-                    let _ = CURRENT.try_with(|usage| usage.timed_out.store(true, Relaxed));
+                    let _ = CURRENT.try_with(|usage| usage.time_out());
                     Err(NetError::Timeout)
                 }
             }
@@ -656,9 +689,8 @@ impl<H: DnsHandle, R: RuntimeProvider> DnsHandle for GuardedConnection<H, R> {
             }
             // As if it had timed out again: the pool moves on to the next server.
             // Not with keys: Hickory would call the zone bogus, and remember it.
-            if connection.memory.is_silent(connection.server)
-                && !is_about_keys(question.query_type())
-                && !usage.tolerates()
+            if !is_about_keys(question.query_type())
+                && usage.skips(connection.server, &connection.memory)
             {
                 return Err(NetError::Timeout);
             }
@@ -771,7 +803,7 @@ impl<H: DnsHandle, R: RuntimeProvider> GuardedConnection<H, R> {
             }
             Ok(Some(Err(NetError::Timeout))) | Err(_) => {
                 self.memory.silent(self.server);
-                usage.timed_out.store(true, Relaxed);
+                usage.time_out();
                 Err(NetError::Timeout)
             }
             Ok(Some(Err(error))) => Err(error),

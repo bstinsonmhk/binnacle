@@ -26,7 +26,7 @@ use super::{
 use crate::{
     client::ClientGroup,
     dns::{DnssecStatus, Question, Reply},
-    resolve::{ResolveError, ResolveRequest, Resolver},
+    resolve::{ResolveError, ResolveRequest, ResolveStats, Resolver},
 };
 
 /// How long a client waits for a fresh answer when there is a stale one.
@@ -139,6 +139,7 @@ struct Counters {
     shed_over_share: AtomicU64,
     deadline_timeouts: AtomicU64,
     prefetches: AtomicU64,
+    resolver: ResolveStats,
 }
 
 impl CachingResolver {
@@ -261,6 +262,7 @@ impl CachingResolver {
             deadline_timeouts: counters.deadline_timeouts.load(Relaxed),
             prefetches: counters.prefetches.load(Relaxed),
             evictions,
+            resolver: counters.resolver.counts(),
         }
     }
 
@@ -433,6 +435,7 @@ impl Shared {
             count(&self.counters.prefetches);
         }
         let started = Instant::now();
+        let before = request.stats.counts();
         // A resolver should not panic. One that does is a failure like any other,
         // so that whatever set it off cannot be repeated at full speed.
         // Unwinding cannot leave anything half done here: we hold nothing.
@@ -449,6 +452,10 @@ impl Shared {
             }
         };
         let landed = now + started.elapsed();
+        // The difference, in case the request was used before.
+        self.counters
+            .resolver
+            .add(request.stats.counts().since(before));
         match result {
             Ok(mut reply) => {
                 let lifetime = self.store.apply_policy(&mut reply, question);
@@ -536,6 +543,7 @@ mod tests {
     use crate::{
         cache::testing::{ME, bogus, client, positive, question, reply, ttl},
         dns::QueryFlags,
+        resolve::ResolveCounts,
     };
 
     const S: Duration = Duration::from_secs(1);
@@ -558,8 +566,13 @@ mod tests {
     where
         F: Fn(usize) -> Result<Reply, ResolveError> + Send + Sync + 'static,
     {
-        async fn resolve(&self, _: &ResolveRequest) -> Result<Reply, ResolveError> {
+        async fn resolve(&self, request: &ResolveRequest) -> Result<Reply, ResolveError> {
             let call = self.calls.fetch_add(1, Relaxed);
+            let one = ResolveCounts {
+                queries: 1,
+                ..ResolveCounts::default()
+            };
+            request.stats.add(one);
             tokio::time::sleep(self.delay).await;
             (self.f)(call)
         }
@@ -596,6 +609,7 @@ mod tests {
         ResolveRequest {
             question: question(name),
             flags: QueryFlags::default(),
+            stats: Arc::default(),
         }
     }
 
@@ -826,6 +840,30 @@ mod tests {
             assert!(client.await.unwrap().reply.is_ok());
         }
         assert_eq!((fake.calls(), resolver.stats().shed), (2, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_the_resolver_did_is_counted_once_however_it_ends() {
+        let (resolver, fake) = rig(S, |call| match call {
+            0 => Err(ResolveError::Timeout),
+            1 => panic!("as a test"),
+            _ => Ok(positive(300)),
+        });
+        let t = now();
+        // The same request each time: only what is new may be added.
+        let request = request();
+        for call in 0..3 {
+            let _ = resolver.answer(&request, ME, t + 60 * call * S).await;
+        }
+        // From the cache, and coalesced.
+        let _ = resolver.answer(&request, ME, t + 121 * S).await;
+        let others: Vec<_> = (0..5)
+            .map(|_| ask(&resolver, request_for("b.test."), t))
+            .collect();
+        for other in others {
+            other.await.unwrap();
+        }
+        assert_eq!((fake.calls(), resolver.stats().resolver.queries), (4, 4));
     }
 
     #[tokio::test(start_paused = true)]

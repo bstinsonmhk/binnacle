@@ -24,7 +24,7 @@ use hickory_resolver::{
 use tokio::time::timeout;
 
 use super::{
-    ResolveError, ResolveRequest, Resolver,
+    ResolveCounts, ResolveError, ResolveRequest, Resolver,
     fake::{Fate, Internet, Mood, TTL, Zone, a, cname, name},
     guard::{MAX_UPSTREAM_QUERIES, Usage},
     recursor::HickoryResolver,
@@ -78,6 +78,7 @@ fn request(name: &str, record_type: RecordType) -> ResolveRequest {
             class: DNSClass::IN,
         },
         flags: QueryFlags::default(),
+        stats: Arc::default(),
     }
 }
 
@@ -1218,6 +1219,65 @@ async fn giving_up_stops_the_queries() {
         after.is_empty(),
         "still sent after the caller left: {after:?}"
     );
+}
+
+// ------------------------------------------------------------ statistics
+
+impl Lab {
+    /// What a question costs, given up on after `patience`.
+    async fn counts(&self, name: &str, patience: Duration) -> ResolveCounts {
+        let request = request(name, A);
+        let _ = timeout(patience, self.resolver.resolve(&request)).await;
+        request.stats.counts()
+    }
+}
+
+const PATIENT: Duration = Duration::from_secs(10);
+
+#[tokio::test]
+async fn queries_are_counted_as_the_servers_see_them() {
+    let lab = valid().await;
+    for name in ["www.signed.test.", "nope.signed.test.", "www.signed.test."] {
+        lab.internet.take_log();
+        let counts = lab.counts(name, PATIENT).await;
+        let expected = ResolveCounts {
+            queries: lab.internet.take_log().len() as u64,
+            ..ResolveCounts::default()
+        };
+        assert_eq!(counts, expected, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn trouble_with_servers_is_counted() {
+    let refuses = [Mood::Fails(ResponseCode::Refused)];
+    let zone = leaf(Zone::unsigned("plain.test.")).servers(&refuses);
+    let lab = Lab::new([zone]).await;
+    let counts = lab.counts("www.plain.test.", PATIENT).await;
+    assert!(counts.refusals >= 2, "{counts:?}");
+    assert_eq!((counts.second_attempts, counts.timeouts), (1, 0));
+
+    let zone = leaf(Zone::unsigned("plain.test.")).servers(&[Mood::Silent]);
+    let lab = Lab::new([zone.without_tcp()]).await;
+    // Counted although the caller leaves before there is a result.
+    let counts = lab
+        .counts("www.plain.test.", Duration::from_millis(400))
+        .await;
+    assert!(counts.queries > 0, "{counts:?}");
+    assert_eq!(counts.timeouts, 0);
+    let counts = lab.counts("www.plain.test.", PATIENT).await;
+    assert!(counts.timeouts > 0, "{counts:?}");
+    let counts = lab.counts("other.plain.test.", PATIENT).await;
+    assert!(counts.servers_skipped > 0, "{counts:?}");
+}
+
+#[test]
+fn a_limit_is_counted_once() {
+    on_a_small_stack(|| async {
+        let (zones, name) = nested(12);
+        let lab = Lab::with_zones(zones).await;
+        assert_eq!(lab.counts(&name, PATIENT).await.limits_reached, 1);
+    });
 }
 
 // ------------------------------------------------------------ long names
