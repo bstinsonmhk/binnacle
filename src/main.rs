@@ -1,7 +1,7 @@
 //! The `binnacle-dns` binary.
 #![forbid(unsafe_code)]
 
-use std::{env, io::Write, process::ExitCode};
+use std::{env, io::Write, num::NonZeroUsize, process::ExitCode, thread};
 
 use binnacle_dns::{
     PROJECT_NAME, app,
@@ -10,10 +10,14 @@ use binnacle_dns::{
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::{filter::Targets, layer::SubscriberExt, util::SubscriberInitExt};
 
-/// Hickory logs two lines per query at INFO and warns about every upstream
-/// hiccup, with the query name in it.
+/// Hickory warns about every upstream hiccup, with the query name in it. By
+/// default the log must not say who looks up what.
 const DEFAULT_LOG_FILTER: &str =
-    "info,hickory_server=warn,hickory_net=error,hickory_proto=error,hickory_resolver=error";
+    "info,hickory_net=error,hickory_proto=error,hickory_resolver=error";
+
+/// The most worker threads to start unless told otherwise. A home needs no more,
+/// and a node with 32 cores should not get 32 threads that do nothing.
+const MAX_WORKER_THREADS: usize = 4;
 
 fn main() -> ExitCode {
     let invocation = config::load(env::args().skip(1), |name| env::var(name).ok());
@@ -44,7 +48,15 @@ fn serve(config: Config) -> ExitCode {
         eprintln!("{error}");
         return ExitCode::from(2);
     }
+    let threads = config.worker_threads.map_or_else(
+        || {
+            // Takes a container's CPU limit into account.
+            thread::available_parallelism().map_or(1, |cores| cores.get().min(MAX_WORKER_THREADS))
+        },
+        NonZeroUsize::get,
+    );
     let result = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(threads)
         .enable_all()
         .build()
         .map_err(|error| format!("cannot start the async runtime: {error}"))

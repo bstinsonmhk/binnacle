@@ -8,8 +8,7 @@
 //! ```text
 //! server ──QueryContext──▶ pipeline ──▶ local zone, allowlist, blocklist
 //!   ▲                         │
-//!   │                         ├──▶ cache
-//!   │                         └──▶ resolve
+//!   │                         └──▶ cache ──on a miss──▶ resolve
 //!   └──Reply + QueryRecord────┘
 //!              │
 //!              └──▶ metrics (later: query log, SIEM events)
