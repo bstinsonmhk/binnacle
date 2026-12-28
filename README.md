@@ -4,7 +4,7 @@ Binnacle (`binnacle-dns`) is a DNS server written in Rust. Today it is a caching
 
 **Why another one?** Most homelab DNS servers are built around one primary. To run two, you copy the primary's settings to a replica, with a built-in feature or a separate tool. Binnacle is meant to run as several equal instances that use one shared store of records, with no primary.
 
-**That shared part is not built yet.** Milestone 1 of 9, the resolver, is done. Blocking and the query log, which make up milestone 2, work too. An instance today knows nothing about any other instance and serves no local names.
+**That shared part is not built yet.** Milestone 1 of 9, the resolver, is done. Blocking and the query log, which make up milestone 2, work and are being reviewed. An instance today knows nothing about any other instance and serves no local names.
 
 ## Should you use it?
 
@@ -26,7 +26,7 @@ Even once Binnacle is finished, these remain the better choice if one server is 
 - A list of networks whose clients are answered. Everybody else is refused.
 - Limits on the work that one client or one query can cause.
 - Prometheus metrics and health endpoints.
-- A container image that you build yourself. It is not published yet.
+- A container image for amd64 and arm64. Build it yourself for now; published ones start with version 0.2.0.
 
 ## Quick start
 
@@ -71,24 +71,36 @@ dig @127.0.0.1 -p 5300 www.googleadservices.com    # listed but allowed: a real 
 
 ### In a container
 
+Build the image, then start it with a blocklist, a query log and a volume to keep both:
+
 ```sh
 docker build -t binnacle-dns .
 docker run -d --name binnacle \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 192.168.1.10:53:1053/udp -p 192.168.1.10:53:1053/tcp \
   -p 127.0.0.1:8080:8080 \
-  binnacle-dns
+  -v binnacle-state:/state \
+  binnacle-dns \
+  --state-dir /state \
+  --blocklist https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts \
+  --query-log
 ```
 
-Replace `192.168.1.10` with the address of your machine. Inside the container Binnacle listens on port 1053, runs as a normal user and needs no capabilities. Flags go after the image name. There is no Helm chart yet.
+Replace `192.168.1.10` with the address of your machine. Flags for Binnacle go after the image name. Leave out `--query-log` if you do not want a [record of who looks up what](#logs-and-privacy). Without any of the last three flags, the container only resolves names and stores nothing.
 
-To keep copies of blocklists, or a [query log](#logs-and-privacy), mount a directory that user 65532 can write to:
+- Inside the container, Binnacle listens on port 1053, runs as user 65532 and needs no capabilities.
+- If you mount a directory of your own instead of a named volume, that user must be able to write to it: `sudo chown 65532 DIRECTORY`.
+- The image is based on Red Hat's Universal Base Image 9. On amd64 it needs a processor with the x86-64-v2 instructions, which some very old or small ones lack.
+
+To read the query log, copy it out while the container is stopped:
 
 ```sh
-mkdir -p state && sudo chown 65532 state
-# add to docker run, before the image name:   -v "$PWD/state:/state"
-# and after it:                               --state-dir /state --blocklist URL
+docker stop binnacle
+docker cp binnacle:/state/query-log.sqlite3 .
+docker start binnacle
 ```
+
+There is no Helm chart yet.
 
 ## Settings
 
@@ -118,11 +130,12 @@ There is no built-in list. Each `--blocklist URL` adds one, and every list is do
 - **A blocked name gets the answer `0.0.0.0` or `::`,** and no records for other types. With `--block-response nxdomain` it does not exist at all. Devices may keep the answer for 2 seconds, so an exception works at once after the restart that adds it.
 - **The state directory** (`--state-dir`) keeps the last good copy of each list. With it, Binnacle blocks from the first query after a restart, even without a network. Without it, nothing is blocked after a start until the lists are downloaded. The log says so.
 - **If a download fails,** the last good copy stays in use and Binnacle tries again.
+- **Logs and metrics show a short label, not the URL of a list,** because a URL can contain a secret. The label is the server and a hash, such as `https://raw.githubusercontent.com#cd5109f9`.
 - **Lists from your own network** need `--allow-blocklist-net 192.168.1.0/24`, and `--allow-http-blocklists` if the server has no HTTPS.
 
 Known limits:
 
-- **You trust the authors of your lists.** They decide what is blocked. A list of domains that contains `co.uk` blocks every name under it. Only single words, such as `com`, are skipped.
+- **You trust the authors of your lists.** They decide what is blocked. A list of domains that contains `co.uk` blocks every name under it. Only single words, such as `com` or `*.com`, are skipped.
 - **A list that shrinks by more than half is refused,** because that usually means a broken download. If it really did shrink, restart once with `--blocklist-min-percent 0`.
 - **Blocking the top of a signed zone blocks its keys too.** If a hosts file lists `example.com`, devices or forwarders that check DNSSEC themselves cannot check `www.example.com` either, although it is not listed. Allow `example.com` if that hurts.
 - **Aliases are not followed.** If a name that is not listed points to one that is, it is not blocked.
@@ -160,20 +173,30 @@ This listener has no authentication, and the client list does not apply to it. I
 
 ### Logs and privacy
 
-By default, Binnacle does not record who asks or what they ask for. Two options do:
+By default, Binnacle does not record who asks or what they ask for. These options do:
 
-- **`--query-log` keeps a query log**, an SQLite file with every query and the address of the client. It needs `--state-dir` for a place to put it. It keeps 30 days and at most 1 GiB; `--query-log-days` and `--query-log-max-mib` change that. Only the user that runs Binnacle can read the file.
-- **`--query-events` prints every query as JSON** on stdout, where container platforms collect it.
+| Option | Where it goes |
+| --- | --- |
+| `--query-log` | `query-log.sqlite3` in the state directory. It needs `--state-dir`. |
+| `--query-events` | One line of JSON per query on stdout, which container platforms usually store |
+| `RUST_LOG=debug`, or `binnacle_dns=debug` in it | Names and some client addresses in the messages on stderr. For finding faults only. |
 
-`--anonymise-clients` shortens the addresses in both to their network. If the log cannot be written, DNS goes on without it. [docs/reference.md](docs/reference.md#query-log) has the columns and what happens when the disk is full.
+**The query log shows which device looked up what, and when.** Think about who in your home should know that it is on. It is an SQLite file that is not encrypted, and only the user that runs Binnacle and administrators can read it.
 
-In a container, a named volume saves you the `chown`. The image declares one at `/state`, but stores nothing until you ask for it:
+- **It holds full client addresses.** `--anonymise-clients` shortens them to their network, in the log and in the JSON events. It does not change what is already stored.
+- **It keeps 30 days,** and at most 1 GiB. `--query-log-days` and `--query-log-max-mib` change that.
+- **To turn it off,** restart without `--query-log`. The file stays, and nothing deletes old queries from it any more. Delete it yourself.
+
+To see the latest queries, with the `sqlite3` tool:
 
 ```sh
-docker run ... -v binnacle-state:/state binnacle-dns --state-dir /state --query-log
+sqlite3 -readonly state/query-log.sqlite3 \
+  "SELECT time, client, name, outcome FROM query_log ORDER BY id DESC LIMIT 20"
 ```
 
-Debug logging does both: `RUST_LOG=debug` and `RUST_LOG=info,binnacle_dns=debug` write names that are looked up and some client addresses. So can naming a Hickory library, as in `hickory_resolver=warn`, but a general level such as `debug` leaves those libraries silent.
+DNS never waits for the log. If the disk is full or too slow, queries go missing from the log, not from the network. [docs/reference.md](docs/reference.md#query-log) has the columns and the details.
+
+Hickory's own messages contain names too. They stay silent under a general level such as `debug`, unless you name a library, as in `hickory_resolver=warn`.
 
 Resolving names shows them to others. Name servers on the internet see the names you ask them for, unencrypted. Binnacle sends servers near the root only the part of the name they need.
 
@@ -199,19 +222,19 @@ Known limits:
 
 ## Roadmap
 
-Milestone 1 is done and milestone 2 is in progress. Everything below that is a plan and may change.
+Milestones 1 and 2 exist. Everything below them is a plan and may change.
 
 | | Milestone | State |
 | --- | --- | --- |
 | 1 | **Resolver core:** recursion, DNSSEC, cache, metrics | done |
-| 2 | **Blocking and query log:** blocklists, allowlist, a log of queries | in progress: both work, not released yet |
+| 2 | **Blocking and query log:** blocklists, allowlist, a log of queries | works, being reviewed |
 | 3 | **Caching and performance:** tuned defaults and an enforced speed target | not built |
 | 4 | **Local zone and deployment:** a configuration file kept in Git ("seed file"), local names, Helm chart for k3s | not built |
 | 5 | **Encrypted transport:** DNS over HTTPS for clients, and forwarding to other resolvers over it | not built |
 | 6 | **Web interface:** query log, allowing a blocked name, local records | not built |
 | 7 | **MCP server:** lets AI agents read statistics and make limited, attributed changes | not built |
 | 8 | **Log export:** events to Graylog and other collectors | not built |
-| 9 | **Release:** install guide, published images and chart | not built |
+| 9 | **Release:** install guide, published chart | not built |
 
 Milestone 4 is planned to be the first with local names and a k3s install.
 

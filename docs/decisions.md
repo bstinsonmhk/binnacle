@@ -4,7 +4,7 @@ Choices that shape the project. The first list describes the code today. **Every
 
 ## In the code today
 
-- **Names:** the repository is `bstinsonmhk/binnacle`. The crate, binary and image are `binnacle-dns`.
+- **Names:** the repository is `bstinsonmhk/binnacle`. The crate, binary and image are `binnacle-dns`. Published images will be `ghcr.io/bstinsonmhk/binnacle-dns`, starting with version 0.2.0.
 - **Recursion:** Hickory DNS, behind an interface of our own so that it can be replaced. Its recursive resolver is labelled experimental.
 - **DNSSEC cryptography:** `ring` rather than `aws-lc-rs`. It cross-compiles to arm64 with only a C compiler. It is also smaller: a minimal validating resolver was 2.8 MB with `ring` and 5.0 MB with `aws-lc-rs` (amd64, December 2026).
 - **Settings:** environment variables hold listen addresses, the instance name and the log filter. Flags hold the client list, everything about blocking, what the query log keeps, and test options. Blocklists, allowed names, the state directory and the switch of the query log can be given either way until the seed file exists.
@@ -14,8 +14,8 @@ Choices that shape the project. The first list describes the code today. **Every
 - **Query log:** off unless asked for, because it shows who looks up what. A state directory alone does not turn it on. SQLite, one file per instance, full client addresses, 30 days and 1 GiB by default, with an option to shorten addresses. It may lose the last moments in a power failure, which spares SD cards. If it cannot keep up or the disk is full, queries go missing from the log, and DNS never waits.
 - **Query events:** JSON on stdout, off by default, with field names of the Elastic Common Schema.
 - **The image stores nothing by default.** It declares a volume at `/state`, but whoever runs it has to name that directory, and to turn on the query log.
-- **Container images are Red Hat's.** Binnacle is compiled in Universal Base Image 9 (UBI) and runs on its smallest variant, `ubi9-micro`. Both have the same C library, so the binary fits. `ubi9-micro` has a shell but no package manager. Red Hat Hardened Images would be allowed too. Their C library is newer than UBI's, so a binary built on UBI should also run there.
-- **Rust comes from rustup,** not from Red Hat's packages, so that the image is built with the version that CI tests.
+- **Container images are Red Hat's.** Binnacle is compiled in Universal Base Image 9 (UBI) and runs on its smallest variant, `ubi9-micro`. Both have the same C library, so the binary fits. `ubi9-micro` has a shell but no package manager. Any base image has to be UBI or a Red Hat Hardened Image. On amd64, UBI 9 needs a processor with x86-64-v2.
+- **Rust comes from rustup,** not from Red Hat's packages, so that the image is built with the version that CI tests. Dependabot does not see that version, so it is raised by hand, in the Dockerfile and in `ci.yml` together.
 - **Tests:** whatever needs the internet or a container runtime runs in GitHub Actions. Everything else runs anywhere.
 - **Licence:** MIT.
 
@@ -30,4 +30,4 @@ Choices that shape the project. The first list describes the code today. **Every
 - **DNS over TLS and DNS over QUIC:** not in the first version.
 - **Log export:** Graylog will be the tested target.
 - **Performance target:** enforced on the standard GitHub Actions runner. A Raspberry Pi 4 figure will be given too, marked as unverified.
-- **Image and chart:** the image will be `ghcr.io/bstinsonmhk/binnacle-dns`, and the Helm chart `binnacle-dns`.
+- **Helm chart:** it will be called `binnacle-dns`.
