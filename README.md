@@ -135,8 +135,8 @@ There is no built-in list. Each `--blocklist URL` adds one, and every list is do
 
 Known limits:
 
-- **You trust the authors of your lists.** They decide what is blocked. A list of domains that contains `co.uk` blocks every name under it. Only single words, such as `com` or `*.com`, are skipped.
-- **A list that shrinks by more than half is refused,** because that usually means a broken download. If it really did shrink, restart once with `--blocklist-min-percent 0`.
+- **You trust the authors of your lists.** They decide what is blocked. A list of domains that contains `co.uk` blocks every name under it. Only single words, such as `com` or `*.com`, are skipped. The same goes for `github.io` and other names below which many people have sites.
+- **A list that shrinks by more than half is refused,** because that usually means a broken download. If the server sends the smaller list on three refreshes in a row, it is accepted. To accept it at once, restart with `--blocklist-min-percent 0`.
 - **Aliases are not followed.** If a name that is not listed points to one that is, it is not blocked.
 - **Changes need a restart.** There is no configuration file yet.
 

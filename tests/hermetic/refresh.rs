@@ -374,7 +374,8 @@ fn r10_a_list_that_shrank_during_a_restart_is_not_believed() {
     check_blocked(&lab.server, "v1.invalid.", A);
     eventually("fetched since the restart", || {
         let hits = web.hits("/ads").len() - before;
-        (hits >= 3).then_some(()).ok_or(format!("{hits} fetches"))
+        // The third time it would be believed.
+        (hits >= 2).then_some(()).ok_or(format!("{hits} fetches"))
     });
     check_blocked(&lab.server, "v1.invalid.", A);
     check_not_blocked(&lab.server, "small.invalid.");

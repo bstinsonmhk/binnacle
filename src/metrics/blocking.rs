@@ -8,6 +8,7 @@
 //! | `binnacle_blocklist_bytes` | gauge | `list` |
 //! | `binnacle_blocklist_rejected_entries` | gauge | `list` |
 //! | `binnacle_blocklist_age_seconds` | gauge | `list` |
+//! | `binnacle_blocklist_doublings_total` | counter | `list` |
 //! | `binnacle_blocklist_fetches_total` | counter | `list`, `result` |
 //! | `binnacle_blocklist_last_fetch_success` | gauge | `list` |
 //!
@@ -51,6 +52,7 @@ pub(super) struct BlockingMetrics {
     rejected: PerList,
     age: PerList,
     last_success: PerList,
+    doublings: Family<ListLabel, Counter>,
     fetches: Family<FetchLabels, Counter>,
 }
 
@@ -100,6 +102,12 @@ impl BlockingMetrics {
             registry.register(name, help, gauge.clone());
         }
         registry.register(
+            "blocklist_doublings",
+            "New versions with more than twice the names of the one before, which may be an \
+             attack",
+            all.doublings.clone(),
+        );
+        registry.register(
             "blocklist_fetches",
             "Attempts to refresh each blocklist, by result",
             all.fetches.clone(),
@@ -143,6 +151,11 @@ impl BlockingMetrics {
             set(&self.names, status.names as u64);
             set(&self.bytes, status.bytes as u64);
             set(&self.rejected, status.rejected);
+            // Never backwards, even if two scrapes overlap.
+            self.doublings
+                .get_or_create(&label)
+                .inner()
+                .fetch_max(status.doubled, Relaxed);
             if let Some(age) = status.age {
                 set(&self.age, age.as_secs());
             }
@@ -155,7 +168,6 @@ impl BlockingMetrics {
                     list: Arc::clone(&status.id),
                     result: result_label(result),
                 };
-                // Never backwards, even if two scrapes overlap.
                 self.fetches
                     .get_or_create(&labels)
                     .inner()
@@ -223,6 +235,7 @@ mod tests {
         }
         lists.note_attempt(0, FetchResult::Updated);
         lists.note_attempt(0, FetchResult::Failed);
+        lists.note_doubling(0);
 
         shows(&format!(
             r#"binnacle_blocked_queries_total{{list="{LIST}"}} 2"#
@@ -234,6 +247,7 @@ mod tests {
             ("rejected_entries", 1),
             ("age_seconds", 0),
             ("last_fetch_success", 0),
+            ("doublings_total", 1),
         ] {
             shows(&format!(
                 r#"binnacle_blocklist_{name}{{list="{LIST}"}} {value}"#

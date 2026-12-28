@@ -96,6 +96,15 @@ impl WireName {
             if text.len() > MAX_UNICODE_TEXT || text.contains('\\') {
                 return Err(InvalidName);
             }
+            // Decoding takes time that grows with the square of the length of a
+            // label, and a label never gets shorter by it. Not quite: accents can
+            // melt into their letters, but nobody needs a name like that.
+            if text
+                .split('.')
+                .any(|label| label.chars().count() > MAX_LABEL)
+            {
+                return Err(InvalidName);
+            }
             let decoded = Name::from_utf8(text).map_err(|_| InvalidName)?;
             for label in decoded.iter() {
                 name.push(plain(label)?)?;

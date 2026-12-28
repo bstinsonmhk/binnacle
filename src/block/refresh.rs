@@ -4,7 +4,7 @@ use std::{
     collections::hash_map::RandomState,
     hash::{BuildHasher, Hasher},
     path::Path,
-    sync::Arc,
+    sync::{Arc, PoisonError, atomic::Ordering::Relaxed},
     time::{Duration, SystemTime},
 };
 
@@ -21,6 +21,11 @@ use super::{
 /// [`LONGEST_RETRY`]. Short, because at the start the network may be a moment
 /// away.
 const FIRST_RETRY: Duration = Duration::from_secs(10);
+
+/// How often in a row a server has to send a version that is too small before we
+/// believe it. Otherwise a version that somebody padded with names would stay for
+/// good, because the honest one looks shrunken beside it.
+const SMALLER_SEEN: u32 = 3;
 
 /// The longest wait after a failure.
 const LONGEST_RETRY: Duration = Duration::from_secs(3600);
@@ -46,10 +51,15 @@ enum RefreshError {
     #[error(transparent)]
     Parse(#[from] ParseError),
     #[error(
-        "it shrank from {before} to {after} names, which looks like a mistake; to accept it, \
-         restart with a lower --blocklist-min-percent"
+        "it shrank from {before} to {after} names, which looks like a mistake; it is accepted if \
+         the server still sends it on {left} more refreshes in a row, or at once after a restart \
+         with a lower --blocklist-min-percent"
     )]
-    Shrunken { before: usize, after: usize },
+    Shrunken {
+        before: usize,
+        after: usize,
+        left: u32,
+    },
     /// Reading the list panicked, which it never should.
     #[error("internal error: {0}")]
     Internal(String),
@@ -62,6 +72,40 @@ impl RefreshError {
             | Self::Parse(_)
             | Self::Shrunken { .. } => FetchResult::Refused,
             Self::Fetch(_) | Self::Internal(_) => FetchResult::Failed,
+        }
+    }
+}
+
+/// Versions in a row that were refused because they are too small, and similar to
+/// each other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Smaller {
+    seen: u32,
+    /// The least and the most names among them.
+    least: usize,
+    most: usize,
+}
+
+impl Smaller {
+    /// Adds a version, or starts again if it is not similar to all others.
+    fn with(previous: Option<Self>, names: usize, min_percent: u8) -> Self {
+        let alone = Self {
+            seen: 1,
+            least: names,
+            most: names,
+        };
+        let Some(previous) = previous else {
+            return alone;
+        };
+        let least = previous.least.min(names);
+        let most = previous.most.max(names);
+        if is_too_small(most, least, min_percent) {
+            return alone;
+        }
+        Self {
+            seen: previous.seen + 1,
+            least,
+            most,
         }
     }
 }
@@ -98,6 +142,12 @@ impl Refresher {
     /// does not leave a moment in which nothing is blocked. It reads files and
     /// computes, so it must not run on a thread that serves queries.
     pub fn load_saved(&mut self) {
+        if let Some(Err(error)) = self.saved.as_ref().map(SavedCopies::make_private) {
+            tracing::warn!(
+                %error,
+                "cannot keep other users from reading the saved copies of the blocklists"
+            );
+        }
         for (list, known) in self.lists.lists.iter().zip(&mut self.known) {
             let id = &*list.id;
             let copy = match self
@@ -214,10 +264,17 @@ impl Shared {
         list: &List,
         known: &mut Option<Validators>,
     ) -> Result<FetchResult, RefreshError> {
-        let fetched = self.fetcher.fetch(&list.source.url, known.as_ref()).await?;
+        let fetched = self.fetcher.fetch(&list.source.url, known.as_ref()).await;
+        let fetched = fetched.map_err(RefreshError::from).inspect_err(|error| {
+            // The server sent something else, so the row of smaller versions ends.
+            if error.result() == FetchResult::Refused {
+                list.set_smaller(None);
+            }
+        })?;
         let (bytes, validators, place) = match fetched {
             Fetched::NotModified => {
                 list.confirm(SystemTime::now());
+                list.set_smaller(None);
                 self.blocking(index, |list, saved| {
                     if let Some(Err(error)) = saved.map(|saved| saved.confirm(list.source.url.as_str())) {
                         tracing::warn!(list = &*list.id, %error, "cannot note the age of a blocklist");
@@ -233,18 +290,25 @@ impl Shared {
                 place,
             } => (bytes, validators, place),
         };
-        *known = Some(self.accept(index, bytes, validators, place).await??);
+        let accepted = self.accept(index, bytes, validators, place).await?;
+        if let Err(RefreshError::Parse(_)) = &accepted {
+            list.set_smaller(None);
+        }
+        *known = accepted?;
         Ok(FetchResult::Updated)
     }
 
-    /// Reads a downloaded list, puts it to use and saves it.
+    /// Reads a downloaded list, puts it to use and saves it. Returns what to ask for
+    /// changes with. That is nothing if the list could not be saved: the next
+    /// refresh then downloads it again. Otherwise the server would only confirm it
+    /// from now on, and we would take that to be about the older copy on the disk.
     async fn accept(
         self: &Arc<Self>,
         index: usize,
         bytes: Vec<u8>,
         validators: Validators,
         place: OwnedSemaphorePermit,
-    ) -> Result<Result<Validators, RefreshError>, RefreshError> {
+    ) -> Result<Result<Option<Validators>, RefreshError>, RefreshError> {
         let shared = Arc::clone(self);
         self.blocking(index, move |list, saved| {
             // Until the text is gone, even if nobody waits for this any more.
@@ -262,8 +326,8 @@ impl Shared {
                 .load()
                 .as_ref()
                 .map_or(0, |current| current.names.len());
-            check_size(before, parsed.names.len(), min_percent)?;
-            announce(list, &parsed);
+            check_size(list, before, parsed.names.len(), min_percent)?;
+            announce(list, before, &parsed);
             list.replace(parsed, SystemTime::now());
             // In use already: a full disk should not stop a list from working.
             let url = list.source.url.as_str();
@@ -273,8 +337,9 @@ impl Shared {
                     %error,
                     "cannot save a blocklist; after a restart an older copy will be used, or none"
                 );
+                return Ok(None);
             }
-            Ok(validators)
+            Ok(Some(validators))
         })
         .await
     }
@@ -299,16 +364,51 @@ impl Shared {
     }
 }
 
-/// Refuses a version that lost too many names. That happens when a server sends
-/// half a file or a notice in place of the list.
-fn check_size(before: usize, after: usize, min_percent: u8) -> Result<(), RefreshError> {
-    if after as u128 * 100 < before as u128 * u128::from(min_percent) {
-        return Err(RefreshError::Shrunken { before, after });
+fn is_too_small(before: usize, after: usize, min_percent: u8) -> bool {
+    (after as u128 * 100) < before as u128 * u128::from(min_percent)
+}
+
+/// Refuses a version that lost too many names, unless the server insists on it.
+/// That happens when a server sends half a file or a notice in place of the list.
+fn check_size(
+    list: &List,
+    before: usize,
+    after: usize,
+    min_percent: u8,
+) -> Result<(), RefreshError> {
+    if is_too_small(before, after, min_percent) {
+        let smaller = Smaller::with(list.smaller(), after, min_percent);
+        let left = SMALLER_SEEN.saturating_sub(smaller.seen);
+        if left > 0 {
+            list.set_smaller(Some(smaller));
+            return Err(RefreshError::Shrunken {
+                before,
+                after,
+                left,
+            });
+        }
+        tracing::warn!(
+            list = &*list.id,
+            before,
+            after,
+            "a blocklist has shrunk, and the server keeps sending it like that, so it is accepted"
+        );
     }
+    list.set_smaller(None);
     Ok(())
 }
 
-fn announce(list: &List, parsed: &Parsed) {
+impl List {
+    fn smaller(&self) -> Option<Smaller> {
+        *self.smaller.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_smaller(&self, smaller: Option<Smaller>) {
+        *self.smaller.lock().unwrap_or_else(PoisonError::into_inner) = smaller;
+    }
+}
+
+fn announce(list: &List, before: usize, parsed: &Parsed) {
     let names = parsed.names.len();
     let rejected = parsed.rejected;
     tracing::info!(
@@ -318,6 +418,16 @@ fn announce(list: &List, parsed: &Parsed) {
         subdomains = parsed.names.matches_subdomains(),
         "a blocklist was updated"
     );
+    if before > 0 && names > before.saturating_mul(2) {
+        list.doubled.fetch_add(1, Relaxed);
+        tracing::warn!(
+            list = &*list.id,
+            before,
+            after = names,
+            "this blocklist has more than doubled; if names are blocked that should not be, \
+             its server may have been attacked"
+        );
+    }
     if rejected > names as u64 {
         tracing::warn!(
             list = &*list.id,

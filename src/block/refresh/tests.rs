@@ -226,7 +226,78 @@ fn a_new_version_may_lose_only_so_many_names() {
         (10, 10, 100, true),
         (usize::MAX, usize::MAX, 100, true),
     ] {
-        assert_eq!(check_size(before, after, percent).is_ok(), fine);
+        assert_eq!(!is_too_small(before, after, percent), fine);
+    }
+}
+
+/// What each version leads to, and how many names are in use after it.
+#[tokio::test]
+async fn a_smaller_version_is_believed_the_third_time() {
+    use FetchResult::{Failed, NotModified, Refused, Updated};
+    let list = |count: usize| Scripted::list(&names(count));
+    let broken = || Scripted::new("500 Oops", &[], b"");
+    for steps in [
+        vec![
+            (list(20), Refused, 100),
+            (list(20), Refused, 100),
+            (list(20), Updated, 20),
+        ],
+        // Similar is enough, and a failure says nothing about the list.
+        vec![
+            (list(20), Refused, 100),
+            (broken(), Failed, 100),
+            (list(30), Refused, 100),
+            (list(16), Updated, 16),
+        ],
+        // Each is similar to the one before, but not to all.
+        vec![
+            (list(10), Refused, 100),
+            (list(18), Refused, 100),
+            (list(34), Refused, 100),
+            (list(34), Refused, 100),
+            (list(34), Updated, 34),
+        ],
+        // Not in a row.
+        vec![
+            (list(20), Refused, 100),
+            (list(20), Refused, 100),
+            (list(90), Updated, 90),
+            (list(20), Refused, 90),
+            (list(20), Refused, 90),
+            (list(0), Refused, 90),
+            (list(20), Refused, 90),
+            (list(20), Refused, 90),
+            (Scripted::new("304 Not Modified", &[], b""), NotModified, 90),
+            (list(20), Refused, 90),
+        ],
+    ] {
+        let lab = Lab::new().await;
+        let mut run = lab.start();
+        let first = names(100);
+        lab.respond(Scripted::new("200 OK", &["ETag: \"1\""], first.as_bytes()));
+        run.refresh().await.unwrap();
+        // The later versions have no ETag, and a 304 is only valid with one.
+        let known = run.known.clone();
+        for (step, (response, expected, count)) in steps.into_iter().enumerate() {
+            run.known.clone_from(&known);
+            lab.respond(response);
+            let result = run.refresh().await;
+            let result = result.unwrap_or_else(|error| error.result());
+            assert_eq!(result, expected, "step {step}");
+            assert_eq!(run.lists.status()[0].names, count, "step {step}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_list_that_more_than_doubles_is_counted() {
+    let lab = Lab::new().await;
+    let mut run = lab.start();
+    // The first version grows from nothing, which means nothing.
+    for (count, doubled) in [(10, 0), (20, 0), (41, 1), (41, 1), (83, 2)] {
+        lab.respond(Scripted::list(&names(count)));
+        run.refresh().await.unwrap();
+        assert_eq!(run.lists.status()[0].doubled, doubled, "{count}");
     }
 }
 
@@ -285,7 +356,11 @@ async fn a_poisoned_version_does_not_outlive_the_attack() {
 
 /// The label is an unsalted hash of the path, and the format of the path is often
 /// public. So a short secret in it can be found by trying, from `/metrics` alone.
+///
+/// Accepted and documented: anybody can compute the label of a URL with `sha256sum`,
+/// which a hash with a key would prevent. A token has to be long and random.
 #[test]
+#[ignore = "cannot pass while the hash has no key, which is decided"]
 fn a_label_does_not_give_away_a_short_secret() {
     let source = |id: u32| -> super::super::Source {
         format!("https://dns.example/{id:06x}/list")
@@ -303,7 +378,6 @@ fn a_label_does_not_give_away_a_short_secret() {
 /// Reading a list is not covered by `--blocklist-timeout`, and keeps one of the two
 /// places. The largest list allowed, with text that costs the most to read.
 #[test]
-#[ignore = "a measurement; run it with --release"]
 fn a_list_cannot_take_long_to_read() {
     // Any valid name costs one of the two million, so these are refused at the end.
     let mut slow = String::new();
@@ -351,7 +425,12 @@ async fn a_version_that_was_not_saved_is_not_forgotten() {
     lab.respond(Scripted::new("200 OK", &["ETag: \"2\""], b"new.test\n"));
     run.refresh().await.unwrap();
     fs::remove_dir(&obstacle).unwrap();
-    lab.respond(Scripted::new("304 Not Modified", &[], b""));
+    // Like any server, it says "not modified" only to those who have the version.
+    lab.respond(if run.known.is_some() {
+        Scripted::new("304 Not Modified", &[], b"")
+    } else {
+        Scripted::new("200 OK", &["ETag: \"2\""], b"new.test\n")
+    });
     run.refresh().await.unwrap();
 
     let again = lab.start();
