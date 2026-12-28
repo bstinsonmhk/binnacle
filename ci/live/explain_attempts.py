@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Shows what happened when a row failed that later passed.
+"""Shows what happened during the attempts that failed in the run itself.
 
-    explain_retries.py RESULTS_JSON BINNACLE_LOG CAPTURE
+    explain_attempts.py RESULTS_JSON BINNACLE_LOG CAPTURE
 
-A new server may not fail again, so this looks at the run itself: Binnacle's log
-and its traffic with name servers during each failed attempt. They are found by
-time and not by name, because the cause is often in a question about another name.
-That works because compare.py asks one row at a time. Information only.
+For rows that are WRONG or passed only on a retry. A new server may not fail in the
+same way (explain-wrong.sh tries that), so this shows Binnacle's log and its traffic
+with name servers at the time. They are found by time and not by name, because the
+cause is often in a question about another name. That works because compare.py asks
+one row at a time. Information only.
 """
 
 from __future__ import annotations
@@ -23,12 +24,16 @@ import decode
 # Docker's default network, which the container is in.
 CONTAINERS = ipaddress.ip_network(os.environ.get("CONTAINERS", "172.17.0.0/16"))
 MAX_ROWS, MAX_QUESTIONS, MAX_LINES = 8, 60, 200
-# Seconds around an attempt. The next one starts 5 seconds later.
+# Seconds around an attempt, but never into the next question.
 BEFORE, AFTER = 0.1, 1.0
 
 
 def failed_attempts(row: dict) -> list[tuple[int, dict]]:
-    return [(n, a) for n, a in enumerate(row["attempts"], 1) if a["verdict"] in ("WRONG", "DISAGREE")]
+    """Also those that were not judged because the reference had no answer: what
+    Binnacle learned then may be why it was wrong later."""
+    return [
+        (n, a) for n, a in enumerate(row["attempts"], 1) if a["verdict"] in ("WRONG", "DISAGREE", "NETWORK")
+    ]
 
 
 def log_lines(log: str, start: float, end: float) -> list[str]:
@@ -62,11 +67,13 @@ def show_group(title: str, lines: list[str], width: int) -> None:
 
 def main(argv: list[str]) -> int:
     results, log_file, capture = map(Path, argv)
-    rows = [r for r in json.loads(results.read_text("utf-8"))["rows"] if r["verdict"] == "PASS-ON-RETRY"]
+    every_row = json.loads(results.read_text("utf-8"))["rows"]
+    rows = [r for r in every_row if r["verdict"] in ("WRONG", "PASS-ON-RETRY")]
     if not rows:
-        print("No row passed only on a retry.")
+        print("No row is WRONG or passed only on a retry.")
         return 0
-    rows.sort(key=lambda row: not row["gate"])
+    rows.sort(key=lambda row: (not row["gate"], row["verdict"] != "WRONG"))
+    starts = sorted(a["subject"]["started"] for r in every_row for a in r["attempts"])
 
     log = log_file.read_text("utf-8", "replace") if log_file.exists() else ""
     print(f"{log_file.name} has {len(log.splitlines())} lines")
@@ -82,14 +89,15 @@ def main(argv: list[str]) -> int:
         notes.append(f"cannot read {capture}: {error}")
 
     for number, row in enumerate(rows, 1):
-        print(f"\nPASS-ON-RETRY {row['id']} {row['name']} {row['type']}: {'; '.join(row['reasons'])}")
+        print(f"\n{row['verdict']} {row['id']} {row['name']} {row['type']}: {'; '.join(row['reasons'])}")
         if number > MAX_ROWS:
             print(f"  not explained, only {MAX_ROWS} rows are")
             continue
         for index, attempt in failed_attempts(row):
             seen = attempt["subject"]
             start, end = seen["started"] - BEFORE, seen["started"] + seen["ms"] / 1000 + AFTER
-            title = f"{row['id']} attempt {index}"
+            end = min([end, *(s - 0.001 for s in starts if s > seen["started"])])
+            title = f"{row['id']} original attempt {index} ({attempt['verdict']})"
             own_notes = list(notes)
             found = decode.exchanges((one for one in every if start <= one.time <= end), own_notes)
             exchange = decode.render(found, own_notes, MAX_QUESTIONS)

@@ -15,7 +15,7 @@ import decode  # noqa: E402
 import dns.flags  # noqa: E402
 import dns.message  # noqa: E402
 import dns.rrset  # noqa: E402
-import explain_retries  # noqa: E402
+import explain_attempts  # noqa: E402
 
 CLIENT, SERVER = ("172.17.0.2", 40000), ("192.0.2.53", 53)
 
@@ -144,7 +144,7 @@ class Decode(unittest.TestCase):
         self.assertIn("not a pcap file", out.getvalue())
 
 
-class Retries(unittest.TestCase):
+class OriginalAttempts(unittest.TestCase):
     """The capture starts at second 1000: 1970-01-01T00:16:40Z."""
 
     LOG = """\
@@ -155,10 +155,10 @@ class Retries(unittest.TestCase):
   and its second line
 """
 
-    def explain(self, verdict="PASS-ON-RETRY"):
+    def explain(self, verdict="PASS-ON-RETRY", attempts=("WRONG", "PASS"), step=10.0):
         attempts = [
-            {"verdict": v, "subject": {"started": 1000.0 + 10 * n, "ms": 280}}
-            for n, v in enumerate(("WRONG", "PASS"))
+            {"verdict": v, "subject": {"started": 1000.0 + step * n, "ms": 280}}
+            for n, v in enumerate(attempts)
         ]
         row = {"id": "P28", "name": "a.example.", "type": "TXT", "gate": False,
                "verdict": verdict, "reasons": ["attempt 1: why"], "attempts": attempts}  # fmt: skip
@@ -173,7 +173,7 @@ class Retries(unittest.TestCase):
             files[0].write_text(json.dumps({"rows": [row]}))
             files[1].write_text(self.LOG)
             files[2].write_bytes(capture(*packets, step=900_000))
-            explain_retries.main(list(map(str, files)))
+            explain_attempts.main(list(map(str, files)))
         return out.getvalue()
 
     def test_only_the_failed_attempt_and_only_binnacle(self):
@@ -185,7 +185,21 @@ class Retries(unittest.TestCase):
             self.assertNotIn(absent, text)
 
     def test_other_rows_are_left_alone(self):
-        self.assertEqual(self.explain("PASS"), "No row passed only on a retry.\n")
+        self.assertEqual(self.explain("PASS"), "No row is WRONG or passed only on a retry.\n")
+
+    def test_a_wrong_row_shows_attempts_that_were_not_judged_too(self):
+        text = self.explain("WRONG", ("NETWORK", "WRONG"), step=1.8)
+        self.assertIn("WRONG P28", text)
+        first, second = text.split("original attempt 2 (WRONG): Binnacle and")
+        self.assertIn("original attempt 1 (NETWORK)", first)
+        self.assertIn("during.example.", first)
+        self.assertIn("after.example.", second)
+
+    def test_the_next_question_is_not_shown(self):
+        # Ends at the next question, which is asked before the usual second is over.
+        text = self.explain("WRONG", ("WRONG", "PASS"), step=0.2)
+        self.assertIn("during.example.", text)
+        self.assertNotIn("DEBUG recursion ended", text)
 
 
 if __name__ == "__main__":
