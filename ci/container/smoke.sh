@@ -35,7 +35,7 @@ expect() {
         output=$(ask "$@" 2>&1) || true
         if grep -q "${pattern[@]}" <<<"$output"; then
             if [ "$attempt" -gt 1 ]; then
-                retried=$((retried + 1))
+                [ "${slow_zone:-}" = yes ] || retried=$((retried + 1))
                 annotate warning "Slow to answer" "$what: passed on attempt $attempt"
             fi
             echo "ok    $what"
@@ -65,8 +65,12 @@ if [ "$ready" = true ]; then
     before=$(queries_total NOERROR answered)
     expect 3 "a public name over UDP" -Fx 8.8.8.8 -- +short dns.google A
     expect 3 "a public name over TCP" -Fx 8.8.8.8 -- +short +tcp dns.google A
+    # From a hosted runner, Unbound too needed over 10 seconds for its first answer
+    # below in-addr.arpa and ip6.arpa. So a retry here is reported, not counted.
+    slow_zone=yes
     expect 3 "an IPv4 reverse name" -Fx one.one.one.one. -- +short -x 1.1.1.1
     expect 3 "an IPv6 reverse name, 34 labels" -Fx dns.google. -- +short -x 2001:4860:4860::8888
+    slow_zone=no
     expect 3 "a signed name has the AD flag" -E '^;; flags:[^;]* ad[ ;]' -- \
         +dnssec valid.extended-dns-errors.com A
     # No retries: bogus data must be refused every time.
