@@ -2,7 +2,7 @@
 
 use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
-use tokio::{net::TcpListener, sync::oneshot, time::timeout};
+use tokio::{net::TcpListener, runtime::Handle, sync::oneshot, time::timeout};
 
 use crate::{
     cache::CachingResolver,
@@ -53,7 +53,15 @@ pub enum AppError {
 }
 
 /// Runs the server until `shutdown` resolves.
-pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(), AppError> {
+///
+/// Resolutions run on the runtime of `resolutions`, which should not be this one:
+/// see [`CachingResolver::with_runtime`]. The caller owns both, because a runtime
+/// must not be dropped inside async code.
+pub async fn run(
+    config: Config,
+    resolutions: Handle,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), AppError> {
     if config.recursion.is_overridden() {
         tracing::warn!(
             overrides = ?config.recursion,
@@ -71,7 +79,7 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
              abused to attack others"
         );
     }
-    let answers = CachingResolver::new(resolve::build(&config.recursion)?);
+    let answers = CachingResolver::with_runtime(resolve::build(&config.recursion)?, resolutions);
     let metrics = Arc::new(Metrics::new(answers.clone()));
     let pipeline = Arc::new(Pipeline::new(answers));
 

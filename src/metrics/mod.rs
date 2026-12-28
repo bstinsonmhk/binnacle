@@ -17,6 +17,7 @@
 //! | `binnacle_resolutions_in_flight` | gauge | |
 //! | `binnacle_resolutions_coalesced_total` | counter | |
 //! | `binnacle_resolutions_shed_total` | counter | |
+//! | `binnacle_resolutions_shed_over_share_total` | counter | |
 //! | `binnacle_resolution_deadline_timeouts_total` | counter | |
 //!
 //! Every DNS request that arrives is counted once, in `queries_total` if it went
@@ -48,8 +49,8 @@ use prometheus_client::{
 
 use crate::{
     PROJECT_NAME,
-    cache::{CacheStats, CachingResolver},
-    pipeline::{CacheLookup, Outcome, QueryRecord},
+    cache::{CacheLookup, CacheStats, CachingResolver},
+    pipeline::{Outcome, QueryRecord},
 };
 
 /// Bucket bounds in seconds: fine enough below a millisecond to see a cached
@@ -81,7 +82,7 @@ const CACHE_GAUGES: [(&str, &str, Statistic); 3] = [
 
 /// Counters that the cache keeps. Its hits, stale answers and misses are left
 /// out, because `cache_lookups` counts them.
-const CACHE_COUNTERS: [(&str, &str, Statistic); 6] = [
+const CACHE_COUNTERS: [(&str, &str, Statistic); 7] = [
     (
         "cache_evictions",
         "Replies removed from the cache, or not stored, for lack of space",
@@ -104,8 +105,13 @@ const CACHE_COUNTERS: [(&str, &str, Statistic); 6] = [
     ),
     (
         "resolutions_shed",
-        "Queries refused because too many resolutions were in progress",
+        "Queries refused because too many were being resolved or waiting",
         |stats| stats.shed,
+    ),
+    (
+        "resolutions_shed_over_share",
+        "The part of resolutions_shed where one client had used up its share",
+        |stats| stats.shed_over_share,
     ),
     (
         "resolution_deadline_timeouts",
@@ -339,12 +345,14 @@ impl Metrics {
         if let Some(upstream) = record.upstream {
             self.upstream_duration.observe(upstream.as_secs_f64());
         }
-        let result = match record.cache {
+        let Some(lookup) = record.cache else {
+            return;
+        };
+        let result = match lookup {
             CacheLookup::Hit => "hit",
             CacheLookup::Stale => "stale",
             CacheLookup::Miss => "miss",
             CacheLookup::RememberedFailure => "remembered_failure",
-            CacheLookup::NotConsulted => return,
         };
         self.cache_lookups
             .get_or_create(&ResultLabel { result })
@@ -490,7 +498,7 @@ mod tests {
             source: Source::Recursion,
             policy: PolicyMatch::default(),
             outcome: Outcome::Failed,
-            cache: CacheLookup::Miss,
+            cache: Some(CacheLookup::Miss),
             total: Duration::from_millis(3),
             upstream: Some(Duration::from_millis(2)),
             error: Some(ResolveError::Timeout.into()),
@@ -516,6 +524,7 @@ mod tests {
             "binnacle_resolutions_in_flight 0",
             "binnacle_resolutions_coalesced_total 0",
             "binnacle_resolutions_shed_total 0",
+            "binnacle_resolutions_shed_over_share_total 0",
             "binnacle_resolution_deadline_timeouts_total 0",
         ] {
             assert!(text.lines().any(|l| l == line), "no {line:?} in:\n{text}");
@@ -525,7 +534,7 @@ mod tests {
     /// Every statistic is distinct here, so that a mix-up would show.
     #[tokio::test(start_paused = true)]
     async fn the_statistics_of_the_cache_are_exported() {
-        use crate::{cache::MAX_RESOLUTIONS, resolve};
+        use crate::resolve;
 
         /// Answers names under "good" and never finishes any other.
         struct Partial;
@@ -549,7 +558,9 @@ mod tests {
 
         let cache = CachingResolver::new(Arc::new(Partial));
         let metrics = Metrics::new(cache.clone());
-        let ask = |name: String| {
+        // Clients with 64 questions each, so that nobody goes over their share.
+        let ask = |name: String, index: u32| {
+            let client = IpAddr::from(Ipv4Addr::from_bits(index / 64)).into();
             let cache = cache.clone();
             let request = resolve::ResolveRequest {
                 question: Question {
@@ -559,7 +570,7 @@ mod tests {
                 },
                 flags: QueryFlags::default(),
             };
-            tokio::spawn(async move { cache.answer(&request, Instant::now()).await })
+            tokio::spawn(async move { cache.answer(&request, client, Instant::now()).await })
         };
         let soon = || tokio::time::sleep(Duration::from_millis(1));
         let value = |series: &str| -> u64 {
@@ -568,15 +579,15 @@ mod tests {
             line.unwrap().trim().parse().unwrap()
         };
 
-        ask("www.good.".to_owned()).await.unwrap();
-        let mut waiting: Vec<_> = (0..MAX_RESOLUTIONS)
-            .map(|index| ask(format!("x{index}.stuck.")))
+        ask("www.good.".to_owned(), 0).await.unwrap();
+        let mut waiting: Vec<_> = (0..256)
+            .map(|index| ask(format!("x{index}.stuck."), index))
             .collect();
         soon().await;
         // Three join, two are turned away.
-        waiting.extend((0..3).map(|index| ask(format!("x{index}.stuck."))));
+        waiting.extend((0..3).map(|index| ask(format!("x{index}.stuck."), index)));
         for index in 0..2 {
-            ask(format!("y{index}.stuck.")).await.unwrap();
+            ask(format!("y{index}.stuck."), index * 1000).await.unwrap();
         }
         soon().await;
         assert_eq!(value("binnacle_cache_entries "), 1);
@@ -587,7 +598,7 @@ mod tests {
             query.await.unwrap();
         }
         for _ in 0..4 {
-            ask("x0.stuck.".to_owned()).await.unwrap();
+            ask("x0.stuck.".to_owned(), 0).await.unwrap();
         }
         // Rendering again must not add anything up.
         for _ in 0..2 {
@@ -605,7 +616,7 @@ mod tests {
     fn a_remembered_failure_does_not_count_as_a_hit_or_as_upstream_time() {
         let metrics = Metrics::new(empty_cache());
         metrics.observe(&QueryRecord {
-            cache: CacheLookup::RememberedFailure,
+            cache: Some(CacheLookup::RememberedFailure),
             upstream: None,
             ..record(RecordType::A)
         });

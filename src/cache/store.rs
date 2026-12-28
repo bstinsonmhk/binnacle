@@ -19,7 +19,7 @@ use moka::{Expiry, notification::RemovalCause, sync::Cache};
 
 use super::{AnswerError, CachePolicy, weight::weigh};
 use crate::{
-    dns::{DnssecStatus, Question, Reply},
+    dns::{DnssecStatus, ExtendedError, Question, Reply},
     resolve::ResolveError,
 };
 
@@ -162,20 +162,24 @@ impl Store {
 
         let floor = seconds(self.policy.min_ttl);
         let cap = seconds(self.policy.max_ttl);
-        for record in records_mut(reply) {
-            record.ttl = record.ttl.max(floor).min(cap);
-        }
-
         let wanted = question.record_type;
         let negative = reply.response_code == ResponseCode::NXDomain
             || !reply
                 .answers
                 .iter()
                 .any(|r| wanted == RecordType::ANY || r.record_type() == wanted);
+        for record in &mut reply.answers {
+            record.ttl = record.ttl.max(floor).min(cap);
+        }
+        // The floor must not stretch the SOA of a negative answer.
+        let floor = if negative { 0 } else { floor };
+        for record in &mut reply.authorities {
+            record.ttl = record.ttl.max(floor).min(cap);
+        }
+
         let mut lifetime = Duration::MAX;
         if negative {
-            // The SOA's own TTL and MINIMUM (RFC 2308 section 5). The floor does
-            // not apply. The proof beside the SOA gets the same limit.
+            // The SOA's own TTL and MINIMUM (RFC 2308 section 5). The proof beside the SOA gets the same limit.
             let limit = reply
                 .authorities
                 .iter()
@@ -203,20 +207,29 @@ impl Store {
 
     /// Stores a reply that has been through [`apply_policy`](Self::apply_policy).
     ///
-    /// `now` is when its resolution started, which errs on the short side.
+    /// `started` is when its resolution began, from which its lifetime counts;
+    /// that errs on the short side. `landed` is when the resolution ended, which
+    /// is what matters for what an older answer is still good for.
     pub(super) fn insert(
         &self,
         question: &Question,
         reply: Reply,
         lifetime: Duration,
-        now: Instant,
+        started: Instant,
+        landed: Instant,
     ) {
-        self.failures.invalidate(question);
         let bogus = reply.dnssec == DnssecStatus::Bogus;
-        if bogus && self.has_good_answer(question, now) {
-            // An early refresh went wrong. What we have is still valid.
+        if bogus && self.good_answer(question, landed).is_some() {
+            // An early refresh went wrong. What we have is still valid. Remember
+            // the attempt, or every hit until it expires would start another.
+            //
+            // If it expires before the next attempt is due, clients get SERVFAIL
+            // until then, for at most `FAILURE_MAX`, and those that set CD do not
+            // get to see the bogus data.
+            self.insert_failure(question, ResolveError::Bogus.into(), landed);
             return;
         }
+        self.failures.invalidate(question);
         let weight = weigh(question, &reply);
         if lifetime.is_zero() || weight > MAX_ENTRY_BYTES {
             // An older entry must not outlive the news that it is wrong.
@@ -230,7 +243,7 @@ impl Store {
         };
         let entry = Entry {
             reply,
-            stored: now,
+            stored: started,
             lifetime,
             retain: lifetime.saturating_add(stale),
             weight,
@@ -261,6 +274,8 @@ impl Store {
                 record.ttl = record.ttl.min(STALE_TTL);
             }
             reply.dnssec = DnssecStatus::Unchecked;
+            // Whatever was worth saying about it when it was fresh, this is now.
+            reply.extended_error = Some(ExtendedError::StaleAnswer);
             Lookup::Stale(reply)
         } else {
             Lookup::Miss
@@ -271,11 +286,21 @@ impl Store {
     /// became known, not when the attempt began: an attempt that used its whole
     /// deadline would otherwise be forgotten as soon as it ended.
     pub(super) fn insert_failure(&self, question: &Question, error: AnswerError, now: Instant) {
-        if error == AnswerError::Resolve(ResolveError::Bogus)
-            && !self.has_good_answer(question, now)
-        {
-            // The old reply must not come back as a stale answer later.
-            self.entries.invalidate(question);
+        if error == AnswerError::Resolve(ResolveError::Bogus) {
+            // The old reply must not come back as a stale answer later. If it is
+            // still valid, it is good until it expires and no longer.
+            match self.good_answer(question, now) {
+                Some(entry) if entry.retain > entry.lifetime => {
+                    let entry = Entry {
+                        reply: entry.reply.clone(),
+                        retain: entry.lifetime,
+                        ..*entry
+                    };
+                    self.entries.insert(question.clone(), Arc::new(entry));
+                }
+                Some(_) => {}
+                None => self.entries.invalidate(question),
+            }
         }
         let delay = match self.failures.get(question) {
             Some(previous) => (previous.delay * 2).min(FAILURE_MAX),
@@ -297,8 +322,9 @@ impl Store {
             .map(|failure| failure.error)
     }
 
-    fn has_good_answer(&self, question: &Question, now: Instant) -> bool {
-        self.entries.get(question).is_some_and(|entry| {
+    /// The entry that answers this question now, unless it is bogus.
+    fn good_answer(&self, question: &Question, now: Instant) -> Option<Arc<Entry>> {
+        self.entries.get(question).filter(|entry| {
             entry.reply.dnssec != DnssecStatus::Bogus
                 && now.saturating_duration_since(entry.stored) < entry.lifetime
         })
@@ -364,7 +390,7 @@ mod tests {
 
     fn put(store: &Store, question: &Question, mut reply: Reply, now: Instant) -> Duration {
         let lifetime = store.apply_policy(&mut reply, question);
-        store.insert(question, reply, lifetime, now);
+        store.insert(question, reply, lifetime, now, now);
         lifetime
     }
 
@@ -403,6 +429,7 @@ mod tests {
             };
             assert_eq!(ttl(&stale), Some(30));
             assert_eq!(stale.dnssec, DnssecStatus::Unchecked);
+            assert_eq!(stale.extended_error, Some(ExtendedError::StaleAnswer));
         }
         assert!(matches!(store.lookup(&q, t + 86_700 * S), Lookup::Miss));
     }
@@ -479,7 +506,7 @@ mod tests {
         let (q, t) = (question("a.test."), Instant::now());
         assert_eq!(put(&store, &q, positive(0), t), 60 * S);
         assert_eq!(fresh_ttl(&store, &q, t), Some(60));
-        let mut nx = reply(ResponseCode::NXDomain, vec![], vec![soa(5, 5)]);
+        let mut nx = reply(ResponseCode::NXDomain, vec![], vec![soa(5, 600)]);
         assert_eq!(store.apply_policy(&mut nx, &q), 5 * S);
     }
 
@@ -520,9 +547,23 @@ mod tests {
         store.insert_failure(&q, ResolveError::Bogus.into(), t + 280 * S);
         let found = fresh(&store, &q, t + 280 * S).unwrap();
         assert_eq!(found.dnssec, DnssecStatus::Secure);
+        // Not usable for longer than that, though it was allowed to go stale.
+        assert!(matches!(store.lookup(&q, t + 300 * S), Lookup::Miss));
         // Once it has expired, failed validation removes it for good.
         store.insert_failure(&q, ResolveError::Bogus.into(), t + 300 * S);
         assert!(matches!(store.lookup(&q, t + 300 * S), Lookup::Miss));
+    }
+
+    /// The old answer was valid when the refresh began, but not when its verdict
+    /// came. So the verdict replaces it, for clients that want to see bogus data.
+    #[test]
+    fn a_refresh_is_judged_by_when_it_ended() {
+        let (store, q, t) = (stale_store(), question("a.test."), Instant::now());
+        put(&store, &q, positive(10), t);
+        store.insert(&q, bogus(300), 300 * S, t + 9 * S, t + 11 * S);
+        let found = fresh(&store, &q, t + 11 * S).unwrap();
+        assert_eq!(found.dnssec, DnssecStatus::Bogus);
+        assert_eq!(store.failure(&q, t + 11 * S), None);
     }
 
     #[test]
@@ -608,5 +649,120 @@ mod tests {
         assert!(fresh(&store, &q, t).is_some());
         put(&store, &q, txt(255), t);
         assert!(matches!(store.lookup(&q, t), Lookup::Miss));
+    }
+
+    /// The CNAME says 300 s and the SOA record 600 s, but the SOA's MINIMUM says
+    /// that the missing record may be missed for 60 s only.
+    #[test]
+    fn a_long_chain_does_not_prolong_the_nodata_at_its_end() {
+        let q = question("a.test.");
+        let mut nodata = reply(ResponseCode::NoError, vec![cname(300)], vec![soa(600, 60)]);
+        assert_eq!(store().apply_policy(&mut nodata, &q), 60 * S);
+        // For ANY, every record is what was asked for.
+        let q = Question {
+            record_type: RecordType::ANY,
+            ..q
+        };
+        let mut any = reply(ResponseCode::NoError, vec![cname(300)], vec![]);
+        assert_eq!(store().apply_policy(&mut any, &q), 300 * S);
+    }
+
+    /// Otherwise dead entries would hold their memory until the cache is full.
+    #[test]
+    fn moka_frees_an_entry_when_it_can_no_longer_be_used() {
+        let q = question("a.test.");
+        let entry = Arc::new(Entry {
+            reply: positive(300),
+            stored: Instant::now(),
+            lifetime: 300 * S,
+            retain: 400 * S,
+            weight: 1,
+        });
+        let now = Instant::now();
+        assert_eq!(
+            Retention.expire_after_create(&q, &entry, now),
+            Some(400 * S)
+        );
+        let left = Some(7 * S);
+        assert_eq!(
+            Retention.expire_after_update(&q, &entry, now, left),
+            Some(400 * S)
+        );
+    }
+
+    #[test]
+    fn only_replies_that_live_a_while_are_refreshed_early() {
+        let store = Store::new(CachePolicy {
+            prefetch: true,
+            ..CachePolicy::default()
+        });
+        let (q, t) = (question("a.test."), Instant::now());
+        for (ttl, at, expected) in [(59, 58, false), (60, 53, false), (60, 54, true)] {
+            put(&store, &q, positive(ttl), t);
+            let Lookup::Fresh { refresh, .. } = store.lookup(&q, t + at * S) else {
+                panic!("not fresh")
+            };
+            assert_eq!(refresh, expected, "ttl {ttl} at {at}");
+        }
+    }
+
+    #[test]
+    fn small_failures_are_bounded_too_and_outlive_their_longest_delay() {
+        let (store, t) = (store(), Instant::now());
+        for i in 0..10_000 {
+            store.insert_failure(
+                &question(&format!("x{i}.test.")),
+                ResolveError::Timeout.into(),
+                t,
+            );
+        }
+        store.failures.run_pending_tasks();
+        // 2 MiB at half a KiB each: literals, so that a changed constant shows.
+        assert!((3_000..=4_096).contains(&store.failures.entry_count()));
+        // Forgotten sooner, a failing name would never reach the longest delay.
+        assert!(FAILURE_MEMORY >= 2 * FAILURE_MAX);
+    }
+
+    #[test]
+    fn replacing_an_entry_is_not_an_eviction_and_64_kib_is_the_most_it_may_weigh() {
+        let (store, q, t) = (store(), question("a.test."), Instant::now());
+        put(&store, &q, positive(300), t);
+        put(&store, &q, positive(300), t);
+        assert_eq!((store.size().0, store.size().2), (1, 0));
+
+        let one = weigh(&q, &positive(300)) - weigh(&q, &Reply::empty(ResponseCode::NoError));
+        let fits = (65_536 - 1_000) / one as usize;
+        for (records, stored) in [(fits, true), (fits + 1_000 / one as usize + 1, false)] {
+            put(
+                &store,
+                &q,
+                reply(ResponseCode::NoError, vec![a(300); records], vec![]),
+                t,
+            );
+            assert_eq!(fresh(&store, &q, t).is_some(), stored, "{records} records");
+        }
+    }
+
+    #[test]
+    fn a_failure_weighs_its_message_and_both_copies_of_its_name() {
+        let now = Instant::now();
+        let weight = |error: ResolveError| {
+            let failure = Failure {
+                error: error.into(),
+                retry_at: now,
+                delay: S,
+            };
+            weigh_failure(&question("a.test."), &failure)
+        };
+        // "a.test." without its final dot is 7 bytes long on the wire.
+        assert_eq!(weight(ResolveError::Timeout), 512 + 2 * 7);
+        let message = "x".repeat(100);
+        for error in [
+            ResolveError::Unreachable(message.clone()),
+            ResolveError::LimitExceeded(message.clone()),
+            ResolveError::Internal(message),
+        ] {
+            assert_eq!(weight(error), 512 + 2 * 7 + 100);
+        }
     }
 }
