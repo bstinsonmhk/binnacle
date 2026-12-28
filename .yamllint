@@ -1,0 +1,15 @@
+extends: default
+rules:
+  document-start: disable
+  line-length: disable
+  braces:
+    max-spaces-inside: 1
+  comments:
+    # Between a pinned action's hash and its version.
+    min-spaces-from-content: 1
+  truthy:
+    # GitHub's "on:" key.
+    check-keys: false
+ignore: |
+  target/
+  .claude/

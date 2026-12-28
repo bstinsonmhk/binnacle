@@ -1,0 +1,22 @@
+# Rows of names.yaml where Binnacle and Unbound differ and we have decided that
+# this is acceptable. A row is KNOWN only if both sides answer exactly as listed.
+# If they agree one day the job goes red until the entry is deleted.
+#
+# Both entries are predictions from Hickory's source. No run has confirmed them.
+#
+# foo.nsec3-iter-150 (N06) is not here on purpose: the test plan's
+# recommendation is to raise Hickory's soft limit from 100 to 150 instead.
+differences:
+  - id: N08
+    reason: >-
+      Hickory calls a zone with more than 500 NSEC3 iterations bogus; Unbound calls
+      it insecure. The test plan says that RFC 9276 allows either.
+    owner: resolver
+    unbound: {rcode: NXDOMAIN, ad: false}
+    binnacle: {rcode: SERVFAIL, ad: false}
+  - id: N12
+    reason: >-
+      Hickory does not support Ed448, so a zone signed only with it counts as unsigned.
+    owner: resolver
+    unbound: {rcode: NOERROR, ad: true}
+    binnacle: {rcode: NOERROR, ad: false}

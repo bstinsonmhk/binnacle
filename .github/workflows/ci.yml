@@ -18,63 +18,115 @@ env:
   # Keep in step with the Dockerfile. Pinned because a new Clippy brings new
   # warnings, and warnings fail the build.
   RUST_VERSION: 1.100.1
+  # The Docker action's own report: an artifact and a long log dump per build.
+  DOCKER_BUILD_SUMMARY: "false"
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
 
 jobs:
-  # Pull requests from branches of this repository are skipped here because the
-  # push to the branch has already run both jobs.
+  # Pull requests from branches of this repository are skipped in every job here,
+  # because the push to the branch has already run them.
   check:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install Rust
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
           rustup default "$RUST_VERSION"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      # The hermetic suite puts fake name servers on addresses such as 127.0.0.2.
+      - name: Let the tests bind port 53
+        run: sudo sysctl -w net.ipv4.ip_unprivileged_port_start=53
+      - name: Test
+        shell: bash
+        env:
+          # Tests that would skip themselves must fail instead.
+          BINNACLE_FORBID_SKIPS: "1"
+        run: |
+          cargo test --locked -- --show-output 2>&1 | tee test.log
+          # In case a test skips itself without looking at the variable above.
+          if grep -nE '\bSKIPPED\b|^[[:space:]]*skipped\b' test.log; then
+            echo "::error title=Skipped tests::Some tests skipped themselves; see the lines above"
+            exit 1
+          fi
+
+  # The scripts and workflows that judge everything else.
+  scripts:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the tools
+        run: |
+          ci/live/install-packages.sh shellcheck yamllint
+          ci/install-tool.sh actionlint
+      - run: actionlint
+      - run: yamllint --strict .
+      - run: shellcheck --external-sources ci/*.sh ci/*/*.sh
+      - name: Test the comparator
+        run: /usr/bin/python3 -m unittest discover -s ci/live/tests
 
   image:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Build for amd64 and load it
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64
           load: true
           tags: binnacle-dns:ci
+          build-args: REVISION=${{ github.sha }}
           cache-from: type=gha
-      - name: Run it as it will be deployed
-        run: |
-          docker run --detach --name dns --read-only --cap-drop ALL \
-            --security-opt no-new-privileges \
-            --publish 127.0.0.1:5300:53/udp --publish 127.0.0.1:5300:53/tcp \
-            --publish 127.0.0.1:8080:8080 binnacle-dns:ci
-          trap 'docker logs dns' EXIT
-          curl --silent --show-error --fail --retry 10 --retry-delay 1 --retry-all-errors \
-            --output /dev/null http://127.0.0.1:8080/metrics
-          command -v dig || { sudo apt-get update; sudo apt-get install -y bind9-dnsutils; }
-          # dig succeeds on any response, whatever its code.
-          dig @127.0.0.1 -p 5300 example.com A
-          dig @127.0.0.1 -p 5300 +tcp example.com A
-      # Reuses the amd64 layers from above. Built, never pushed.
+      - name: Install dig
+        run: command -v dig || { sudo apt-get update -qq; sudo apt-get install -y -qq bind9-dnsutils; }
+      # 127.0.53.1, because hosted runners use port 53 on other loopback addresses.
+      - name: Run it as it will be deployed, with port 53 mapped to 1053
+        run: ci/container/run.sh dns binnacle-dns:ci 127.0.53.1:53 127.0.0.1:8080
+      # What this asserts depends on ci/resolver-ready.
+      - name: Check its answers
+        run: ci/container/smoke.sh dns 127.0.53.1 53 127.0.0.1:8080
+      - name: Container log
+        if: always()
+        run: docker logs dns
+      # Reuses the amd64 layers from above. Built, never pushed. Most of the time
+      # goes into uploading the cache when dependencies change.
       - name: Build for amd64 and arm64
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: false
+          build-args: REVISION=${{ github.sha }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: type=gha,mode=max,ignore-error=true
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - name: Load the arm64 image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/arm64
+          load: true
+          tags: binnacle-dns:ci-arm64
+          build-args: REVISION=${{ github.sha }}
+      # Emulated, so it only shows that the binary loads: right architecture,
+      # right C library.
+      - name: Start the arm64 binary
+        run: docker run --rm --platform linux/arm64 binnacle-dns:ci-arm64 --version

@@ -1,0 +1,62 @@
+# Answers one question: can a GitHub-hosted runner resolve names iteratively over
+# port 53, and for how many queries? The live comparison in live.yml depends on it.
+#
+# In the job log, search for "SPIKE". The last such line is the answer.
+name: Runner DNS spike
+
+on:
+  workflow_dispatch:
+  # Only when the measurement itself changes. Remove this trigger once the answer
+  # is known.
+  push:
+    paths:
+      - .github/workflows/runner-dns.yml
+      - ci/live/runner_dns_spike.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  spike:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Describe the runner
+        run: |
+          nproc
+          free -h
+          ip -brief address
+          cat /etc/resolv.conf
+          echo "Already listening on port 53:"
+          sudo ss --listening --udp --tcp --numeric --processes 'sport = :53'
+      - name: Install the tools
+        run: ci/live/install-packages.sh publicsuffix
+      # Continues on failure, because the measurement below says more.
+      - name: Preflight
+        id: preflight
+        continue-on-error: true
+        run: ci/live/preflight.sh
+      - name: Start Unbound
+        run: ci/live/unbound-up.sh validating 5301 out/unbound.log
+      - name: Measure
+        shell: bash
+        run: |
+          /usr/bin/python3 -u ci/live/runner_dns_spike.py --unbound 127.0.0.1:5301 | tee out/spike.log
+      - name: Preflight again
+        if: always()
+        continue-on-error: true
+        run: ci/live/preflight.sh
+      - name: Repeat the result where it is easy to find
+        if: always()
+        run: |
+          grep '^SPIKE' out/spike.log
+          { echo '```'; grep '^SPIKE' out/spike.log; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+          echo "Unbound's last lines:"
+          tail -20 out/unbound.log
