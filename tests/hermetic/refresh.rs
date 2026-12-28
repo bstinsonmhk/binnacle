@@ -132,7 +132,7 @@ fn r03_not_modified_keeps_the_list() {
             check_blocked(&lab.server, "ads.invalid.", A);
         }
     }
-    let age = read_metric(&lab.server, metric::AGE, "ads").expect("no age metric");
+    let age = read_metric(&lab.server, metric::AGE, &web.label("/ads")).expect("no age metric");
     assert!(age < 4.0, "confirmed a moment ago, but {age} s old");
 }
 
@@ -399,7 +399,8 @@ fn r11_no_copy_and_no_server() {
     eventually("a warning names the list", || {
         let log = lab.server.log();
         let loud = log.iter().any(|line| {
-            (line.contains(" WARN ") || line.contains(" ERROR ")) && line.contains("/ads")
+            (line.contains(" WARN ") || line.contains(" ERROR "))
+                && line.contains(&web.label("/ads"))
         });
         loud.then_some(()).ok_or("no such line".to_owned())
     });

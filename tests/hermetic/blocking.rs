@@ -495,14 +495,17 @@ fn b15_metrics() {
     }
     assert_eq!((count("") - all, count(blocked) - before), (3, 3));
 
-    let by_list = read_metric(server, metric::BLOCKED, "ads").expect("no metric for the list");
+    let by_list =
+        read_metric(server, metric::BLOCKED, &web.label("/ads")).expect("no metric for the list");
     assert!((3.0..10.0).contains(&by_list), "{by_list}");
     // The list has two names. Others in it, like localhost, may count or not.
-    let entries = read_metric(server, metric::ENTRIES, "ads").expect("no entries metric");
+    let entries =
+        read_metric(server, metric::ENTRIES, &web.label("/ads")).expect("no entries metric");
     assert!((2.0..=3.0).contains(&entries), "{entries}");
-    let age = read_metric(server, metric::AGE, "ads").expect("no age metric");
+    let age = read_metric(server, metric::AGE, &web.label("/ads")).expect("no age metric");
     assert!((0.0..60.0).contains(&age), "{age}");
-    let fetches = read_metric(server, metric::FETCHES, "ads").expect("no fetch metric");
+    let fetches =
+        read_metric(server, metric::FETCHES, &web.label("/ads")).expect("no fetch metric");
     assert!(fetches >= 1.0, "{fetches}");
     // Private, and one series per name would be a way to exhaust memory.
     assert!(!server.metrics().contains("plain.test"));

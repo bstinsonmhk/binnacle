@@ -81,8 +81,7 @@ fn j02_one_line_per_query() {
     assert_eq!(blocked.outcome, outcome::BLOCKED);
     assert_eq!((&*blocked.kind, &*blocked.rcode), ("aaaa", "noerror"));
     assert_eq!((&*blocked.client, &*blocked.protocol), ("127.0.0.1", "udp"));
-    let list = blocked.list.as_ref();
-    assert!(list.is_some_and(|list| list.contains("ads")), "{blocked:?}");
+    assert_eq!(blocked.list, Some(web.label("/ads")));
     assert_eq!(blocked.upstream, None);
 
     let allowed = find("www.plain.test")[0];

@@ -56,11 +56,6 @@ fn wait_rows(state: &Path, count: usize, matching: impl Fn(&Row) -> bool) -> Vec
     found
 }
 
-/// Whether a value names the source with this path.
-fn is_list(value: Option<&String>, path: &str) -> bool {
-    value.is_some_and(|value| value.contains(path.trim_start_matches('/')))
-}
-
 /// Every kind of outcome, and every field that ruling 2 names.
 #[test]
 fn q01_every_field() {
@@ -106,14 +101,14 @@ fn q01_every_field() {
     assert_eq!(blocked.outcome, outcome::BLOCKED);
     assert_eq!((&*blocked.kind, &*blocked.rcode), ("aaaa", "noerror"));
     assert_eq!(blocked.protocol, "udp");
-    assert!(is_list(blocked.list.as_ref(), "/ads"), "{blocked:?}");
+    assert_eq!(blocked.list, Some(web.label("/ads")));
     let nothing = (blocked.allow, blocked.cache, blocked.upstream);
     assert_eq!(nothing, (None, None, None));
 
     // By an entry for the zone above it.
     let below = one("www.remote.lab");
     assert_eq!((&*below.outcome, &*below.kind), (outcome::BLOCKED, "txt"));
-    assert!(is_list(below.list.as_ref(), "/zone"), "{below:?}");
+    assert_eq!(below.list, Some(web.label("/zone")));
 
     let allowed = one("www.plain.test");
     assert_eq!(allowed.outcome, outcome::ALLOWED);

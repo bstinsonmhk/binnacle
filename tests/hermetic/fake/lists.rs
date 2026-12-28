@@ -155,6 +155,13 @@ impl ListServer {
         format!("http://{}{path}", self.address)
     }
 
+    /// What logs, metrics and the query log call the list at this path.
+    pub fn label(&self, path: &str) -> String {
+        let hash = ring::digest::digest(&ring::digest::SHA256, path.as_bytes());
+        let hash = data_encoding::HEXLOWER.encode(hash.as_ref());
+        format!("http://{}#{}", self.address, &hash[..8])
+    }
+
     pub fn connections(&self) -> u64 {
         self.shared.connections.load(Relaxed)
     }
