@@ -32,7 +32,9 @@ Environment:
                          [default: 0.0.0.0:53]
   BINNACLE_HTTP_LISTEN   ip:port for /metrics, /livez and /readyz
                          [default: 0.0.0.0:8080]
-  RUST_LOG               Log filter, for example info,binnacle_dns=debug
+  RUST_LOG               Log filter, for example info,binnacle_dns=debug. Libraries
+                         that log query names are silent unless named, for
+                         example with hickory_resolver=warn.
 
 Options:
   --allow-client NET     Answer clients in this network and refuse everybody not

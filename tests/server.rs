@@ -16,7 +16,10 @@ use std::{
     io::{BufRead, BufReader, ErrorKind, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -39,8 +42,11 @@ use binnacle_dns::{
 };
 use common::question;
 use hickory_proto::{
-    op::{Edns, Message, ResponseCode},
-    rr::{RData, Record, RecordType, rdata::TXT},
+    op::{Edns, Message, OpCode, ResponseCode},
+    rr::{
+        DNSClass, RData, Record, RecordType,
+        rdata::{A, TXT},
+    },
 };
 use socket2::{Domain, Socket, Type};
 use tokio::runtime::Runtime;
@@ -165,11 +171,20 @@ struct Observed {
 impl Observed {
     /// Starts the binary with its default log filter.
     fn start(listen: &str, args: &[&str]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_binnacle-dns"))
+        Self::start_logging(None, listen, args)
+    }
+
+    /// Starts the binary with `RUST_LOG` set, or not set.
+    fn start_logging(filter: Option<&str>, listen: &str, args: &[&str]) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_binnacle-dns"));
+        match filter {
+            Some(filter) => command.env("RUST_LOG", filter),
+            None => command.env_remove("RUST_LOG"),
+        };
+        let mut child = command
             .args(args)
             .env("BINNACLE_DNS_LISTEN", listen)
             .env("BINNACLE_HTTP_LISTEN", "127.0.0.1:0")
-            .env_remove("RUST_LOG")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -460,6 +475,122 @@ fn garbage_does_not_stop_the_process() {
     assert!(!output.contains("panicked"), "{output}");
     let metrics = server.metrics();
     assert!(rejected(&metrics, "malformed") > 100, "{metrics}");
+}
+
+/// The root server of a private DNS tree, for lookups that fail in ways that make
+/// Hickory log. Behaves as the first label of the question says.
+struct HostileRoot {
+    address: SocketAddr,
+    files: [std::path::PathBuf; 2],
+}
+
+impl HostileRoot {
+    fn start() -> Self {
+        static STARTED: AtomicUsize = AtomicUsize::new(0);
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = socket.local_addr().unwrap();
+        thread::spawn(move || {
+            let mut buffer = [0; 2048];
+            while let Ok((length, client)) = socket.recv_from(&mut buffer) {
+                let request = Message::from_vec(&buffer[..length]).unwrap();
+                if let Some(response) = Self::respond(&request) {
+                    let _ = socket.send_to(&response.to_vec().unwrap(), client);
+                }
+            }
+        });
+        // A well-formed Ed25519 key that signs nothing.
+        let key = format!(". 1 IN DNSKEY 257 3 15 {}=\n", "A".repeat(43));
+        let hints = format!(". 1 IN NS ns.\nns. 1 IN A {}\n", address.ip());
+        let index = STARTED.fetch_add(1, Ordering::Relaxed);
+        let files = [("hints", hints), ("anchor", key)].map(|(name, text)| {
+            let name = format!("binnacle-server-{}-{index}-{name}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        });
+        Self { address, files }
+    }
+
+    fn respond(request: &Message) -> Option<Message> {
+        let question = request.queries.first()?;
+        let name = question.name().clone();
+        let mut response = Message::response(request.metadata.id, OpCode::Query);
+        response.add_query(question.clone());
+        let mut record = Record::from_rdata(name.clone(), 60, RData::A(A::new(192, 0, 2, 1)));
+        let label = name.to_string().to_lowercase();
+        if label.starts_with("silent") {
+            return None;
+        } else if label.starts_with("refused") {
+            response.metadata.response_code = ResponseCode::Refused;
+        } else if label.starts_with("chaos") {
+            record.dns_class = DNSClass::CH;
+            response.answers.push(record);
+        } else if question.query_type() == RecordType::A {
+            // Without a signature, although the root is signed.
+            response.answers.push(record);
+        }
+        Some(response)
+    }
+
+    fn arguments(&self) -> [String; 4] {
+        [
+            format!("--root-hints={}", self.files[0].display()),
+            format!("--trust-anchor={}", self.files[1].display()),
+            format!("--upstream-port={}", self.address.port()),
+            "--allow-nameserver-net=127.0.0.0/8".to_owned(),
+        ]
+    }
+}
+
+impl Drop for HostileRoot {
+    fn drop(&mut self) {
+        for file in &self.files {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
+/// Whatever general level somebody chooses, and however resolving fails.
+#[test]
+fn failed_lookups_do_not_log_who_asked_what() {
+    const SECRET: &str = "very-private-name";
+    let root = HostileRoot::start();
+    let ask = |filter: Option<&str>| {
+        let arguments = root.arguments();
+        let mut arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        arguments.push("--allow-client=127.0.0.3");
+        let server = Observed::start_logging(filter, "127.0.0.1:0", &arguments);
+        let startup = server.output();
+        let client = udp_client([127, 0, 0, 3], server.dns);
+        for kind in ["bogus", "refused", "chaos", "silent"] {
+            let name = format!("{kind}.{SECRET}.");
+            let response = exchange(&client, &question(&name, RecordType::A));
+            let code = response.metadata.response_code;
+            assert_eq!(code, ResponseCode::ServFail, "{name}");
+        }
+        let output = server.output();
+        output.strip_prefix(&startup).unwrap().to_owned()
+    };
+
+    for filter in [None, Some("info"), Some("debug,binnacle_dns=info")] {
+        assert_eq!(ask(filter), "", "logged something with {filter:?}");
+    }
+
+    // Hickory does write about these lookups if it may, even at the error level.
+    // The second filter is the README's example: names may appear in our own debug
+    // messages, and only there.
+    for (filter, source) in [
+        ("info,hickory_net=error,hickory_resolver=error", "hickory_"),
+        ("info,binnacle_dns=debug", "binnacle_dns"),
+    ] {
+        // Upstream questions are in random case.
+        let output = ask(Some(filter)).to_lowercase();
+        assert!(output.contains(SECRET), "{filter}: {output}");
+        assert!(!output.contains("127.0.0.3"), "{filter}: {output}");
+        for line in output.lines() {
+            assert!(line.contains(source), "{filter}: {line}");
+        }
+    }
 }
 
 #[test]
