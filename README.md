@@ -1,32 +1,158 @@
 # Binnacle: a DNS server for homelab k3s clusters
 
-Binnacle (`binnacle-dns`) is written in Rust. It is meant to resolve names recursively, block ads and serve a small local zone, as the one DNS server a home network points at.
+Binnacle (`binnacle-dns`) is a DNS server written in Rust. Today it is a caching resolver that checks DNSSEC signatures and asks the internet's name servers directly, with no third-party resolver in between. It is meant to become the one DNS server a home network points at, with ad blocking and local names.
 
-It is not related to the [`binnacle` CLI on crates.io](https://github.com/hbeberman/binnacle), to [dynatrace-research/binnacle](https://github.com/dynatrace-research/binnacle) or to the Traackr/binnacle Helm wrapper.
+**Why another one?** Most homelab DNS servers are built around one primary. To run two, you copy the primary's settings to a replica, with a built-in feature or a separate tool. Binnacle is meant to run as several equal instances with no primary. Each one reads the same set of records from a shared store and answers from it on its own. Think of a mycelium: many separate mushrooms, one body underneath.
 
-## Status
+**That shared part is not built yet.** Milestone 1 of 9, the resolver, is close to done. An instance today knows nothing about any other instance, blocks nothing and serves no local names. There is no release.
 
-Milestone 1, the resolver core, is in progress. **It does not resolve anything yet.** The server starts, listens on UDP and TCP, answers every query with SERVFAIL, and reports metrics. Blocking, the local zone, DNS over HTTPS, the web interface, the MCP server, SIEM export and the Helm chart come in later milestones.
+## Should you use it?
 
-## Running it
+Probably not yet, unless you want to try it or help test it. Use one of these instead:
+
+- **[Pi-hole](https://pi-hole.net) or [AdGuard Home](https://adguard.com/adguard-home/overview.html)** if you want ad blocking and a web interface now. One instance, or one that is copied to a second, is enough for most homes.
+- **[Technitium DNS Server](https://technitium.com/dns/)** if you want a full DNS server with zones, blocking and a web interface. It can also run as a cluster, in which secondary nodes copy the primary's configuration.
+- **[Unbound](https://nlnetlabs.nl/projects/unbound/)** if you want a proven validating resolver. It can load a blocklist too.
+
+Even once Binnacle is finished, these remain the better choice if one server is enough for you or you do not run k3s.
+
+## What works today
+
+- Recursive resolving over UDP and TCP, starting from the root servers.
+- DNSSEC validation, always on.
+- A cache in memory.
+- A list of networks whose clients are answered. Everybody else is refused.
+- Limits on the work that one client or one query can cause.
+- Prometheus metrics and health endpoints.
+- A container image that you build yourself. It is not published yet.
+
+## Quick start
+
+You need Rust (`Cargo.toml` asks for 1.88 or later) and a C compiler. Binnacle must be able to reach the internet on port 53, over UDP and TCP.
 
 ```sh
-BINNACLE_DNS_LISTEN=127.0.0.1:5300 BINNACLE_HTTP_LISTEN=127.0.0.1:8080 cargo run
+cargo build --release
+BINNACLE_DNS_LISTEN=127.0.0.1:5300 ./target/release/binnacle-dns
+```
+
+It stays in the foreground. In another terminal:
+
+```sh
 dig @127.0.0.1 -p 5300 example.com
+dig @127.0.0.1 -p 5300 +dnssec isc.org       # a signed name: look for "ad" in the flags
+dig @127.0.0.1 -p 5300 dnssec-failed.org     # broken on purpose: SERVFAIL
 curl http://127.0.0.1:8080/metrics
 ```
 
+**Does every name give SERVFAIL?** Some routers and internet providers intercept DNS and answer in place of the real servers. Those answers fail validation, and `dig` shows `EDE: 6 (DNSSEC Bogus)`. A wrong system clock breaks validation too.
+
+### In a container
+
+```sh
+docker build -t binnacle-dns .
+docker run -d --name binnacle \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -p 192.168.1.10:53:1053/udp -p 192.168.1.10:53:1053/tcp \
+  -p 127.0.0.1:8080:8080 \
+  binnacle-dns
+```
+
+Replace `192.168.1.10` with the address of your machine. Inside the container Binnacle listens on port 1053, runs as a normal user and needs no capabilities. Flags go after the image name. There is no Helm chart yet.
+
+## Settings
+
 | Variable | Meaning | Default |
 | --- | --- | --- |
-| `BINNACLE_DNS_LISTEN` | Comma-separated `ip:port` list for DNS over UDP and TCP | `0.0.0.0:53` |
-| `BINNACLE_HTTP_LISTEN` | `ip:port` for `/metrics`, which has no authentication | `127.0.0.1:8080`; `0.0.0.0:8080` in the container image |
-| `RUST_LOG` | Log filter, such as `info,binnacle_dns=debug`; logs go to stderr | `info`, quieter for libraries |
+| `BINNACLE_DNS_LISTEN` | Comma-separated `ip:port` list for DNS, on UDP and TCP | `0.0.0.0:53`; the image sets `0.0.0.0:1053` |
+| `BINNACLE_HTTP_LISTEN` | `ip:port` for metrics and health | `127.0.0.1:8080`; the image sets `0.0.0.0:8080` |
+| `RUST_LOG` | What to log, to stderr | `info` |
 
-On a machine with several addresses, such as a router, list each one in `BINNACLE_DNS_LISTEN` instead of using `0.0.0.0`: with `0.0.0.0`, UDP answers can leave from a different address than the one that was asked, and clients ignore those. A pod has one address, so there `0.0.0.0` is fine.
+The one flag for normal use is `--allow-client NET`. `binnacle-dns --help` lists the rest, which are for testing against private name servers. Every flag, limit and metric is in [docs/reference.md](docs/reference.md).
 
-Only clients on loopback, private, shared (`100.64.0.0/10`) and link-local addresses are answered; the rest get REFUSED. `--allow-client NET`, repeated as needed, replaces that list. Devices that use global IPv6 addresses need it. `/livez` and `/readyz` are on the HTTP listener, next to `/metrics`; the client list does not cover that listener.
+The default DNS address is IPv4 only. For IPv6, list an IPv6 address as well, such as `192.168.1.10:53,[fd00::10]:53`.
 
-Environment variables cover listener addresses and logging only. Everything else will be configured in a seed file, from milestone 4. `binnacle-dns --help` lists a few flags that point recursion at private name servers for testing.
+**If the machine has several addresses, list each one** instead of using `0.0.0.0`. With `0.0.0.0`, a UDP answer can leave from a different address than the one that was asked, and clients ignore such answers. This affects routers in particular. A pod or container usually has one address, so `0.0.0.0` is fine there.
+
+## Exposing it safely
+
+**Do not make Binnacle reachable from the internet.** DNS servers that answer everybody are used to attack others. Do not forward port 53 to it on your router.
+
+By default it answers only loopback, private, shared (`100.64.0.0/10`) and link-local addresses. Other clients get REFUSED on UDP, and their TCP connections are closed.
+
+- **`--allow-client NET` replaces that list.** It does not add to it. Repeat the flag for every network you need, including the private ones and loopback.
+- **Devices with public IPv6 addresses are refused by default.** Almost every IPv6 device at home has one, and may use it to ask. Either give Binnacle a private IPv6 address (starting with `fd`) and announce that one, or allow your own prefix:
+
+  ```sh
+  binnacle-dns --allow-client 127.0.0.0/8 --allow-client 192.168.0.0/16 \
+    --allow-client fc00::/7 --allow-client fe80::/10 \
+    --allow-client 2001:db8:1234::/56    # your prefix; your provider may change it
+  ```
+
+- **The list sees the address that a packet arrives with.** If NAT or a proxy in front rewrites it, every client looks like that one, which is usually private and so allowed. Some container networks and Kubernetes Services do this. Block outsiders in a firewall as well.
+- **A forwarder counts as one client.** If CoreDNS or your router asks on behalf of everybody, they all share one client's limits: 64 lookups in progress, out of 256 in total. Answers from the cache do not count. Beyond that, queries fail with SERVFAIL.
+
+### Metrics and health
+
+| Path | Answer |
+| --- | --- |
+| `/metrics` | Prometheus metrics. They never contain client addresses or query names. |
+| `/livez` | 200 while the process runs |
+| `/readyz` | 200, or 503 while shutting down. It does not depend on the internet. |
+
+This listener has no authentication, and the client list does not apply to it. It answers only the machine itself unless you set `BINNACLE_HTTP_LISTEN`. The image listens on all of the container's addresses, so publish port 8080 only where you want it read.
+
+### Logs and privacy
+
+By default, Binnacle does not log who asks or what they ask for. Debug logging does both: `RUST_LOG=debug` and `RUST_LOG=info,binnacle_dns=debug` write names that are looked up and some client addresses. So can naming a Hickory library, as in `hickory_resolver=warn`, but a general level such as `debug` leaves those libraries silent.
+
+Resolving names shows them to others. Name servers on the internet see the names you ask them for, unencrypted. Binnacle sends servers near the root only the part of the name they need.
+
+There is no handling of local names yet. Names such as `nas.lan` are looked up on the internet and usually do not exist there.
+
+### Memory
+
+The cache has a budget of 32 MiB. The budget rests on an estimate, so allow about 55 MB for the cache if somebody fills it with hostile data. The rest of the process comes on top.
+
+## DNSSEC
+
+DNSSEC lets the owner of a domain sign its records, so that a resolver can tell if somebody changed them. Binnacle always validates and there is no switch for it. It fails closed: a signed name that does not check out gets SERVFAIL, not a doubtful answer. The exception is a client that sets the CD bit (`dig +cd`), which means "I check for myself".
+
+Resolving and validation come from [Hickory DNS](https://github.com/hickory-dns/hickory-dns), whose recursive resolver is labelled experimental. In our tests, version 0.26.4 rejected some valid answers and accepted some forged ones. So Binnacle asks about each step of an alias chain separately, applies stricter checks to each, and trusts the result only as much as its weakest step. The Hickory version is pinned, and a test tells us when a new one no longer needs part of this.
+
+Known limits:
+
+- DNAME records, which redirect a whole subtree, are not supported. Names that depend on one can fail.
+- A name nested under more than 10 signed zones fails. Real names have at most about seven.
+- Signatures made only with Ed448 are not checked. Such a zone counts as unsigned.
+- When name servers cannot be reached, expired answers are not used in their place ("serve stale"). The code exists but is off.
+- Name servers on private addresses are never asked, so an internal zone served by another machine at home does not resolve.
+
+## Roadmap
+
+Only milestone 1 exists. Everything below it is a plan and may change.
+
+| | Milestone | State |
+| --- | --- | --- |
+| 1 | **Resolver core:** recursion, DNSSEC, cache, metrics | works, being reviewed |
+| 2 | **Blocking and query log:** blocklists, allowlist, a log of queries | not built |
+| 3 | **Caching and performance:** tuned defaults and an enforced speed target | not built |
+| 4 | **Local zone and deployment:** a configuration file kept in Git ("seed file"), local names, Helm chart for k3s | not built |
+| 5 | **Encrypted transport:** DNS over HTTPS for clients, and forwarding to other resolvers over it | not built |
+| 6 | **Web interface:** query log, allowing a blocked name, local records, changes shared between instances | not built |
+| 7 | **MCP server:** lets AI agents read statistics and make limited, attributed changes | not built |
+| 8 | **Log export:** events to Graylog and other collectors | not built |
+| 9 | **Release:** install guide, published images and chart | not built |
+
+Milestone 4 is planned to be the first with blocking, local names and a k3s install together.
+
+The plan for equal instances: in a cluster, all of them will read the same seed file from Git, plus a shared Kubernetes object with the changes made while running. Instances will also tell each other about a new change so that it applies at once, but the shared copy is what counts. An instance outside the cluster will read only the seed file. [docs/decisions.md](docs/decisions.md) has the choices made so far.
+
+## How it is tested
+
+- **Without the internet.** `cargo test` runs the real binary against fake root, top-level and other name servers on this machine. They serve signed zones, broken DNSSEC, forged replies and servers that misbehave.
+- **Against the internet.** In GitHub Actions, the container and [Unbound](https://nlnetlabs.nl/projects/unbound/) are asked for the same list of real names, and the answers are compared. Some rows of that list are "advisory": we have not yet seen the name behave as expected often enough, so a difference is reported but does not fail the run.
+
+[docs/testing.md](docs/testing.md) says how to run both.
 
 ## Development
 
@@ -34,45 +160,12 @@ Environment variables cover listener addresses and logging only. Everything else
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-cargo deny check
 ```
 
-`cargo test` needs no network. Everything that needs the real internet or a container runtime runs in GitHub Actions:
+To report a security problem, see [SECURITY.md](SECURITY.md). Please do not open a public issue for it.
 
-| Workflow | What it does | When |
-| --- | --- | --- |
-| `ci.yml` | Lints, tests, builds the image for amd64 and arm64, and checks the answers of the running container with `dig` | every push |
-| `supply-chain.yml` | `cargo deny`: advisories, licences, banned crates, sources | every push and daily |
-| `live.yml` | Compares Binnacle with a validating Unbound on real names | changes to the code, and daily |
-| `runner-dns.yml` | Measures whether a hosted runner can resolve names iteratively | by hand |
+## Name and licence
 
-The live comparison ends green, RED (a wrong answer) or INCONCLUSIVE (the network stopped it from judging, which also fails the job). `ci/resolver-ready` says whether recursion has been merged; while it is `false`, `ci.yml` only checks that every query fails cleanly and `live.yml` reports NOT JUDGED.
-
-The comparison also runs at home, against any two resolvers. It needs Python with `dnspython` and `PyYAML`:
-
-```sh
-ci/live/compare.py --subject 127.0.0.1:5300 --reference 127.0.0.1:5301 --group bogus
-python3 -m unittest discover -s ci/live/tests   # its own tests, no network
-```
-
-## Decisions
-
-- **Tests:** a hermetic suite with fake root, TLD and authoritative servers, broken DNSSEC included, runs anywhere without internet. Suites that need the internet or a k3s cluster run in GitHub Actions.
-- **Names:** the repository is `bstinsonmhk/binnacle`. The crate, binary, image and Helm chart are `binnacle-dns`, and the image is `ghcr.io/bstinsonmhk/binnacle-dns`.
-- **Recursion:** uses Hickory DNS, whose recursor is labelled experimental, behind a trait of our own so that it can be replaced.
-- **DNSSEC cryptography:** `ring` rather than `aws-lc-rs`, because it cross-compiles to arm64 with only a C compiler and is smaller: a minimal validating resolver was 2.8 MB with `ring` and 5.0 MB with `aws-lc-rs` (amd64, December 2026).
-- **Outside a cluster:** an instance reads the seed file only and has a read-only web interface. Changes made at runtime in the cluster reach it once they are exported to the seed.
-- **Authentication:** generic OIDC discovery, tested against Dex, or a local secret. The MCP server never accepts the local secret from outside the LAN.
-- **Client addresses behind a proxy:** `X-Forwarded-For` is believed only from a configured proxy range. A request whose source cannot be established counts as coming from outside the LAN and needs OIDC.
-- **DNS over HTTPS in a cluster:** Traefik terminates TLS and speaks cleartext HTTP/2 to the pod. The binary can also serve TLS itself.
-- **No DNS over TLS or QUIC** in v1.
-- **Seed format:** versioned YAML. Every entry has an optional `note` that survives an export. Exports are canonical and drop comments.
-- **Blocking:** blocklists and allowlists match exact names, so listing `ads.example.com` does not block `x.ads.example.com`. CNAME targets are not checked in v1.
-- **Blocked answers:** the null address for A and AAAA and NODATA for other types, or NXDOMAIN if configured, with a TTL of 2 seconds.
-- **Query log:** how long it is kept and whether client addresses are anonymised are configurable.
-- **SIEM:** Graylog is the tested target.
-- **Performance target:** enforced on the standard GitHub Actions runner. A Raspberry Pi 4 figure will be given too, marked as unverified.
-
-## Licence
+This project is not related to the [`binnacle` CLI on crates.io](https://github.com/hbeberman/binnacle), to [dynatrace-research/binnacle](https://github.com/dynatrace-research/binnacle) or to the Traackr/binnacle Helm wrapper.
 
 [MIT](LICENSE)

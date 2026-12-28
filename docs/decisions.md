@@ -1,0 +1,28 @@
+# Decisions
+
+Choices that shape the project. The first list describes the code today. **Everything in the second list is a plan: none of it is built.** The [roadmap](../README.md#roadmap) says in which milestone it is due.
+
+## In the code today
+
+- **Names:** the repository is `bstinsonmhk/binnacle`. The crate, binary and image are `binnacle-dns`.
+- **Recursion:** Hickory DNS, behind an interface of our own so that it can be replaced. Its recursive resolver is labelled experimental.
+- **DNSSEC cryptography:** `ring` rather than `aws-lc-rs`. It cross-compiles to arm64 with only a C compiler. It is also smaller: a minimal validating resolver was 2.8 MB with `ring` and 5.0 MB with `aws-lc-rs` (amd64, December 2026).
+- **Settings:** environment variables hold listen addresses and the log filter. Flags hold the client list and test options.
+- **Tests:** whatever needs the internet or a container runtime runs in GitHub Actions. Everything else runs anywhere.
+- **Licence:** MIT.
+
+## Planned
+
+- **Seed file:** versioned YAML, kept in Git. Every entry can have a `note`, which survives an export. Exports have a fixed order and drop comments.
+- **Equal instances:** no primary, no zone transfers and no leader. In a cluster, all instances read the seed file and one shared object with the changes made while running.
+- **Outside a cluster:** an instance reads only the seed file, and its web interface is read-only. Changes made in the cluster reach it once they are exported to the seed file.
+- **Blocking:** blocklists and allowlists will match exact names, so listing `ads.example.com` will not block `x.ads.example.com`. Alias targets will not be checked in the first version.
+- **Blocked answers:** the null address for A and AAAA and an empty answer for other types, or NXDOMAIN if configured, with a TTL of 2 seconds.
+- **Query log:** how long it is kept and whether client addresses are anonymised will be configurable.
+- **Sign-in:** any provider with OIDC discovery, tested with Dex, or a local secret. The MCP server will never accept the local secret from outside the home network.
+- **Client addresses behind a proxy:** `X-Forwarded-For` will be believed only from a configured range of proxies. A request whose source is unknown will count as coming from outside, and need OIDC.
+- **DNS over HTTPS in a cluster:** Traefik will handle TLS and speak plain HTTP/2 to the pod. The binary will also be able to serve TLS itself.
+- **DNS over TLS and DNS over QUIC:** not in the first version.
+- **Log export:** Graylog will be the tested target.
+- **Performance target:** enforced on the standard GitHub Actions runner. A Raspberry Pi 4 figure will be given too, marked as unverified.
+- **Image and chart:** the image will be `ghcr.io/bstinsonmhk/binnacle-dns`, and the Helm chart `binnacle-dns`.
