@@ -13,20 +13,23 @@ mod blocklist;
 mod context;
 mod local_zone;
 
-use std::{sync::Arc, time::Instant};
+use std::time::Instant;
 
 use hickory_proto::op::ResponseCode;
 
 pub use self::{
     allowlist::Allowlist,
     blocklist::Blocklist,
-    context::{CacheLookup, Outcome, QueryContext, QueryRecord, Stage, Transport},
+    context::{
+        CacheLookup, Origin, Outcome, PolicyMatch, QueryContext, QueryRecord, Rule, Source, Stage,
+        Transport, Verdict,
+    },
     local_zone::LocalZone,
 };
 use crate::{
-    cache::Cache,
+    cache::CachingResolver,
     dns::{DnssecStatus, Reply},
-    resolve::{ResolveError, ResolveRequest, Resolver},
+    resolve::{ResolveError, ResolveRequest},
 };
 
 /// A stage that decides from memory whether to answer a query itself.
@@ -44,21 +47,18 @@ pub struct Pipeline {
     pub allowlist: Box<dyn Filter>,
     /// Answers blocked names.
     pub blocklist: Box<dyn Filter>,
-    /// Answers from earlier replies.
-    pub cache: Arc<dyn Cache>,
-    /// Answers everything else.
-    pub resolver: Arc<dyn Resolver>,
+    /// The last two stages: answers from earlier replies, or else resolves.
+    pub answers: CachingResolver,
 }
 
 impl Pipeline {
     /// A pipeline whose first three stages pass everything through.
-    pub fn new(cache: Arc<dyn Cache>, resolver: Arc<dyn Resolver>) -> Self {
+    pub fn new(answers: CachingResolver) -> Self {
         Self {
             local_zone: Box::new(LocalZone),
             allowlist: Box::new(Allowlist),
             blocklist: Box::new(Blocklist),
-            cache,
-            resolver,
+            answers,
         }
     }
 
@@ -66,7 +66,10 @@ impl Pipeline {
     /// cannot be answered gets SERVFAIL.
     pub async fn run(&self, mut context: QueryContext) -> (Reply, QueryRecord) {
         let (stage, reply) = self.decide(&mut context).await;
-        let reply = withhold_bogus(&mut context, reply);
+        let mut reply = withhold_bogus(&mut context, reply);
+        if reply.extended_error.is_none() {
+            reply.extended_error = context.error.as_ref().map(Into::into);
+        }
         let outcome = match (stage, reply.response_code) {
             (Stage::Blocklist, _) => Outcome::Blocked,
             (Stage::Cache, ResponseCode::NoError | ResponseCode::NXDomain) => Outcome::Cached,
@@ -84,46 +87,38 @@ impl Pipeline {
         if let Some(reply) = self.allowlist.check(context) {
             return (Stage::Allowlist, reply);
         }
-        if !context.allowed
+        if context.policy.verdict != Verdict::Allowed
             && let Some(reply) = self.blocklist.check(context)
         {
             return (Stage::Blocklist, reply);
         }
 
-        if let Some(reply) = self.cache.get(&context.question, Instant::now()) {
-            context.cache = CacheLookup::Hit;
-            return (Stage::Cache, reply);
-        }
-        context.cache = CacheLookup::Miss;
-
-        (Stage::Resolver, self.resolve(context).await)
+        self.answer(context).await
     }
 
-    async fn resolve(&self, context: &mut QueryContext) -> Reply {
+    async fn answer(&self, context: &mut QueryContext) -> (Stage, Reply) {
         let request = ResolveRequest {
             question: context.question.clone(),
             flags: context.flags,
         };
-        let started = Instant::now();
-        let result = self.resolver.resolve(&request).await;
-        context.upstream = Some(started.elapsed());
-
-        match result {
-            Ok(reply) => {
-                self.cache.insert(&context.question, &reply, Instant::now());
-                reply
-            }
-            Err(error) => {
-                tracing::debug!(
-                    name = %context.question.name,
-                    record_type = %context.question.record_type,
-                    %error,
-                    "resolution failed"
-                );
-                context.error = Some(error);
-                Reply::empty(ResponseCode::ServFail)
-            }
-        }
+        let answer = self.answers.answer(&request, Instant::now()).await;
+        context.cache = answer.cache;
+        context.upstream = answer.upstream;
+        let stage = match answer.cache {
+            CacheLookup::Hit | CacheLookup::Stale | CacheLookup::RememberedFailure => Stage::Cache,
+            CacheLookup::Miss | CacheLookup::NotConsulted => Stage::Resolver,
+        };
+        let reply = answer.reply.unwrap_or_else(|error| {
+            tracing::debug!(
+                name = %context.question.name,
+                record_type = %context.question.record_type,
+                %error,
+                "resolution failed"
+            );
+            context.error = Some(error);
+            Reply::empty(ResponseCode::ServFail)
+        });
+        (stage, reply)
     }
 }
 
@@ -133,9 +128,10 @@ impl Pipeline {
 /// This runs on cached and fresh replies alike and is the only such check.
 fn withhold_bogus(context: &mut QueryContext, reply: Reply) -> Reply {
     if reply.dnssec == DnssecStatus::Bogus && !context.flags.checking_disabled {
-        context.error = Some(ResolveError::Bogus);
+        context.error = Some(ResolveError::Bogus.into());
         return Reply {
             dnssec: DnssecStatus::Bogus,
+            extended_error: reply.extended_error,
             ..Reply::empty(ResponseCode::ServFail)
         };
     }
@@ -144,13 +140,23 @@ fn withhold_bogus(context: &mut QueryContext, reply: Reply) -> Reply {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::Relaxed},
+        },
+    };
 
     use async_trait::async_trait;
-    use hickory_proto::rr::{DNSClass, RecordType};
+    use hickory_proto::rr::{DNSClass, RData, Record, RecordType, rdata::A};
 
     use super::*;
-    use crate::dns::{QueryFlags, Question};
+    use crate::{
+        cache::{AnswerError, MAX_RESOLUTIONS, RESOLVE_DEADLINE},
+        dns::{ExtendedError, QueryFlags, Question},
+        resolve::Resolver,
+    };
 
     /// Answers every query with the given reply.
     struct Always(Reply);
@@ -168,13 +174,22 @@ mod tests {
         }
     }
 
-    impl Cache for Always {
-        fn get(&self, _question: &Question, _now: Instant) -> Option<Reply> {
-            Some(self.0.clone())
+    /// Gives this reply once, then fails: a second answer came from the cache.
+    struct Once(Reply, AtomicUsize);
+
+    impl Once {
+        fn new(reply: Reply) -> Arc<Self> {
+            Arc::new(Self(reply, AtomicUsize::new(0)))
         }
-        fn insert(&self, _question: &Question, _reply: &Reply, _now: Instant) {}
-        fn entries(&self) -> u64 {
-            1
+    }
+
+    #[async_trait]
+    impl Resolver for Once {
+        async fn resolve(&self, _request: &ResolveRequest) -> Result<Reply, ResolveError> {
+            match self.1.fetch_add(1, Relaxed) {
+                0 => Ok(self.0.clone()),
+                _ => Err(ResolveError::Internal("asked twice".to_owned())),
+            }
         }
     }
 
@@ -182,7 +197,7 @@ mod tests {
 
     impl Filter for AllowEverything {
         fn check(&self, context: &mut QueryContext) -> Option<Reply> {
-            context.allowed = true;
+            context.policy.verdict = Verdict::Allowed;
             None
         }
     }
@@ -190,12 +205,17 @@ mod tests {
     fn reply(dnssec: DnssecStatus) -> Reply {
         Reply {
             dnssec,
+            answers: vec![Record::from_rdata(
+                "example.com.".parse().unwrap(),
+                300,
+                RData::A(A::new(192, 0, 2, 1)),
+            )],
             ..Reply::empty(ResponseCode::NoError)
         }
     }
 
     fn pipeline(resolver: Arc<dyn Resolver>) -> Pipeline {
-        Pipeline::new(crate::cache::build(), resolver)
+        Pipeline::new(CachingResolver::new(resolver))
     }
 
     fn context(checking_disabled: bool) -> QueryContext {
@@ -224,7 +244,10 @@ mod tests {
         assert_eq!(record.stage, Stage::Resolver);
         assert_eq!(record.cache, CacheLookup::Miss);
         assert!(record.upstream.is_some_and(|time| time <= record.total));
-        assert!(matches!(record.error, Some(ResolveError::Internal(_))));
+        assert!(matches!(
+            record.error,
+            Some(AnswerError::Resolve(ResolveError::Internal(_)))
+        ));
     }
 
     #[tokio::test]
@@ -238,12 +261,77 @@ mod tests {
 
     #[tokio::test]
     async fn a_cached_reply_skips_the_resolver() {
-        let mut pipeline = pipeline(Arc::new(crate::resolve::Unimplemented));
-        pipeline.cache = Arc::new(Always(reply(DnssecStatus::Insecure)));
+        let pipeline = pipeline(Once::new(reply(DnssecStatus::Insecure)));
+        let (_, record) = pipeline.run(context(false)).await;
+        assert_eq!(record.outcome, Outcome::Answered);
+        assert_eq!(record.stage, Stage::Resolver);
+        assert_eq!(record.cache, CacheLookup::Miss);
+        assert!(record.upstream.is_some());
+
         let (_, record) = pipeline.run(context(false)).await;
         assert_eq!(record.outcome, Outcome::Cached);
+        assert_eq!(record.stage, Stage::Cache);
         assert_eq!(record.cache, CacheLookup::Hit);
         assert_eq!(record.upstream, None);
+        assert_eq!(record.dnssec, DnssecStatus::Insecure);
+    }
+
+    /// Never finishes, so that every question it gets stays in progress.
+    struct Stuck;
+
+    #[async_trait]
+    impl Resolver for Stuck {
+        async fn resolve(&self, _request: &ResolveRequest) -> Result<Reply, ResolveError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_remembered_failure_says_so_and_has_no_upstream_time() {
+        let pipeline = pipeline(Arc::new(crate::resolve::Unimplemented));
+        let (first, fresh) = pipeline.run(context(false)).await;
+        assert_eq!(fresh.cache, CacheLookup::Miss);
+        assert!(fresh.upstream.is_some());
+
+        let (second, remembered) = pipeline.run(context(false)).await;
+        assert_eq!(second.response_code, ResponseCode::ServFail);
+        assert_eq!(remembered.outcome, Outcome::Failed);
+        assert_eq!(remembered.stage, Stage::Cache);
+        assert_eq!(remembered.source, Source::Cache);
+        assert_eq!(remembered.cache, CacheLookup::RememberedFailure);
+        assert_eq!(remembered.upstream, None);
+        // The cause is the same, whoever asks and whenever.
+        assert_eq!(remembered.error, fresh.error);
+        assert_eq!(remembered.failure_reason(), fresh.failure_reason());
+        assert_eq!(second.extended_error, first.extended_error);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shed_queries_and_missed_deadlines_are_told_apart() {
+        let pipeline = Arc::new(pipeline(Arc::new(Stuck)));
+        let ask = |index: usize| {
+            let mut context = context(false);
+            context.question.name = format!("x{index}.test.").parse().unwrap();
+            let pipeline = Arc::clone(&pipeline);
+            tokio::spawn(async move { pipeline.run(context).await })
+        };
+        let running: Vec<_> = (0..MAX_RESOLUTIONS).map(ask).collect();
+        tokio::time::sleep(RESOLVE_DEADLINE / 100).await;
+
+        let (reply, shed) = ask(MAX_RESOLUTIONS).await.unwrap();
+        assert_eq!(shed.error, Some(AnswerError::Shed));
+        assert_eq!(shed.failure_reason(), Some("shed"));
+        assert_eq!((shed.cache, shed.upstream), (CacheLookup::Miss, None));
+        assert_eq!(reply.extended_error, Some(ExtendedError::Other));
+
+        for query in running {
+            let (reply, late) = query.await.unwrap();
+            assert_eq!(late.error, Some(AnswerError::Deadline));
+            assert_eq!(late.failure_reason(), Some("deadline"));
+            assert!(late.upstream.is_some_and(|time| time >= RESOLVE_DEADLINE));
+            let code = Some(ExtendedError::NoReachableAuthority);
+            assert_eq!(reply.extended_error, code);
+        }
     }
 
     #[tokio::test]
@@ -269,20 +357,36 @@ mod tests {
         assert_eq!(record.outcome, Outcome::Answered);
     }
 
+    /// Whoever asks first, and whether the reply is fresh or cached, only a
+    /// client that set CD sees data that failed validation.
     #[tokio::test]
     async fn bogus_data_is_withheld_unless_the_client_validates() {
-        let bogus = Arc::new(Always(reply(DnssecStatus::Bogus)));
-        let mut cached = pipeline(Arc::new(crate::resolve::Unimplemented));
-        cached.cache = bogus.clone();
-
-        for pipeline in [pipeline(bogus), cached] {
-            let (reply, record) = pipeline.run(context(false)).await;
-            assert_eq!(reply.response_code, ResponseCode::ServFail);
-            assert_eq!(record.outcome, Outcome::Failed);
-            assert_eq!(record.error, Some(ResolveError::Bogus));
-
-            let (reply, _) = pipeline.run(context(true)).await;
-            assert_eq!(reply.response_code, ResponseCode::NoError);
+        for order in [[false, true, false], [true, false, true]] {
+            let resolver = Once::new(reply(DnssecStatus::Bogus));
+            let pipeline = pipeline(resolver.clone());
+            for (turn, checking_disabled) in order.into_iter().enumerate() {
+                let (reply, record) = pipeline.run(context(checking_disabled)).await;
+                assert_eq!(reply.dnssec, DnssecStatus::Bogus);
+                assert_eq!(
+                    record.cache,
+                    if turn == 0 {
+                        CacheLookup::Miss
+                    } else {
+                        CacheLookup::Hit
+                    }
+                );
+                if checking_disabled {
+                    assert_eq!(reply.response_code, ResponseCode::NoError);
+                    assert_eq!(reply.answers.len(), 1);
+                } else {
+                    assert_eq!(reply.response_code, ResponseCode::ServFail);
+                    assert!(reply.answers.is_empty() && reply.authorities.is_empty());
+                    assert_eq!(record.outcome, Outcome::Failed);
+                    assert_eq!(record.error, Some(ResolveError::Bogus.into()));
+                    assert_eq!(reply.extended_error, Some(ExtendedError::DnssecBogus));
+                }
+            }
+            assert_eq!(resolver.1.load(Relaxed), 1);
         }
     }
 }

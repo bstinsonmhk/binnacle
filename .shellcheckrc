@@ -1,0 +1,3 @@
+source-path=SCRIPTDIR
+# "sed s/^/prefix/" indents several lines; a parameter expansion does not.
+disable=SC2001

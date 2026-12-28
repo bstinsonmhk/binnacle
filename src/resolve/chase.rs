@@ -161,6 +161,7 @@ impl Chain {
             } else {
                 DnssecStatus::Secure
             },
+            extended_error: None,
         }
     }
 
