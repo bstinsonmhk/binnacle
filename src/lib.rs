@@ -1,0 +1,33 @@
+//! Binnacle, a small DNS server for homelab k3s clusters.
+//!
+//! This library exists so that the binary, its tests and its benchmarks share
+//! one set of modules. It is not a published API.
+//!
+//! A query travels through the modules like this:
+//!
+//! ```text
+//! server ──QueryContext──▶ pipeline ──▶ local zone, allowlist, blocklist
+//!   ▲                         │
+//!   │                         ├──▶ cache
+//!   │                         └──▶ resolve
+//!   └──Reply + QueryRecord────┘
+//!              │
+//!              └──▶ metrics (later: query log, SIEM events)
+//! ```
+#![forbid(unsafe_code)]
+
+pub mod app;
+pub mod cache;
+pub mod config;
+pub mod dns;
+pub mod metrics;
+pub mod pipeline;
+pub mod resolve;
+pub mod server;
+
+// Only for its "std" feature: see Cargo.toml.
+use once_cell as _;
+
+/// The project's name. The name may change, so everything that shows it, plus
+/// the environment variable and metric prefixes, derives from this constant.
+pub const PROJECT_NAME: &str = "Binnacle";

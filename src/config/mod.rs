@@ -1,0 +1,286 @@
+//! Startup configuration.
+//!
+//! Two sources, kept apart on purpose:
+//!
+//! - **Environment variables** hold listener addresses and nothing else.
+//! - **Command-line flags** hold the recursion overrides in
+//!   [`RecursionConfig`]. They exist so that tests can run against fake root
+//!   servers on loopback. Some of them weaken security, so they are flags rather
+//!   than environment variables: a flag is visible in the process list and the
+//!   pod spec, and cannot be inherited from a parent environment by accident.
+//!
+//! Everything a user configures (zones, blocklists, resolver mode) arrives with
+//! the YAML seed file in milestone 4 and does not belong here.
+
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
+};
+
+use ipnet::IpNet;
+
+use crate::PROJECT_NAME;
+
+/// Usage text for `--help`.
+pub const USAGE: &str = "\
+Usage: binnacle-dns [OPTIONS]
+
+Environment:
+  BINNACLE_DNS_LISTEN    Comma-separated ip:port list for DNS over UDP and TCP
+                         [default: 0.0.0.0:53]
+  BINNACLE_HTTP_LISTEN   ip:port for /metrics [default: 0.0.0.0:8080]
+  RUST_LOG               Log filter, for example info,binnacle_dns=debug
+
+Options, for testing against private DNS servers:
+  --root-hints FILE           Zone file of root server addresses to start from
+  --trust-anchor FILE         DNSKEY records to trust instead of the IANA root keys
+  --upstream-port PORT        Port to use for every authoritative server [default: 53]
+  --allow-nameserver-net NET  Allow name servers in this normally refused network,
+                              such as 127.0.0.0/8 (repeatable)
+
+  -h, --help                  Print this help
+  -V, --version               Print the version
+";
+
+/// Everything the process needs to start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// Addresses that serve DNS, each on UDP and TCP. Never empty.
+    pub dns_listen: Vec<SocketAddr>,
+    /// Address of the HTTP listener that serves `/metrics`.
+    pub http_listen: SocketAddr,
+    /// Overrides for recursive resolution.
+    pub recursion: RecursionConfig,
+}
+
+/// Overrides for recursive resolution. The default is normal internet operation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecursionConfig {
+    /// Zone file listing root server addresses. `None` means the built-in hints.
+    pub root_hints: Option<PathBuf>,
+    /// File of DNSKEY records to trust. `None` means the built-in IANA anchors.
+    pub trust_anchor: Option<PathBuf>,
+    /// Port for every authoritative server. `None` means 53.
+    ///
+    /// One port, not one per server, because neither NS records nor Hickory's
+    /// root list can carry a port. Fake servers therefore share a port and
+    /// differ by loopback address: 127.0.0.2, 127.0.0.3 and so on.
+    pub upstream_port: Option<u16>,
+    /// Networks to query even though Hickory refuses them by default.
+    pub allow_nameserver_nets: Vec<IpNet>,
+}
+
+/// What the command line asked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Invocation {
+    /// Run the server.
+    Run(Config),
+    /// Print the usage text and exit.
+    Help,
+    /// Print the version and exit.
+    Version,
+}
+
+/// A configuration the server refuses to start with.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ConfigError {
+    /// An environment variable or flag has a value that does not parse.
+    #[error("{name}: cannot use {value:?}: {reason}")]
+    InvalidValue {
+        /// The variable or flag.
+        name: String,
+        /// The value as given.
+        value: String,
+        /// Why it was refused.
+        reason: String,
+    },
+    /// A flag that needs a value has none.
+    #[error("{0} needs a value")]
+    MissingValue(String),
+    /// A flag we do not know.
+    #[error("unknown argument {0:?}")]
+    UnknownArgument(String),
+}
+
+impl RecursionConfig {
+    /// Whether any override is active, which deserves a warning at startup.
+    pub fn is_overridden(&self) -> bool {
+        *self != Self::default()
+    }
+}
+
+/// Builds the configuration from command-line arguments (without the program
+/// name) and an environment lookup.
+pub fn load(
+    args: impl IntoIterator<Item = String>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Invocation, ConfigError> {
+    let mut recursion = RecursionConfig::default();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        // Accept both `--flag value` and `--flag=value`.
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) => (flag.to_owned(), Some(value.to_owned())),
+            None => (arg, None),
+        };
+        let mut value = || {
+            inline
+                .clone()
+                .or_else(|| args.next())
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| ConfigError::MissingValue(flag.clone()))
+        };
+        match flag.as_str() {
+            "-h" | "--help" => return Ok(Invocation::Help),
+            "-V" | "--version" => return Ok(Invocation::Version),
+            "--root-hints" => recursion.root_hints = Some(value()?.into()),
+            "--trust-anchor" => recursion.trust_anchor = Some(value()?.into()),
+            "--upstream-port" => {
+                let value = value()?;
+                let port: u16 = parse(&flag, &value)?;
+                if port == 0 {
+                    return Err(invalid(&flag, &value, "port 0 cannot be queried"));
+                }
+                recursion.upstream_port = Some(port);
+            }
+            "--allow-nameserver-net" => {
+                let value = value()?;
+                recursion.allow_nameserver_nets.push(parse(&flag, &value)?);
+            }
+            _ => return Err(ConfigError::UnknownArgument(flag)),
+        }
+    }
+
+    let dns_var = env_name("DNS_LISTEN");
+    let dns_listen = match env(&dns_var) {
+        Some(value) => value
+            .split(',')
+            .map(|address| parse(&dns_var, address.trim()))
+            .collect::<Result<_, _>>()?,
+        None => vec![SocketAddr::from((Ipv4Addr::UNSPECIFIED, 53))],
+    };
+    let http_var = env_name("HTTP_LISTEN");
+    let http_listen = match env(&http_var) {
+        Some(value) => parse(&http_var, value.trim())?,
+        None => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 8080)),
+    };
+
+    Ok(Invocation::Run(Config {
+        dns_listen,
+        http_listen,
+        recursion,
+    }))
+}
+
+/// The full name of one of our environment variables.
+fn env_name(suffix: &str) -> String {
+    format!("{}_{suffix}", PROJECT_NAME.to_ascii_uppercase())
+}
+
+fn parse<T>(name: &str, value: &str) -> Result<T, ConfigError>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    value
+        .parse()
+        .map_err(|error: T::Err| invalid(name, value, error))
+}
+
+fn invalid(name: &str, value: &str, reason: impl std::fmt::Display) -> ConfigError {
+    ConfigError::InvalidValue {
+        name: name.to_owned(),
+        value: value.to_owned(),
+        reason: reason.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load_with(args: &[&str], env: &[(&str, &str)]) -> Result<Invocation, ConfigError> {
+        load(args.iter().map(|arg| (*arg).to_owned()), |name| {
+            env.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        })
+    }
+
+    fn config(args: &[&str], env: &[(&str, &str)]) -> Config {
+        match load_with(args, env).unwrap() {
+            Invocation::Run(config) => config,
+            other => panic!("expected a configuration, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn defaults_are_normal_internet_operation() {
+        let config = config(&[], &[]);
+        assert_eq!(config.dns_listen, ["0.0.0.0:53".parse().unwrap()]);
+        assert_eq!(config.http_listen, "0.0.0.0:8080".parse().unwrap());
+        assert!(!config.recursion.is_overridden());
+    }
+
+    #[test]
+    fn listeners_come_from_the_environment() {
+        let config = config(
+            &[],
+            &[
+                ("BINNACLE_DNS_LISTEN", "192.168.1.1:53, [::1]:5300"),
+                ("BINNACLE_HTTP_LISTEN", "127.0.0.1:9000"),
+            ],
+        );
+        assert_eq!(
+            config.dns_listen,
+            [
+                "192.168.1.1:53".parse().unwrap(),
+                "[::1]:5300".parse().unwrap()
+            ]
+        );
+        assert_eq!(config.http_listen, "127.0.0.1:9000".parse().unwrap());
+    }
+
+    #[test]
+    fn recursion_overrides_come_from_flags() {
+        let config = config(
+            &[
+                "--root-hints=/hints",
+                "--trust-anchor",
+                "/anchor",
+                "--upstream-port",
+                "5300",
+                "--allow-nameserver-net",
+                "127.0.0.0/8",
+                "--allow-nameserver-net=::1/128",
+            ],
+            &[],
+        );
+        assert!(config.recursion.is_overridden());
+        assert_eq!(config.recursion.root_hints, Some("/hints".into()));
+        assert_eq!(config.recursion.trust_anchor, Some("/anchor".into()));
+        assert_eq!(config.recursion.upstream_port, Some(5300));
+        assert_eq!(config.recursion.allow_nameserver_nets.len(), 2);
+    }
+
+    #[test]
+    fn bad_values_name_their_source() {
+        for (args, env, source) in [
+            (&[][..], &[("BINNACLE_DNS_LISTEN", "")][..], "DNS_LISTEN"),
+            (&[], &[("BINNACLE_HTTP_LISTEN", "eth0")], "HTTP_LISTEN"),
+            (&["--upstream-port", "0"], &[], "--upstream-port"),
+            (&["--root-hints"], &[], "--root-hints"),
+            (&["--root-hints="], &[], "--root-hints"),
+            (&["--nonsense"], &[], "--nonsense"),
+        ] {
+            let error = load_with(args, env).unwrap_err().to_string();
+            assert!(error.contains(source), "{error}");
+        }
+    }
+
+    #[test]
+    fn usage_names_the_real_environment_variables() {
+        assert!(USAGE.contains(&env_name("DNS_LISTEN")));
+        assert!(USAGE.contains(&env_name("HTTP_LISTEN")));
+    }
+}

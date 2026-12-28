@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch makes the older run pointless.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep in step with the Dockerfile. Pinned because a new Clippy brings new
+  # warnings, and warnings fail the build.
+  RUST_VERSION: 1.100.1
+
+jobs:
+  # Pull requests from branches of this repository are skipped here because the
+  # push to the branch has already run both jobs.
+  check:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  image:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+      - name: Build for amd64 and load it
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: binnacle-dns:ci
+          cache-from: type=gha
+      - name: Run it as it will be deployed
+        run: |
+          docker run --detach --name dns --read-only --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --publish 127.0.0.1:5300:53/udp --publish 127.0.0.1:5300:53/tcp \
+            --publish 127.0.0.1:8080:8080 binnacle-dns:ci
+          trap 'docker logs dns' EXIT
+          curl --silent --show-error --fail --retry 10 --retry-delay 1 --retry-all-errors \
+            --output /dev/null http://127.0.0.1:8080/metrics
+          command -v dig || { sudo apt-get update; sudo apt-get install -y bind9-dnsutils; }
+          # dig succeeds on any response, whatever its code.
+          dig @127.0.0.1 -p 5300 example.com A
+          dig @127.0.0.1 -p 5300 +tcp example.com A
+      # Reuses the amd64 layers from above. Built, never pushed.
+      - name: Build for amd64 and arm64
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
