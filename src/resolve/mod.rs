@@ -14,6 +14,7 @@ mod recursor;
 #[cfg(test)]
 mod recursor_tests;
 mod roots;
+mod stats;
 mod upstream_port;
 mod walk;
 
@@ -27,7 +28,10 @@ use crate::{
     dns::{QueryFlags, Question, Reply},
 };
 
-pub use self::upstream_port::UpstreamPort;
+pub use self::{
+    stats::{ResolveCounts, ResolveStats},
+    upstream_port::UpstreamPort,
+};
 
 /// What the pipeline asks a [`Resolver`].
 #[derive(Clone, Debug)]
@@ -39,6 +43,8 @@ pub struct ResolveRequest {
     /// These are for information, for example to pass on to a forwarder. They
     /// must not change the reply: see the contract on [`Resolver::resolve`].
     pub flags: QueryFlags,
+    /// Where the resolver counts what it does. Start each question with a new one.
+    pub stats: Arc<ResolveStats>,
 }
 
 /// Answers questions by asking other servers.

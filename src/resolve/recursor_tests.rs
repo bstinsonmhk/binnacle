@@ -1,6 +1,7 @@
 //! [`HickoryResolver`] against [`Internet`]: real sockets, real signatures.
 
 use std::{
+    net::Ipv4Addr,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
@@ -9,7 +10,10 @@ use std::{
 };
 
 use hickory_proto::{
-    dnssec::Proof,
+    dnssec::{
+        Proof,
+        rdata::{DNSSECRData, RRSIG},
+    },
     op::{Message, Query, ResponseCode},
     rr::{DNSClass, Name, RData, Record, RecordType, rdata},
 };
@@ -20,7 +24,7 @@ use hickory_resolver::{
 use tokio::time::timeout;
 
 use super::{
-    ResolveError, ResolveRequest, Resolver,
+    ResolveCounts, ResolveError, ResolveRequest, Resolver,
     fake::{Fate, Internet, Mood, TTL, Zone, a, cname, name},
     guard::{MAX_UPSTREAM_QUERIES, Usage},
     recursor::HickoryResolver,
@@ -74,6 +78,7 @@ fn request(name: &str, record_type: RecordType) -> ResolveRequest {
             class: DNSClass::IN,
         },
         flags: QueryFlags::default(),
+        stats: Arc::default(),
     }
 }
 
@@ -1036,6 +1041,114 @@ async fn an_outage_of_keys_is_soon_forgotten() {
     assert_eq!(lab.verdict("www.signed.test.", A).await, "Secure NoError 1");
 }
 
+/// As at qnamemin-test.internet.nl: signed zones with DS records, but below a zone
+/// that is insecure, whether it is signed itself or not.
+#[tokio::test]
+async fn ds_records_below_an_insecure_zone_do_not_matter() {
+    for top in [
+        Zone::signed("top.test.").island(),
+        Zone::unsigned("top.test."),
+    ] {
+        let alias = cname("alias.b.top.test.", "www.a.b.top.test.");
+        let lab = Lab::new([
+            top,
+            Zone::signed("b.top.test.")
+                .with(alias)
+                .with(cname("tonx.b.top.test.", "nope.test.")),
+            leaf(Zone::signed("a.b.top.test.")),
+        ])
+        .await;
+        for (name, kind, expected, most) in [
+            ("www.a.b.top.test.", A, "Insecure NoError 1", 22),
+            ("www.a.b.top.test.", AAAA, "Insecure NoError 0", 6),
+            ("nope.a.b.top.test.", A, "Insecure NXDomain 0", 6),
+            ("alias.b.top.test.", A, "Insecure NoError 1", 6),
+            ("tonx.b.top.test.", A, "Insecure NXDomain 0", 6),
+            ("a.b.top.test.", RecordType::DS, "Insecure NoError 0", 6),
+            ("b.top.test.", RecordType::DS, "Insecure NoError 0", 6),
+        ] {
+            assert_eq!(lab.verdict(name, kind).await, expected, "{name} {kind}");
+            let sent = lab.internet.take_log().len();
+            assert!(sent <= most, "{name} {kind}: {sent}");
+        }
+    }
+}
+
+/// The attacker controls everything below test., and wants it to look like the
+/// zones in the test above.
+#[tokio::test]
+async fn secure_zones_cannot_be_made_to_look_insecure() {
+    let is_denial = |r: &Record| matches!(r.record_type(), RecordType::NSEC | RecordType::NSEC3);
+    for attack in 0..5 {
+        let forge = move |query: &Query, zone: &Zone, reply: &mut Message| {
+            let kind = query.query_type();
+            let is_signature = |r: &Record| r.record_type() == RecordType::RRSIG;
+            for section in [&mut reply.answers, &mut reply.authorities] {
+                match attack {
+                    // No signatures at all.
+                    0 => section.retain(|r| !is_signature(r)),
+                    // Nor denials, nor DS records.
+                    1 => section.retain(|r| {
+                        !is_signature(r) && !is_denial(r) && r.record_type() != RecordType::DS
+                    }),
+                    // Only data is unsigned.
+                    2 if !matches!(kind, RecordType::DS | RecordType::DNSKEY) => {
+                        section.retain(|r| !is_signature(r));
+                    }
+                    // Signatures are said to be by the zone above.
+                    3 => {
+                        for record in section.iter_mut() {
+                            if let RData::DNSSEC(DNSSECRData::RRSIG(signature)) = &record.data {
+                                let mut input = signature.input().clone();
+                                input.signer_name = zone.origin.base_name();
+                                let sig = signature.sig().to_vec();
+                                let forged = DNSSECRData::RRSIG(RRSIG::from_sig(input, sig));
+                                record.data = RData::DNSSEC(forged);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // An unsigned SOA record of every zone there is, for good measure.
+            if matches!(kind, RecordType::SOA | RecordType::DNSKEY) && attack != 2 {
+                for mut soa in zone.soa().into_iter().filter(|r| !is_signature(r)) {
+                    soa.name = query.name().clone();
+                    reply.answers.retain(|r| attack != 4 && !is_signature(r));
+                    if kind == RecordType::SOA {
+                        reply.answers = vec![soa];
+                    } else {
+                        reply.authorities.push(soa);
+                    }
+                }
+            }
+            for record in &mut reply.answers {
+                if let RData::A(address) = &mut record.data {
+                    *address = Ipv4Addr::new(6, 6, 6, 6).into();
+                }
+            }
+        };
+        let lab = Lab::new([
+            Zone::signed("top.test.").tamper(forge),
+            Zone::signed("b.top.test.").tamper(forge),
+            leaf(Zone::signed("a.b.top.test.")).tamper(forge),
+        ])
+        .await;
+        for name in ["www.a.b.top.test.", "nope.a.b.top.test.", "b.top.test."] {
+            for kind in [A, AAAA, RecordType::SOA] {
+                match lab.ask(name, kind).await {
+                    Ok(reply) => assert_eq!(
+                        reply.dnssec,
+                        DnssecStatus::Bogus,
+                        "{attack} {name} {kind}: {reply:?}"
+                    ),
+                    Err(error) => assert_eq!(error, ResolveError::Bogus, "{attack} {name} {kind}"),
+                }
+            }
+        }
+    }
+}
+
 /// RFC 2308 section 2.2 allows a denial to list the zone's own name servers.
 #[tokio::test]
 async fn denials_that_list_name_servers_are_not_referrals() {
@@ -1106,6 +1219,65 @@ async fn giving_up_stops_the_queries() {
         after.is_empty(),
         "still sent after the caller left: {after:?}"
     );
+}
+
+// ------------------------------------------------------------ statistics
+
+impl Lab {
+    /// What a question costs, given up on after `patience`.
+    async fn counts(&self, name: &str, patience: Duration) -> ResolveCounts {
+        let request = request(name, A);
+        let _ = timeout(patience, self.resolver.resolve(&request)).await;
+        request.stats.counts()
+    }
+}
+
+const PATIENT: Duration = Duration::from_secs(10);
+
+#[tokio::test]
+async fn queries_are_counted_as_the_servers_see_them() {
+    let lab = valid().await;
+    for name in ["www.signed.test.", "nope.signed.test.", "www.signed.test."] {
+        lab.internet.take_log();
+        let counts = lab.counts(name, PATIENT).await;
+        let expected = ResolveCounts {
+            queries: lab.internet.take_log().len() as u64,
+            ..ResolveCounts::default()
+        };
+        assert_eq!(counts, expected, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn trouble_with_servers_is_counted() {
+    let refuses = [Mood::Fails(ResponseCode::Refused)];
+    let zone = leaf(Zone::unsigned("plain.test.")).servers(&refuses);
+    let lab = Lab::new([zone]).await;
+    let counts = lab.counts("www.plain.test.", PATIENT).await;
+    assert!(counts.refusals >= 2, "{counts:?}");
+    assert_eq!((counts.second_attempts, counts.timeouts), (1, 0));
+
+    let zone = leaf(Zone::unsigned("plain.test.")).servers(&[Mood::Silent]);
+    let lab = Lab::new([zone.without_tcp()]).await;
+    // Counted although the caller leaves before there is a result.
+    let counts = lab
+        .counts("www.plain.test.", Duration::from_millis(400))
+        .await;
+    assert!(counts.queries > 0, "{counts:?}");
+    assert_eq!(counts.timeouts, 0);
+    let counts = lab.counts("www.plain.test.", PATIENT).await;
+    assert!(counts.timeouts > 0, "{counts:?}");
+    let counts = lab.counts("other.plain.test.", PATIENT).await;
+    assert!(counts.servers_skipped > 0, "{counts:?}");
+}
+
+#[test]
+fn a_limit_is_counted_once() {
+    on_a_small_stack(|| async {
+        let (zones, name) = nested(12);
+        let lab = Lab::with_zones(zones).await;
+        assert_eq!(lab.counts(&name, PATIENT).await.limits_reached, 1);
+    });
 }
 
 // ------------------------------------------------------------ long names

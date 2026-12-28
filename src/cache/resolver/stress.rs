@@ -29,6 +29,7 @@ fn request_for(name: &str) -> ResolveRequest {
     ResolveRequest {
         question: question(name),
         flags: QueryFlags::default(),
+        stats: Arc::default(),
     }
 }
 

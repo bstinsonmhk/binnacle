@@ -19,6 +19,12 @@
 //! | `binnacle_resolutions_shed_total` | counter | |
 //! | `binnacle_resolutions_shed_over_share_total` | counter | |
 //! | `binnacle_resolution_deadline_timeouts_total` | counter | |
+//! | `binnacle_resolution_limits_reached_total` | counter | |
+//! | `binnacle_resolution_second_attempts_total` | counter | |
+//! | `binnacle_upstream_queries_total` | counter | |
+//! | `binnacle_upstream_timeouts_total` | counter | |
+//! | `binnacle_upstream_refusals_total` | counter | |
+//! | `binnacle_upstream_servers_skipped_total` | counter | |
 //!
 //! Every DNS request that arrives is counted once, in `queries_total` if it went
 //! through the pipeline and in `requests_rejected_total` if it did not.
@@ -80,9 +86,10 @@ const CACHE_GAUGES: [(&str, &str, Statistic); 3] = [
     ),
 ];
 
-/// Counters that the cache keeps. Its hits, stale answers and misses are left
-/// out, because `cache_lookups` counts them.
-const CACHE_COUNTERS: [(&str, &str, Statistic); 7] = [
+/// Counters that the cache keeps, for itself and for the resolver, whose numbers
+/// are added when a resolution ends. The cache's hits, stale answers and misses
+/// are left out, because `cache_lookups` counts them.
+const CACHE_COUNTERS: [(&str, &str, Statistic); 13] = [
     (
         "cache_evictions",
         "Replies removed from the cache, or not stored, for lack of space",
@@ -117,6 +124,36 @@ const CACHE_COUNTERS: [(&str, &str, Statistic); 7] = [
         "resolution_deadline_timeouts",
         "Resolutions abandoned because they took too long",
         |stats| stats.deadline_timeouts,
+    ),
+    (
+        "resolution_limits_reached",
+        "Resolutions given up because they cost too much: queries, nested zones or records",
+        |stats| stats.resolver.limits_reached,
+    ),
+    (
+        "resolution_second_attempts",
+        "Resolutions tried again with less demanding rules for name servers",
+        |stats| stats.resolver.second_attempts,
+    ),
+    (
+        "upstream_queries",
+        "Queries sent to name servers",
+        |stats| stats.resolver.queries,
+    ),
+    (
+        "upstream_timeouts",
+        "Queries and connections that name servers did not answer in time",
+        |stats| stats.resolver.timeouts,
+    ),
+    (
+        "upstream_refusals",
+        "Replies in which a name server refused or failed the query",
+        |stats| stats.resolver.refusals,
+    ),
+    (
+        "upstream_servers_skipped",
+        "Times a name server was not asked because it was silent recently",
+        |stats| stats.resolver.servers_skipped,
     ),
 ];
 
@@ -529,6 +566,12 @@ mod tests {
             "binnacle_resolutions_shed_total 0",
             "binnacle_resolutions_shed_over_share_total 0",
             "binnacle_resolution_deadline_timeouts_total 0",
+            "binnacle_resolution_limits_reached_total 0",
+            "binnacle_resolution_second_attempts_total 0",
+            "binnacle_upstream_queries_total 0",
+            "binnacle_upstream_timeouts_total 0",
+            "binnacle_upstream_refusals_total 0",
+            "binnacle_upstream_servers_skipped_total 0",
         ] {
             assert!(text.lines().any(|l| l == line), "no {line:?} in:\n{text}");
         }
@@ -548,6 +591,14 @@ mod tests {
                 &self,
                 request: &resolve::ResolveRequest,
             ) -> Result<Reply, ResolveError> {
+                request.stats.add(resolve::ResolveCounts {
+                    queries: 1,
+                    timeouts: 2,
+                    refusals: 3,
+                    servers_skipped: 4,
+                    second_attempts: 5,
+                    limits_reached: 6,
+                });
                 let name = request.question.name.to_string();
                 if !name.ends_with("good.") {
                     std::future::pending::<()>().await;
@@ -572,6 +623,7 @@ mod tests {
                     class: DNSClass::IN,
                 },
                 flags: QueryFlags::default(),
+                stats: Arc::default(),
             };
             tokio::spawn(async move { cache.answer(&request, client, Instant::now()).await })
         };
@@ -612,6 +664,17 @@ mod tests {
             assert_eq!(timeouts, 256);
             let remembered = value("binnacle_cache_remembered_failures_total ");
             assert_eq!(remembered, 4);
+            for (each, name) in [
+                (1, "upstream_queries"),
+                (2, "upstream_timeouts"),
+                (3, "upstream_refusals"),
+                (4, "upstream_servers_skipped"),
+                (5, "resolution_second_attempts"),
+                (6, "resolution_limits_reached"),
+            ] {
+                // 256 resolutions that timed out, and one that did not.
+                assert_eq!(value(&format!("binnacle_{name}_total ")), each * 257);
+            }
         }
     }
 

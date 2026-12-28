@@ -13,7 +13,7 @@ mod blocklist;
 mod context;
 mod local_zone;
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use hickory_proto::op::ResponseCode;
 
@@ -100,6 +100,7 @@ impl Pipeline {
         let request = ResolveRequest {
             question: context.question.clone(),
             flags: context.flags,
+            stats: Arc::default(),
         };
         let answer = self
             .answers
