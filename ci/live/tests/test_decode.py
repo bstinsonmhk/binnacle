@@ -155,34 +155,62 @@ class OriginalAttempts(unittest.TestCase):
   and its second line
 """
 
+    UNBOUND_LOG = """\
+[990] unbound[7:0] info: before it
+[1000] unbound[7:0] info: validation failure <a.example. TXT IN>
+[1010] unbound[7:0] info: after it
+"""
+
     def explain(self, verdict="PASS-ON-RETRY", attempts=("WRONG", "PASS"), step=10.0):
         attempts = [
-            {"verdict": v, "subject": {"started": 1000.0 + step * n, "ms": 280}}
+            {"verdict": v, **{side: {"started": 1000.0 + step * n, "ms": 280} for side in ("subject", "reference")}}
             for n, v in enumerate(attempts)
         ]
         row = {"id": "P28", "name": "a.example.", "type": "TXT", "gate": False,
                "verdict": verdict, "reasons": ["attempt 1: why"], "attempts": attempts}  # fmt: skip
         host = ("10.0.0.4", 40000)
+        during = question("during.example.").to_wire()
         packets = [
-            udp(CLIENT, SERVER, question("during.example.").to_wire()),
+            udp(CLIENT, SERVER, during),
             udp(host, SERVER, question("unbound.example.").to_wire()),
             udp(CLIENT, SERVER, question("after.example.").to_wire()),
+            # Again, as it leaves the machine: that is not a question of Unbound's.
+            udp((host[0], 61000), SERVER, during),
         ]
         with tempfile.TemporaryDirectory() as folder, redirect_stdout(StringIO()) as out:
-            files = [Path(folder, name) for name in ("r.json", "b.log", "p.pcap")]
+            files = [Path(folder, name) for name in ("r.json", "b.log", "p.pcap", "u.log")]
             files[0].write_text(json.dumps({"rows": [row]}))
             files[1].write_text(self.LOG)
             files[2].write_bytes(capture(*packets, step=900_000))
+            files[3].write_text(self.UNBOUND_LOG)
             explain_attempts.main(list(map(str, files)))
         return out.getvalue()
 
-    def test_only_the_failed_attempt_and_only_binnacle(self):
+    def test_only_the_failed_attempt(self):
         text = self.explain()
         self.assertIn("during.example.", text)
         self.assertIn("  | 1970-01-01T00:16:40.300000Z DEBUG recursion ended", text)
         self.assertIn("  |   which goes on", text)
-        for absent in ("unbound.example.", "after.example.", "long before", "long after", "second line", "attempt 2"):
+        for absent in ("after.example.", "long before", "long after", "second line", "attempt 2"):
             self.assertNotIn(absent, text)
+
+    def test_each_resolver_has_its_own_section(self):
+        binnacle, unbound = self.explain().split("(WRONG): Unbound and the name servers")
+        self.assertIn("during.example.", binnacle)
+        self.assertNotIn("unbound.example.", binnacle)
+        self.assertNotIn("validation failure", binnacle)
+        self.assertIn("unbound.example.", unbound)
+        self.assertIn("info: validation failure", unbound)
+        for absent in ("during.example.", "before it", "after it", "recursion ended"):
+            self.assertNotIn(absent, unbound)
+
+    def test_binnacles_packets_on_their_way_out_are_not_unbounds(self):
+        wire = question().to_wire()
+        inside, outside = (
+            decode.Datagram(1.0, "udp", source, SERVER, wire) for source in (CLIENT, ("10.0.0.4", 61000))
+        )
+        self.assertEqual(explain_attempts.split([inside, outside]), ([inside], []))
+        self.assertEqual(explain_attempts.split([outside]), ([], [outside]))
 
     def test_other_rows_are_left_alone(self):
         self.assertEqual(self.explain("PASS"), "No row is WRONG or passed only on a retry.\n")
