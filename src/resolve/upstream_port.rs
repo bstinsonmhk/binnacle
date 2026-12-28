@@ -1,20 +1,38 @@
-//! Lets Hickory's recursor query name servers on a port other than 53.
+//! How Hickory's recursor connects to name servers.
 //!
 //! `Recursor` takes root servers as bare IP addresses and always uses the
 //! standard port, so the port has to be replaced where connections are made.
+//!
+//! Also, Hickory leaves its UDP sockets unconnected, so it never hears that a port
+//! is closed or an address unreachable, and waits for the timeout. [`Runtime`]
+//! connects them.
 
-use std::net::IpAddr;
+use std::{
+    future::Future,
+    io,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+    task::{Context, Poll, ready},
+    time::Duration,
+};
 
 use hickory_resolver::{
     ConnectionProvider, PoolContext,
     config::ConnectionConfig,
-    net::{NetError, runtime::TokioRuntimeProvider},
+    net::{
+        NetError,
+        runtime::{DnsUdpSocket, RuntimeProvider, TokioHandle, TokioRuntimeProvider, TokioTime},
+    },
+};
+use tokio::{
+    io::{Interest, ReadBuf},
+    net::UdpSocket,
 };
 
 /// Opens connections through Tokio, on a fixed port if one is set.
 #[derive(Clone, Default)]
 pub struct UpstreamPort {
-    tokio: TokioRuntimeProvider,
+    runtime: Runtime,
     port: Option<u16>,
 }
 
@@ -22,16 +40,16 @@ impl UpstreamPort {
     /// Uses `port` for every connection, or the standard port if `None`.
     pub fn new(port: Option<u16>) -> Self {
         Self {
-            tokio: TokioRuntimeProvider::default(),
+            runtime: Runtime::default(),
             port,
         }
     }
 }
 
 impl ConnectionProvider for UpstreamPort {
-    type Conn = <TokioRuntimeProvider as ConnectionProvider>::Conn;
-    type FutureConn = <TokioRuntimeProvider as ConnectionProvider>::FutureConn;
-    type RuntimeProvider = TokioRuntimeProvider;
+    type Conn = <Runtime as ConnectionProvider>::Conn;
+    type FutureConn = <Runtime as ConnectionProvider>::FutureConn;
+    type RuntimeProvider = Runtime;
 
     fn new_connection(
         &self,
@@ -43,11 +61,103 @@ impl ConnectionProvider for UpstreamPort {
         if let Some(port) = self.port {
             config.port = port;
         }
-        self.tokio.new_connection(ip, &config, context)
+        self.runtime.new_connection(ip, &config, context)
     }
 
     fn runtime_provider(&self) -> &Self::RuntimeProvider {
-        &self.tokio
+        &self.runtime
+    }
+}
+
+/// Hickory's Tokio runtime, except that UDP sockets are connected.
+#[derive(Clone, Default)]
+pub struct Runtime(TokioRuntimeProvider);
+
+type Connecting<T> = Pin<Box<dyn Send + Future<Output = io::Result<T>>>>;
+
+impl RuntimeProvider for Runtime {
+    type Handle = TokioHandle;
+    type Timer = TokioTime;
+    type Udp = ConnectedUdp;
+    type Tcp = <TokioRuntimeProvider as RuntimeProvider>::Tcp;
+
+    fn create_handle(&self) -> Self::Handle {
+        self.0.create_handle()
+    }
+
+    fn connect_tcp(
+        &self,
+        server: SocketAddr,
+        local: Option<SocketAddr>,
+        timeout: Option<Duration>,
+    ) -> Connecting<Self::Tcp> {
+        self.0.connect_tcp(server, local, timeout)
+    }
+
+    fn bind_udp(&self, local: SocketAddr, server: SocketAddr) -> Connecting<Self::Udp> {
+        Box::pin(async move {
+            let socket = UdpSocket::bind(local).await?;
+            socket.connect(server).await?;
+            Ok(ConnectedUdp { socket, server })
+        })
+    }
+}
+
+/// A UDP socket that talks to one server only.
+#[derive(Debug)]
+pub struct ConnectedUdp {
+    socket: UdpSocket,
+    server: SocketAddr,
+}
+
+impl DnsUdpSocket for ConnectedUdp {
+    type Time = TokioTime;
+
+    fn poll_recv_from(
+        &self,
+        context: &mut Context<'_>,
+        buffer: &mut [u8],
+    ) -> Poll<io::Result<(usize, SocketAddr)>> {
+        let mut buffer = ReadBuf::new(buffer);
+        ready!(self.socket.poll_recv(context, &mut buffer))?;
+        Poll::Ready(Ok((buffer.filled().len(), self.server)))
+    }
+
+    /// Hickory calls only this, not `poll_recv_from`.
+    ///
+    /// Tokio's own `recv` waits for data only. Linux reports a refused connection
+    /// as an error without data, which would go unnoticed.
+    fn recv_from<'a, 'b, 'c>(
+        &'a self,
+        buffer: &'b mut [u8],
+    ) -> Pin<Box<dyn Future<Output = io::Result<(usize, SocketAddr)>> + Send + 'c>>
+    where
+        'a: 'c,
+        'b: 'c,
+        Self: 'c,
+    {
+        Box::pin(async move {
+            let receive = || match self.socket.try_recv(buffer) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    Err(self.socket.take_error()?.unwrap_or(error))
+                }
+                received => received,
+            };
+            let interest = Interest::READABLE | Interest::ERROR;
+            let length = self.socket.async_io(interest, receive).await?;
+            Ok((length, self.server))
+        })
+    }
+
+    /// Hickory passes the same address as to `bind_udp`. Naming the target of a
+    /// connected socket is an error on some systems.
+    fn poll_send_to(
+        &self,
+        context: &mut Context<'_>,
+        buffer: &[u8],
+        _target: SocketAddr,
+    ) -> Poll<io::Result<usize>> {
+        self.socket.poll_send(context, buffer)
     }
 }
 
@@ -118,6 +228,21 @@ mod tests {
                 false,
             )
             .await
+    }
+
+    #[tokio::test]
+    async fn a_closed_port_is_reported_at_once() {
+        let closed = UdpSocket::bind((ROOT, 0)).await.unwrap();
+        let server = closed.local_addr().unwrap();
+        drop(closed);
+        let any = SocketAddr::from(([0, 0, 0, 0], 0));
+        let socket = Runtime::default().bind_udp(any, server).await.unwrap();
+        socket.send_to(b"hello", server).await.unwrap();
+        let mut buffer = [0; 16];
+        let received = socket.recv_from(&mut buffer);
+        let received = tokio::time::timeout(Duration::from_millis(500), received).await;
+        let error = received.unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
     }
 
     #[tokio::test]

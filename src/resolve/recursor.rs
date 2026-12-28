@@ -166,6 +166,7 @@ impl<P: ConnectionProvider> HickoryResolver<P> {
         record_type: RecordType,
         usage: &Arc<Usage>,
     ) -> Result<Message, RecursorError> {
+        usage.head_for(&name);
         let query = Query::query(name, record_type);
         // DNSSEC records are always asked for; the server removes them for
         // clients that did not.
@@ -175,6 +176,7 @@ impl<P: ConnectionProvider> HickoryResolver<P> {
         usage
             .track(AssertUnwindSafe(resolution).catch_unwind())
             .await
+            .unwrap_or(Ok(Err(RecursorError::Message("a limit was exceeded"))))
             .unwrap_or(Err(RecursorError::Message("the recursor panicked")))
             .inspect_err(|error| tracing::debug!(%error, "recursion ended without records"))
     }
@@ -196,8 +198,7 @@ impl<P: ConnectionProvider> Resolver for HickoryResolver<P> {
         let ask = |name, kind| self.ask(name, kind, &usage);
         let mut reply = chase::resolve(name.clone(), question.record_type, &usage, ask).await;
         let failed = !matches!(&reply, Ok(reply) if reply.dnssec != DnssecStatus::Bogus);
-        if failed && usage.insist() {
-            // It may have failed only because every server was passed over.
+        if failed && usage.try_again() {
             reply = chase::resolve(name, question.record_type, &usage, ask).await;
         }
         tracing::debug!(
