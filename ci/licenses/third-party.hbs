@@ -1,0 +1,22 @@
+Software from others in Binnacle
+================================
+
+The program contains the crates listed here. Their licence texts follow, and
+after those, notices that the crates ask to be passed on. The licences of the Rust
+standard library are in COPYRIGHT-library.html, next to this file.
+
+{{#each crates}}
+{{package.name}} {{package.version}}: {{{license}}}
+{{/each}}
+
+{{#each licenses}}
+--------------------------------------------------------------------------------
+{{{name}}}
+{{#each used_by}}
+  used by {{crate.name}} {{crate.version}}
+{{/each}}
+--------------------------------------------------------------------------------
+
+{{{text}}}
+
+{{/each}}
