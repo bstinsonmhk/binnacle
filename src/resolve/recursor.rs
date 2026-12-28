@@ -17,13 +17,13 @@ use hickory_resolver::{
 use ipnet::IpNet;
 
 use super::{
-    BuildError, ResolveError, ResolveRequest, Resolver, UpstreamPort, chase,
+    BuildError, ResolveError, ResolveStats, Resolver, UpstreamPort, chase,
     guard::{Guard, Usage},
     roots,
 };
 use crate::{
     config::RecursionConfig,
-    dns::{DnssecStatus, Reply},
+    dns::{DnssecStatus, Question, Reply},
 };
 
 /// Entries in each of Hickory's two response caches. They count entries, not
@@ -185,8 +185,11 @@ impl<P: ConnectionProvider> HickoryResolver<P> {
 
 #[async_trait]
 impl<P: ConnectionProvider> Resolver for HickoryResolver<P> {
-    async fn resolve(&self, request: &ResolveRequest) -> Result<Reply, ResolveError> {
-        let question = &request.question;
+    async fn resolve(
+        &self,
+        question: &Question,
+        stats: &Arc<ResolveStats>,
+    ) -> Result<Reply, ResolveError> {
         if question.class != DNSClass::IN || !is_data_type(question.record_type) {
             return Err(ResolveError::Internal(
                 "not a question for recursion".into(),
@@ -195,7 +198,7 @@ impl<P: ConnectionProvider> Resolver for HickoryResolver<P> {
         let mut name = Name::from(&question.name);
         name.set_fqdn(true);
 
-        let usage = Arc::new(Usage::new(request.stats.clone()));
+        let usage = Arc::new(Usage::new(Arc::clone(stats)));
         let ask = |name, kind| self.ask(name, kind, &usage);
         let mut reply = chase::resolve(name.clone(), question.record_type, &usage, ask).await;
         let failed = !matches!(&reply, Ok(reply) if reply.dnssec != DnssecStatus::Bogus);
