@@ -22,7 +22,8 @@ Binnacle is at an early stage. Only the latest commit on the default branch is s
 - Use of the server to amplify attacks on others.
 - A blocklist server that can do more than choose which names are blocked, such as making Binnacle connect to your private network.
 - Listed names that are not blocked, or allowed names that are, against the [documented rules](docs/reference.md#blocking).
-- Client addresses or query names in the default log or in the metrics.
+- Client addresses or query names in the default log or in the metrics, and secrets from blocklist URLs in logs, metrics or events.
+- A query log that other users of the machine can read, or that is kept although nobody asked for it.
 - The container image, the build, and the GitHub Actions workflows.
 
 A vulnerability in a dependency is in scope if it affects Binnacle. If it is in [Hickory DNS](https://github.com/hickory-dns/hickory-dns) itself, please report it there too.
@@ -35,7 +36,7 @@ Not in scope: features on the roadmap that do not exist yet, attacks that need c
 - By default only loopback, private, shared and link-local addresses are answered.
 - Work is limited per query, per client and in total.
 - Blocklists are fetched only over HTTPS and only from public addresses, unless you permit more.
-- By default, neither the log nor the metrics say who asked for what. The query log does, if you turn it on with `--query-log`. Only the user that runs Binnacle can read the file, which is not encrypted.
+- By default, neither the log nor the metrics say who asked for what. The query log, query events and debug logging do, if you turn them on. Only the user that runs Binnacle can read the file of the query log, which is not encrypted.
 - The Rust code of this project contains no `unsafe`. Its dependencies do.
 
 ## What it does not claim

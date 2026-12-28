@@ -24,7 +24,7 @@ BINNACLE_TEST_SUBJECT=unbound cargo test --test hermetic
 | `runner-dns.yml` | Measures how many DNS queries a hosted runner can send | by hand |
 | `release.yml` | Publishes a tag, release notes and the image | when a merge into `main` brings a new version. For a pull request to `main` it only says what would happen |
 
-The arm64 image is only started, not tested further.
+The arm64 image is tested less. It runs in an emulator, which only shows that it starts and can write a query log.
 
 ## The comparison with Unbound
 

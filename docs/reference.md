@@ -170,7 +170,7 @@ Requests that are refused without a lookup are not in the log, only in `binnacle
 | The file is from a newer version, or not a query log | It is left alone, and there is no log until you move it away |
 | The file is deleted while the server runs | A new one starts within about 10 seconds |
 
-The directory must be on a local file system: SQLite's write-ahead log does not work over NFS or SMB. `--anonymise-clients` applies to new queries. It does not change what is already stored.
+The directory must be on a local file system: SQLite's write-ahead log does not work over NFS or SMB. `--anonymise-clients` applies to new queries. It does not change what is already stored. If you turn the log off, the file stays as it is until you delete it.
 
 ## JSON events
 
