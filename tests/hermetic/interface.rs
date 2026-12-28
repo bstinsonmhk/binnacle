@@ -14,11 +14,6 @@ use rusqlite::{Connection, OpenFlags, types::Value};
 
 use crate::common::{Launch, Server, Stdout};
 
-/// What turns the query log on, besides a state directory. Nothing at present. If
-/// that is to take a flag, put it here, and in `log_flags` in
-/// `ci/container/blocking.sh`.
-const LOG_ON: [&str; 0] = [];
-
 /// How a list's entries match, set per source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Match {
@@ -123,16 +118,21 @@ impl Settings {
 
     /// Keeps lists and the query log here.
     pub fn state(self, directory: &Path) -> Self {
-        let settings = self.state_without_log_flag(directory);
-        LOG_ON.iter().fold(settings, |all, flag| all.arg(*flag))
+        self.state_without_log(directory).log()
     }
 
-    pub fn state_without_log_flag(self, directory: &Path) -> Self {
+    /// Keeps only lists here.
+    pub fn state_without_log(self, directory: &Path) -> Self {
         self.arg(format!("--state-dir={}", directory.display()))
     }
 
-    pub fn no_log(self) -> Self {
-        self.arg("--no-query-log")
+    /// Needs a state directory.
+    pub fn log(self) -> Self {
+        self.arg("--query-log")
+    }
+
+    pub fn log_from_env(self) -> Self {
+        self.env("BINNACLE_QUERY_LOG", "true")
     }
 
     pub fn retention_days(self, days: u32) -> Self {

@@ -31,8 +31,6 @@ failed=0
 # The directory that the image prepares for its state. tests/hermetic/interface.rs
 # has the same flags and metrics.
 state=/state
-# What turns the query log on, besides a state directory. Nothing at present.
-log_flags=()
 dropped_metric=binnacle_query_log_dropped_total
 
 cleanup() {
@@ -96,7 +94,7 @@ stop() {
 
 # Storing who looks up what is for whoever runs the image to decide.
 if docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$image" |
-    grep '^BINNACLE_STATE_DIR='; then
+    grep '^BINNACLE_QUERY_LOG='; then
     bad "the image turns the query log on by itself"
 fi
 
@@ -133,7 +131,7 @@ flags=(--allow-http-blocklists "--allow-blocklist-net=$gateway/32"
     "--blocklist=http://$gateway:$web_port/ads.txt"
     "--blocklist=http://$public:$public_port/public.txt"
     "--blocklist=http://$public:$public_port/to-private"
-    --allow=dns.google "--state-dir=$state" "${log_flags[@]}")
+    --allow=dns.google "--state-dir=$state" --query-log)
 
 echo "== a listed name is blocked, an allowed one is not"
 # A named volume starts as a copy of the image's directory, with its ownership.

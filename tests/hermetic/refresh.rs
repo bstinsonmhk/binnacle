@@ -484,12 +484,11 @@ fn r14_without_a_state_directory() {
         return;
     };
     wait_blocked(&lab.server, "v1.invalid.");
-    let log = lab.server.log().join("\n").to_lowercase();
-    assert!(
-        log.lines()
-            .any(|line| line.contains("query log") && line.contains("state")),
-        "nothing says that the query log is off for lack of a state directory:\n{log}"
-    );
+    let log = lab.server.log().join("\n");
+    let warned = log
+        .lines()
+        .any(|line| line.contains(" WARN ") && line.contains("--state-dir"));
+    assert!(warned, "nothing says that lists are not kept:\n{log}");
     assert_no_open_files(&lab.server);
 }
 

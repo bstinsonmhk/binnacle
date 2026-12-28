@@ -24,7 +24,7 @@ trap cleanup EXIT
 
 docker volume create "$volume" >/dev/null
 "$here/run.sh" "$name" "$image" "$address:$port" "$http" \
-    --platform linux/arm64 --volume "$volume:/state" -- --state-dir=/state
+    --platform linux/arm64 --volume "$volume:/state" -- --state-dir=/state --query-log
 # How the lookup ends does not matter, only that it is written down.
 dig "@$address" -p "$port" +time=15 +tries=1 arm64.invalid A || true
 docker stop -t 20 "$name" >/dev/null

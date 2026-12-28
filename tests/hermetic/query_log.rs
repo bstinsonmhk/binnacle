@@ -36,9 +36,9 @@ use crate::{
 const A: RecordType = RecordType::A;
 const TXT: RecordType = RecordType::TXT;
 const MIB: u64 = 1 << 20;
-/// The longest pause between two attempts to write is a minute. The rest is for the
+/// The longest pause between two attempts to write is 30 seconds. The rest is for the
 /// attempt and for the batch to fill.
-const RECOVERY: Duration = Duration::from_secs(75);
+const RECOVERY: Duration = Duration::from_secs(45);
 const DAY: Duration = Duration::from_secs(86_400);
 
 /// Waits until this many rows match, and returns them. Fails on more.
@@ -666,15 +666,13 @@ fn q13_metrics_and_log_agree() {
     panic!("{} does not reach 300", metric::WRITTEN);
 }
 
-/// Who looks up what is private: the files are for their user alone, and there is
-/// a way to have none at all while lists are still kept.
+/// Who looks up what is private: the files are for their user alone.
 #[test]
-fn q14_the_log_is_private_and_can_be_turned_off() {
+fn q14_the_log_is_private() {
     let files = Files::new();
     let state = files.directory("state");
-    let web = ListServer::with("/ads", hosts(&["canary.invalid"]));
-    let settings = Settings::new().list(&web.url("/ads"));
-    let Some(mut lab) = start(settings.clone().state(&state).launch()) else {
+    let settings = Settings::new().state_without_log(&state).log_from_env();
+    let Some(lab) = start(settings.launch()) else {
         return;
     };
     lab.server.query("www.plain.test.", A);
@@ -685,21 +683,45 @@ fn q14_the_log_is_private_and_can_be_turned_off() {
         let mode = fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o077, 0, "{file} has mode {mode:o}");
     }
+}
 
-    let quiet = files.directory("quiet");
-    lab.restart(settings.state_without_log_flag(&quiet).no_log().launch());
+/// Keeping lists over a restart is no wish to keep queries.
+#[test]
+fn q15_a_state_directory_alone_keeps_no_queries() {
+    let files = Files::new();
+    let state = files.directory("state");
+    let web = ListServer::with("/ads", hosts(&["canary.invalid"]));
+    let settings = Settings::new().list(&web.url("/ads"));
+    let Some(mut lab) = start(settings.state_without_log(&state).launch()) else {
+        return;
+    };
     wait_blocked(&lab.server, "canary.invalid.");
-    lab.server.query("www.plain.test.", A);
+    check_resolves(&lab.server, "www.plain.test.", "192.0.2.6");
     assert!(lab.server.stop().success());
-    let kept = crate::interface::files(&quiet);
-    assert_eq!(log_file(&quiet), None, "{kept:?}");
+    let kept = crate::interface::files(&state);
+    assert_eq!(log_file(&state), None, "{kept:?}");
     assert!(!kept.is_empty(), "the list was not kept");
-    let name = b"plain\x04test";
     for file in kept {
         let bytes = fs::read(&file).unwrap();
-        let found = bytes
-            .windows(10)
-            .any(|part| part == b"plain.test" || part == name);
-        assert!(!found, "a query in {}", file.display());
+        for name in [&b"plain.test"[..], b"plain\x04test"] {
+            let found = bytes.windows(name.len()).any(|part| part == name);
+            assert!(!found, "a query in {}", file.display());
+        }
+    }
+}
+
+/// Whoever asks for a log that has nowhere to go hears of it at once.
+#[test]
+fn q16_a_log_needs_a_directory() {
+    let Some(lab) = start(Settings::new().launch()) else {
+        return;
+    };
+    for settings in [Settings::new().log(), Settings::new().log_from_env()] {
+        let Err((status, log)) = lab.try_another(settings.launch()) else {
+            panic!("it started");
+        };
+        assert!(!status.success());
+        let log = log.join("\n");
+        assert!(log.contains("--state-dir"), "{log}");
     }
 }
