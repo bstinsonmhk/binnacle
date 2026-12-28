@@ -13,7 +13,7 @@ use hickory_proto::{
 
 use crate::{
     ask::{Got, Want, at_once},
-    common,
+    common::{self, Server},
     fake::{Denial, Files, Lab, NSEC, PLAIN, ip, lab, lab_with, net},
     filtering::{eventually, extended_errors},
     interface::{Settings, read_log, read_metric},
@@ -326,4 +326,56 @@ fn h79_expired_answers_can_be_turned_off_or_end_at_the_limit() {
         lab.check(SHORT, A, Want::ServFail);
         lab.check_control();
     }
+}
+
+/// One server with `--prefetch` and one without, on the same name servers. The
+/// shortest answer that is refreshed early lives for a minute, so this waits for
+/// real: until the name servers are asked again, not for a fixed time.
+#[test]
+fn h80_prefetch_refreshes_a_name_shortly_before_it_expires() {
+    const EARLY: &str = "early.minute.test.";
+    const LATE: &str = "late.minute.test.";
+    if common::not_for_unbound("it has another flag for this") {
+        return;
+    }
+    let Some(lab) = lab(|plan| {
+        let text = "early 60 A 192.0.2.20\nlate 60 A 192.0.2.21";
+        plan.zone("minute.test.", &[ip(20)], Denial::Nsec, text);
+    }) else {
+        return;
+    };
+    let with = lab.another(&["--prefetch"], &[]);
+    let ask = |server: &Server, name: &str| {
+        let reply = server.send_udp(&common::dnssec_question(name, A));
+        assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
+        reply.answers[0].ttl
+    };
+    let start = Instant::now();
+    assert_eq!((ask(&with, EARLY), ask(&lab.server, LATE)), (60, 60));
+    let asked = |name| lab.net.count(name, A);
+    let (early, late) = (asked(EARLY), asked(LATE));
+    // Every answer comes from the cache, and one of them starts the refresh. The
+    // next may already have the new TTL, so the lowest is the one that counts.
+    let mut lowest = 60;
+    while asked(EARLY) == early {
+        sleep(Duration::from_millis(250));
+        lowest = lowest.min(ask(&with, EARLY));
+        assert!(start.elapsed() < Duration::from_secs(59), "no refresh");
+        ask(&lab.server, LATE);
+    }
+    assert!((4..=7).contains(&lowest), "refreshed at {lowest} s");
+    // Without the option, the same questions at the same times asked nobody.
+    assert_eq!(asked(LATE), late);
+    assert!(ask(&lab.server, LATE) <= 7);
+
+    eventually("a fresh answer in the cache", || {
+        let ttl = ask(&with, EARLY);
+        (ttl > 50).then_some(()).ok_or(format!("TTL {ttl}"))
+    });
+    let metric = |server| read_metric(server, "binnacle_cache_prefetches_total", "");
+    assert_eq!(metric(&with), Some(1.0));
+    assert_eq!(metric(&lab.server), Some(0.0));
+    let misses = r#"result="miss""#;
+    let misses = read_metric(&with, "binnacle_cache_lookups_total", misses);
+    assert_eq!(misses, Some(1.0), "a client had to wait");
 }

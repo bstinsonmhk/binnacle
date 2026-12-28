@@ -17,8 +17,9 @@ use hickory_proto::{
 };
 use moka::{Expiry, notification::RemovalCause, sync::Cache};
 
-use super::{AnswerError, CachePolicy, weight::weigh};
+use super::{AnswerError, weight::weigh};
 use crate::{
+    config::CacheConfig,
     dns::{DnssecStatus, ExtendedError, Question, Reply},
     resolve::ResolveError,
 };
@@ -30,12 +31,12 @@ const BOGUS_LIFETIME: Duration = Duration::from_secs(10);
 /// Longest lifetime of NXDOMAIN or NODATA that came without an SOA. RFC 2308
 /// would not cache it at all; this much spares a server that is broken.
 const NO_SOA_LIFETIME: Duration = Duration::from_secs(5);
-/// First delay before a failed question is tried again. Doubles each time.
+/// First delay before a failed question is tried again, unless the configured
+/// longest one is shorter. Doubles each time.
 const FAILURE_FIRST: Duration = Duration::from_secs(5);
-/// Longest such delay. RFC 9520 allows 5 minutes.
-const FAILURE_MAX: Duration = Duration::from_secs(30);
-/// How long a failure is remembered, so that the next one can double the delay.
-const FAILURE_MEMORY: Duration = Duration::from_secs(120);
+/// How long a failure is remembered, in longest delays, so that the next one can
+/// double the delay.
+const FAILURE_MEMORY: u32 = 4;
 /// Memory for remembered failures.
 const FAILURE_BYTES: u64 = 2 * 1024 * 1024;
 /// Memory per remembered failure outside its name and message.
@@ -111,14 +112,14 @@ struct Failure {
 /// Replies and failures by question, bounded by memory.
 #[derive(Debug)]
 pub(super) struct Store {
-    policy: CachePolicy,
+    policy: CacheConfig,
     entries: Cache<Question, Arc<Entry>>,
     failures: Cache<Question, Failure>,
     evictions: Arc<AtomicU64>,
 }
 
 impl Store {
-    pub(super) fn new(policy: CachePolicy) -> Self {
+    pub(super) fn new(policy: CacheConfig) -> Self {
         let evictions = Arc::new(AtomicU64::new(0));
         let evicted = Arc::clone(&evictions);
         Self {
@@ -135,7 +136,7 @@ impl Store {
             failures: Cache::builder()
                 .max_capacity(FAILURE_BYTES)
                 .weigher(weigh_failure)
-                .time_to_live(FAILURE_MEMORY)
+                .time_to_live(FAILURE_MEMORY * policy.max_failure_ttl)
                 .build(),
             policy,
             evictions,
@@ -188,9 +189,11 @@ impl Store {
                     _ => None,
                 })
                 .min();
-            let limit = limit.map_or(NO_SOA_LIFETIME, |minimum| {
-                Duration::from_secs(minimum.into()).min(self.policy.max_negative_ttl)
-            });
+            let limit = limit
+                .map_or(NO_SOA_LIFETIME, |minimum| {
+                    Duration::from_secs(minimum.into())
+                })
+                .min(self.policy.max_negative_ttl);
             for record in &mut reply.authorities {
                 record.ttl = record.ttl.min(seconds(limit));
             }
@@ -224,8 +227,8 @@ impl Store {
             // the attempt, or every hit until it expires would start another.
             //
             // If it expires before the next attempt is due, clients get SERVFAIL
-            // until then, for at most `FAILURE_MAX`, and those that set CD do not
-            // get to see the bogus data.
+            // until then, for at most `max_failure_ttl`, and those that set CD do
+            // not get to see the bogus data.
             self.insert_failure(question, ResolveError::Bogus.into(), landed);
             return;
         }
@@ -234,12 +237,13 @@ impl Store {
         if lifetime.is_zero() || weight > MAX_ENTRY_BYTES {
             // An older entry must not outlive the news that it is wrong.
             self.entries.invalidate(question);
+            self.entries.run_pending_tasks();
             return;
         }
         let stale = if bogus {
             Duration::ZERO
         } else {
-            self.policy.serve_stale_for
+            self.policy.serve_stale
         };
         let entry = Entry {
             reply,
@@ -249,6 +253,10 @@ impl Store {
             weight,
         };
         self.entries.insert(question.clone(), Arc::new(entry));
+        // Moka would let up to 384 insertions wait before it makes room for them. Of
+        // the largest replies, that is 24 MiB beyond the budget. Doing it now costs
+        // little next to the resolution that has just ended.
+        self.entries.run_pending_tasks();
     }
 
     pub(super) fn lookup(&self, question: &Question, now: Instant) -> Lookup {
@@ -303,9 +311,10 @@ impl Store {
             }
         }
         let delay = match self.failures.get(question) {
-            Some(previous) => (previous.delay * 2).min(FAILURE_MAX),
+            Some(previous) => previous.delay * 2,
             None => FAILURE_FIRST,
         };
+        let delay = delay.min(self.policy.max_failure_ttl);
         let failure = Failure {
             error,
             retry_at: now + delay,
@@ -381,14 +390,14 @@ mod tests {
     }
 
     fn store() -> Store {
-        Store::new(CachePolicy::default())
+        Store::new(CacheConfig::default())
     }
 
     /// Without stale answers.
     fn strict_store() -> Store {
-        Store::new(CachePolicy {
-            serve_stale_for: Duration::ZERO,
-            ..CachePolicy::default()
+        Store::new(CacheConfig {
+            serve_stale: Duration::ZERO,
+            ..CacheConfig::default()
         })
     }
 
@@ -507,15 +516,22 @@ mod tests {
 
     #[test]
     fn the_floor_raises_what_is_served_too_but_not_negatives() {
-        let store = Store::new(CachePolicy {
+        let store = Store::new(CacheConfig {
             min_ttl: 60 * S,
-            ..CachePolicy::default()
+            ..CacheConfig::default()
         });
         let (q, t) = (question("a.test."), Instant::now());
         assert_eq!(put(&store, &q, positive(0), t), 60 * S);
         assert_eq!(fresh_ttl(&store, &q, t), Some(60));
         let mut nx = reply(ResponseCode::NXDomain, vec![], vec![soa(5, 600)]);
         assert_eq!(store.apply_policy(&mut nx, &q), 5 * S);
+
+        // Nor longer than any other negative answer.
+        let store = Store::new(CacheConfig {
+            max_negative_ttl: Duration::ZERO,
+            ..CacheConfig::default()
+        });
+        assert_eq!(store.apply_policy(&mut nx, &q), Duration::ZERO);
     }
 
     #[test]
@@ -604,9 +620,9 @@ mod tests {
     #[test]
     fn a_flood_of_unique_names_stays_in_budget_and_spares_popular_ones() {
         let budget = 2 * 1024 * 1024;
-        let store = Store::new(CachePolicy {
+        let store = Store::new(CacheConfig {
             max_bytes: budget,
-            ..CachePolicy::default()
+            ..CacheConfig::default()
         });
         let t = Instant::now();
         let popular: Vec<_> = (0..200)
@@ -700,9 +716,9 @@ mod tests {
 
     #[test]
     fn only_replies_that_live_a_while_are_refreshed_early() {
-        let store = Store::new(CachePolicy {
+        let store = Store::new(CacheConfig {
             prefetch: true,
-            ..CachePolicy::default()
+            ..CacheConfig::default()
         });
         let (q, t) = (question("a.test."), Instant::now());
         for (ttl, at, expected) in [(59, 58, false), (60, 53, false), (60, 54, true)] {
@@ -728,7 +744,42 @@ mod tests {
         // 2 MiB at half a KiB each: literals, so that a changed constant shows.
         assert!((3_000..=4_096).contains(&store.failures.entry_count()));
         // Forgotten sooner, a failing name would never reach the longest delay.
-        assert!(FAILURE_MEMORY >= 2 * FAILURE_MAX);
+        const { assert!(FAILURE_MEMORY >= 2) };
+    }
+
+    #[test]
+    fn the_longest_pause_after_failures_can_be_chosen() {
+        for (longest, expected) in [(1, [1, 1, 1]), (7, [5, 7, 7]), (300, [5, 10, 20])] {
+            let store = Store::new(CacheConfig {
+                max_failure_ttl: longest * S,
+                ..CacheConfig::default()
+            });
+            let (q, mut t) = (question("a.test."), Instant::now());
+            for pause in expected {
+                store.insert_failure(&q, ResolveError::Timeout.into(), t);
+                t += pause * S;
+                assert!(store.failure(&q, t.checked_sub(S / 2).unwrap()).is_some());
+                assert!(store.failure(&q, t).is_none(), "{longest}: {pause}");
+            }
+        }
+    }
+
+    /// What is in the map, counted or not, is what takes memory. Moka alone would
+    /// let 63 more of these in: 4 MiB.
+    #[test]
+    fn no_insertion_waits_for_room_to_be_made() {
+        let store = store();
+        let large = reply(ResponseCode::NoError, vec![a(300); 215], vec![]);
+        let one = u64::from(weigh(&question("x1.test."), &large));
+        assert!(one > 60_000, "{one}");
+        for i in 0..1_000 {
+            let q = question(&format!("x{i}.test."));
+            put(&store, &q, large.clone(), Instant::now());
+            let held: u64 = store.entries.iter().map(|(_, e)| u64::from(e.weight)).sum();
+            assert!(held <= CacheConfig::default().max_bytes, "{held} after {i}");
+        }
+        let (entries, bytes, _) = store.size();
+        assert!(entries < 1_000 && bytes > 32_000_000, "never full: {bytes}");
     }
 
     #[test]

@@ -117,7 +117,7 @@ There is no Helm chart yet.
 | `BINNACLE_PREFETCH` | `true` looks up a name again when it is asked for shortly before its answer expires, like `--prefetch` | `false` |
 | `RUST_LOG` | What to log, to stderr | `info` |
 
-The flags for normal use are `--allow-client` (see [Exposing it safely](#exposing-it-safely)) `--serve-stale` and `--prefetch` (see [the cache](docs/reference.md#cache)), and those for [blocking](#blocking) and the [query log](#logs-and-privacy). `binnacle-dns --help` lists them all. The ones it calls "for testing" are not for home use. Every flag, limit and metric is in [docs/reference.md](docs/reference.md).
+The flags for normal use are `--allow-client` (see [Exposing it safely](#exposing-it-safely)) `--serve-stale`, `--prefetch` and limits on size and TTLs (see [the cache](docs/reference.md#cache), also for their variables), and those for [blocking](#blocking) and the [query log](#logs-and-privacy). `binnacle-dns --help` lists them all. The ones it calls "for testing" are not for home use. Every flag, limit and metric is in [docs/reference.md](docs/reference.md).
 
 The default DNS address is IPv4 only. For IPv6, list an IPv6 address as well, such as `192.168.1.10:53,[fd00::10]:53`.
 
@@ -205,7 +205,7 @@ There is no handling of local names yet. Names such as `nas.lan` are looked up o
 
 ### Memory
 
-The cache has a budget of 32 MiB. The budget rests on an estimate, so allow about 55 MB for the cache if somebody fills it with hostile data. Blocklists take about 28 MB for a million names, and more while a list is being refreshed. The rest of the process comes on top.
+Answers in the cache take at most 32 MiB by estimate. Allow twice that, because freed memory is not always returned. `--cache-max-mib` changes the budget. The resolver's own caches are limited by number of entries, not by bytes, so give the process a memory limit if untrusted devices can use it. Blocklists take about 28 MB for a million names, and more while a list is being refreshed. The rest of the process comes on top.
 
 ## DNSSEC
 

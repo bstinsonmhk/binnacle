@@ -4,19 +4,21 @@
 //!
 //! - **Environment variables** hold listener addresses and the name of the
 //!   instance, and until there is a seed file the blocklists, the allowed names,
-//!   the state directory and what the cache may do ([`CacheConfig`]).
+//!   the state directory and the cache settings ([`CacheConfig`]).
 //! - **Command-line flags** hold the client access list, which belongs to an
 //!   instance as its listen addresses do, everything about blocking (see
-//!   [`BlockingConfig`]), what the query log keeps, the cache settings again, and the recursion overrides in
-//!   [`RecursionConfig`]. The overrides exist so that tests can run against fake root
-//!   servers on loopback. Some of them weaken security, so they are flags rather
-//!   than environment variables: a flag is visible in the process list and the
-//!   pod spec, and cannot be inherited from a parent environment by accident.
+//!   [`BlockingConfig`]), what the query log keeps, the cache settings again, and
+//!   the recursion overrides in [`RecursionConfig`]. The overrides exist so that
+//!   tests can run against fake root servers on loopback. Some of them weaken
+//!   security, so they are flags rather than environment variables: a flag is
+//!   visible in the process list and the pod spec, and cannot be inherited from a
+//!   parent environment by accident.
 //!
 //! The YAML seed file of milestone 4 will hold zones, blocklists, allows and the
 //! resolver mode.
 
 mod blocking;
+mod cache;
 
 use std::{
     ffi::OsString,
@@ -28,7 +30,8 @@ use std::{
 
 use ipnet::IpNet;
 
-pub use self::blocking::BlockingConfig;
+use self::cache::CacheSettings;
+pub use self::{blocking::BlockingConfig, cache::CacheConfig};
 use crate::{PROJECT_NAME, server::DEFAULT_ALLOWED};
 
 /// Usage text for `--help`.
@@ -46,8 +49,11 @@ Environment:
   BINNACLE_ALLOW         Allowed names, as for --allow, likewise
   BINNACLE_STATE_DIR     The same as --state-dir, which wins
   BINNACLE_QUERY_LOG     true does the same as --query-log [default: false]
-  BINNACLE_SERVE_STALE   The same as --serve-stale, which wins [default: 86400]
   BINNACLE_PREFETCH      true does the same as --prefetch [default: false]
+  BINNACLE_SERVE_STALE, BINNACLE_CACHE_MAX_MIB, BINNACLE_CACHE_MIN_TTL,
+  BINNACLE_CACHE_MAX_TTL, BINNACLE_CACHE_MAX_NEGATIVE_TTL and
+  BINNACLE_CACHE_MAX_FAILURE_TTL
+                         The same as the flags with these names, which win
   RUST_LOG               Log filter, for example info,binnacle_dns=debug. Libraries
                          that log query names are silent unless named, for
                          example with hickory_resolver=warn.
@@ -80,6 +86,17 @@ Options:
                          [default: 86400, one day]
   --prefetch             Look up a name again when it is asked for shortly before
                          its answer expires. Off by default: it costs queries.
+
+Options for the cache. Times are in seconds:
+  --cache-max-mib N             Memory for answers, by estimate [default: 32]
+  --cache-min-ttl SECONDS       Keep answers for at least this long, although their
+                                owner asked for less; at most 3600 [default: 0]
+  --cache-max-ttl SECONDS       Keep answers for at most this long [default: 86400]
+  --cache-max-negative-ttl SECONDS
+                                The same for \"does not exist\" [default: 900]
+  --cache-max-failure-ttl SECONDS
+                                Longest pause before a name that keeps failing is
+                                tried again, 1 to 300 [default: 30]
 
 Options for blocking. Nothing is blocked unless you name a list:
   --blocklist [FORMAT=]URL    Block the names in this list (repeatable). FORMAT
@@ -134,7 +151,7 @@ pub struct Config {
     pub instance: Option<String>,
     /// What to keep about each query, and where to report it.
     pub query_log: QueryLogConfig,
-    /// How far the cache may go beyond keeping answers until they expire.
+    /// How much the cache may hold, and for how long.
     pub cache: CacheConfig,
     /// Overrides for recursive resolution.
     pub recursion: RecursionConfig,
@@ -169,25 +186,6 @@ impl Default for QueryLogConfig {
             max_bytes: 1024 * MIB,
             anonymise: false,
             events: false,
-        }
-    }
-}
-
-/// What the cache does with answers around the time they expire.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CacheConfig {
-    /// How long after expiry an answer may still be used if there is no fresh one.
-    /// Zero turns that off.
-    pub serve_stale: Duration,
-    /// Whether to look up a name again shortly before its answer expires.
-    pub prefetch: bool,
-}
-
-impl Default for CacheConfig {
-    fn default() -> Self {
-        Self {
-            serve_stale: DAY,
-            prefetch: false,
         }
     }
 }
@@ -302,8 +300,7 @@ where
     let mut worker_threads = None;
     let mut instance = None;
     let mut query_log = QueryLogConfig::default();
-    let mut serve_stale = None;
-    let mut prefetch = false;
+    let mut cache = CacheSettings::default();
     let mut blocking = BlockingConfig::default();
     let mut state_dir = None;
     // Before anything else, so that a bad argument is never taken for a missing
@@ -375,15 +372,11 @@ where
                 }
                 query_log.max_bytes = u64::from(mib) * MIB;
             }
-            "--serve-stale" => {
-                let value = value()?;
-                serve_stale = Some(parse_seconds(&flag, &value)?);
-            }
             "--prefetch" => {
                 if let Some(value) = &inline {
                     return Err(invalid(&flag, value, "it takes no value"));
                 }
-                prefetch = true;
+                cache.config.prefetch = true;
             }
             "--root-hints" => recursion.root_hints = Some(value()?.into()),
             "--trust-anchor" => recursion.trust_anchor = Some(value()?.into()),
@@ -407,6 +400,7 @@ where
                 blocking.fetch.allow_http = true;
             }
             _ if blocking.flag(&flag, &mut value)? => {}
+            _ if cache.flag(&flag, &mut value)? => {}
             // Perhaps the address of a list, which may contain a secret.
             _ if flag.contains("://") => {
                 return Err(ConfigError::UnknownArgument("a URL".to_owned()));
@@ -416,6 +410,7 @@ where
     }
     recursion.validate()?;
     blocking.finish(env)?;
+    let cache = cache.finish(env)?;
     if state_dir.is_none() {
         state_dir = env(&env_name("STATE_DIR"))?
             .filter(|path| !path.is_empty())
@@ -426,15 +421,6 @@ where
     if query_log.enabled && state_dir.is_none() {
         return Err(ConfigError::NeedsStateDir);
     }
-
-    let prefetch_var = env_name("PREFETCH");
-    prefetch |= parse_switch(&prefetch_var, env(&prefetch_var)?.as_deref())?;
-    let stale_var = env_name("SERVE_STALE");
-    let serve_stale = match (serve_stale, env(&stale_var)?.as_deref()) {
-        (Some(flag), _) => flag,
-        (None, None | Some("")) => CacheConfig::default().serve_stale,
-        (None, Some(value)) => parse_seconds(&stale_var, value)?,
-    };
 
     let dns_var = env_name("DNS_LISTEN");
     let dns_listen = match env(&dns_var)? {
@@ -471,10 +457,7 @@ where
         worker_threads,
         instance,
         query_log,
-        cache: CacheConfig {
-            serve_stale,
-            prefetch,
-        },
+        cache,
         recursion,
         blocking,
         state_dir,
@@ -495,12 +478,6 @@ fn parse_switch(name: &str, value: Option<&str>) -> Result<bool, ConfigError> {
         Some("true") => Ok(true),
         Some(value) => Err(invalid(name, value, "it has to be true or false")),
     }
-}
-
-fn parse_seconds(name: &str, value: &str) -> Result<Duration, ConfigError> {
-    let form = "it has to be a whole number of seconds; 0 turns it off";
-    let seconds: u32 = value.parse().map_err(|_| invalid(name, value, form))?;
-    Ok(Duration::from_secs(seconds.into()))
 }
 
 /// Reads an address to listen on.
@@ -688,36 +665,6 @@ mod tests {
         }
         let error = load_with(&[], &[STATE, (LOG, "yes")]).unwrap_err();
         assert!(error.to_string().contains("true or false"), "{error}");
-    }
-
-    #[test]
-    fn the_cache_may_serve_stale_answers_for_a_day_but_not_prefetch() {
-        const STALE: &str = "BINNACLE_SERVE_STALE";
-        const PREFETCH: &str = "BINNACLE_PREFETCH";
-        let of = |args: &[&str], env: &[(&str, &str)]| {
-            let cache = config(args, env).cache;
-            (cache.serve_stale.as_secs(), cache.prefetch)
-        };
-        assert_eq!(of(&[], &[]), (86_400, false));
-        assert_eq!(of(&[], &[(STALE, ""), (PREFETCH, "")]), (86_400, false));
-        assert_eq!(of(&["--serve-stale=0", "--prefetch"], &[]), (0, true));
-        assert_eq!(of(&["--serve-stale", "60"], &[]), (60, false));
-        assert_eq!(of(&[], &[(STALE, "0"), (PREFETCH, "true")]), (0, true));
-        // The flags win.
-        let env = [(STALE, "0"), (PREFETCH, "false")];
-        assert_eq!(of(&["--serve-stale=60", "--prefetch"], &env), (60, true));
-
-        for (args, env, reason) in [
-            (&["--serve-stale=1d"][..], &[][..], "number of seconds"),
-            (&["--serve-stale=-1"], &[], "number of seconds"),
-            (&["--serve-stale"], &[], "needs a value"),
-            (&["--prefetch=false"], &[], "takes no value"),
-            (&[], &[(STALE, "off")], STALE),
-            (&[], &[(PREFETCH, "yes")], "true or false"),
-        ] {
-            let error = load_with(args, env).unwrap_err().to_string();
-            assert!(error.contains(reason), "{error}");
-        }
     }
 
     #[test]

@@ -29,6 +29,7 @@ What the binary accepts, limits and reports today. For how to use it, start with
 | `--anonymise-clients` | Shorten client addresses in the log and in events to their network: `/24` for IPv4, `/48` for IPv6 |
 | `--serve-stale SECONDS` | How long after it expires an answer may still be used if there is no fresh one. 0 never does. Default: 86400, one day. See [Expired answers](#expired-answers). |
 | `--prefetch` | Look up a name again when it is asked for shortly before its answer expires. Off by default. See [Refreshing early](#refreshing-early). |
+| `--cache-max-mib N`, `--cache-min-ttl SECONDS`, `--cache-max-ttl SECONDS`, `--cache-max-negative-ttl SECONDS`, `--cache-max-failure-ttl SECONDS` | How much the cache holds, and for how long. See [Cache](#cache). |
 | `--root-hints FILE` | Testing: zone file with the addresses of the root servers to start from |
 | `--trust-anchor FILE` | Testing: DNSKEY records to trust instead of the built-in root keys |
 | `--upstream-port PORT` | Testing: port of every authoritative server. Needs both flags above. |
@@ -40,7 +41,7 @@ A hidden flag, `--worker-threads N`, exists for benchmarks.
 
 Clients allowed by default: `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `::1/128`, `fc00::/7` and `fe80::/10`.
 
-Seven environment variables do the same as flags. `BINNACLE_BLOCKLISTS` and `BINNACLE_ALLOW` hold any number of entries, separated by spaces or commas, and add to those of the flags. (Write a comma inside a URL as `%2C`.) `BINNACLE_STATE_DIR`, `BINNACLE_INSTANCE_NAME` and `BINNACLE_SERVE_STALE` count only if their flag is not given. `BINNACLE_QUERY_LOG` and `BINNACLE_PREFETCH` are `true` or `false`, and `--query-log` and `--prefetch` win.
+These environment variables do the same as flags. `BINNACLE_BLOCKLISTS` and `BINNACLE_ALLOW` hold any number of entries, separated by spaces or commas, and add to those of the flags. (Write a comma inside a URL as `%2C`.) `BINNACLE_STATE_DIR`, `BINNACLE_INSTANCE_NAME`, `BINNACLE_SERVE_STALE` and those for the [cache](#cache) count only if their flag is not given. `BINNACLE_QUERY_LOG` and `BINNACLE_PREFETCH` are `true` or `false`, and `--query-log` and `--prefetch` win.
 
 A misspelled environment variable is ignored without a message. The log shows at startup which addresses are in use.
 
@@ -104,7 +105,7 @@ The saved copies are in `blocklists` below the state directory. A file for a lis
 
 ## Limits
 
-They are constants in the code. None can be configured yet. "One client" means one IPv4 address, or one IPv6 `/64` network.
+They are constants in the code. None of these can be configured yet. "One client" means one IPv4 address, or one IPv6 `/64` network.
 
 | Limit | Value | Beyond it |
 | --- | --- | --- |
@@ -125,23 +126,41 @@ Clients that ask the same question at the same time share one lookup. It counts 
 
 ## Cache
 
+Answers are kept for as long as their TTL says, within these limits. Times are in seconds. Each flag has a variable with the same name, such as `BINNACLE_CACHE_MAX_TTL`, which counts only if the flag is not given.
+
+| Setting | Default | Range | Why this default |
+| --- | --- | --- | --- |
+| `--cache-max-mib` | 32 MiB | 1 to 65,536 | Room for about 20,000 ordinary answers. In a simulation of a home with 100,000 queries a day, more room gained nothing. A quarter of it lost 2 points of hit rate. |
+| `--cache-min-ttl` | 0 | 0 to 3600 | Does what the owner of a name asked for. Short TTLs often mean that an address is about to move. Unbound has the same default. |
+| `--cache-max-ttl` | 86400, one day | 1 to 604,800 | A wrong answer that its owner has corrected is gone after a day. Unbound and PowerDNS have the same default, BIND a week. |
+| `--cache-max-negative-ttl` | 900, 15 minutes | 0 to 86,400 | For "does not exist". A name that you looked up before you created it works after 15 minutes at the latest. Unbound and PowerDNS allow an hour, BIND three. |
+| `--cache-max-failure-ttl` | 30 | 1 to 300 | Longest pause before a name that keeps failing is tried again. The first is 5 seconds (or this, if it is less), and each is twice the one before. |
+| `--serve-stale` | 86400, one day | 0 or more | See [Expired answers](#expired-answers) |
+| `--prefetch` | off | | See [Refreshing early](#refreshing-early) |
+
+These are fixed:
+
 | What | Value |
 | --- | --- |
-| Memory budget | 32 MiB, by estimate. Allow about 55 MB in the worst case. |
 | Largest answer that is kept | 64 KiB, by estimate |
-| Longest time an answer is kept | 1 day |
-| Longest time "does not exist" is kept | 15 minutes |
+| "Does not exist" without an SOA record, which would say for how long | 5 seconds |
 | Data that failed validation | 10 seconds |
-| Failed lookups | 5 seconds, doubling to 30 seconds if the name keeps failing |
+| TTL of an expired answer | at most 30 seconds, as RFC 8767 recommends |
+| Memory for remembered failures | 2 MiB |
 
-Otherwise answers are kept for as long as their TTL says. Remembered failures have 2 MiB of their own. Hickory's internal caches come on top. They are limited by number of entries, not by bytes.
+- **The minimum does not apply to "does not exist",** only to answers.
+- **An answer with a TTL of 0 is not kept.** Clients that ask at the same time share one lookup, but the next one starts another. If one of your names is asked for all the time and has such a TTL, `--cache-min-ttl 1` limits that to one lookup a second.
+- **The TTL that clients see counts down** and is at least 1 while an answer is fresh, unless it was 0 from the start.
+- **If the cache is full,** answers that are asked for often stay, and a name that was asked for once makes room. The TTL plays no part in that.
+
+**Memory:** the budget covers the answers, by estimate, and is never exceeded. Because freed memory is not always returned, allow twice the budget: with 32 MiB and hostile answers, the process grew by up to 59 MiB. The resolver's own caches come on top. They are limited by number of entries, not by bytes, so give the process a memory limit if untrusted devices can use it.
 
 ### Expired answers
 
 If name servers cannot be reached, an answer that has expired is often better than none. So Binnacle keeps answers for a day after they expire (`--serve-stale`), and works like this:
 
 - **A fresh lookup always comes first.** The old answer is used only if the lookup fails or takes more than 1.8 seconds. A slow lookup goes on, and its result is used from then on.
-- After a failure, the old answer is given at once, until the next attempt 5 to 30 seconds later.
+- After a failure, the old answer is given at once, until the next attempt 5 to 30 seconds later (`--cache-max-failure-ttl`).
 - The old answer has a TTL of at most 30 seconds. It is not marked as validated (no AD bit), and clients that use EDNS are told that it is stale (extended error 3).
 - **It never replaces an answer that fails validation.** That is SERVFAIL, and the old answer is dropped.
 
