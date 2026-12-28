@@ -191,7 +191,8 @@ impl DnsServer {
     }
 
     /// Stops accepting queries and finishes those in progress. Returns whether
-    /// all were finished within the time given.
+    /// all were finished within the time given. If so, every socket is closed and
+    /// the addresses can be bound again.
     pub async fn stop(mut self, within: Duration) -> bool {
         self.stop.send_replace(true);
         let finished = async {

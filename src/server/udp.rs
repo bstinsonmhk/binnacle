@@ -55,21 +55,23 @@ pub async fn serve(
         // In a task of its own, so that a slow query delays nobody and a panic
         // costs one response.
         tokio::spawn(answer(
+            slot,
             Arc::clone(&socket),
             Arc::clone(&edge),
             request,
             peer,
-            slot,
         ));
     }
 }
 
+/// The slot comes first because parameters are dropped last to first: once it is
+/// free, this task no longer keeps the socket open. Stopping relies on that.
 async fn answer(
+    _slot: Slot,
     socket: Arc<UdpSocket>,
     edge: Arc<Edge>,
     request: Vec<u8>,
     peer: SocketAddr,
-    _slot: Slot,
 ) {
     if let Some(response) = edge.respond(&request, peer, Transport::Udp).await
         && let Err(error) = socket.send_to(&response, peer).await

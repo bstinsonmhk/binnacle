@@ -44,7 +44,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 
 [dev-dependencies]
-hickory-server = { version = "=0.26.4", default-features = false }
 # Signs the fake zones in src/resolve/fake.rs; Hickory takes its timestamps.
 time = "0.3"
 # test-util lets the cache tests reach a deadline without waiting for it.
