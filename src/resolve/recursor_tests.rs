@@ -692,6 +692,34 @@ async fn a_lame_server_does_not_stop_the_next_one() {
     assert_eq!(verdict, "Bogus NoError 0");
 }
 
+/// As at types.wb.sidnlabs.nl: one of the listed servers only has the parent zone.
+/// Which one is asked first is random, for each kind of question.
+#[tokio::test]
+async fn a_server_without_the_zone_does_not_stop_the_next_one() {
+    for (make, status) in [
+        (Zone::signed as fn(&str) -> Zone, "Secure"),
+        (Zone::unsigned, "Insecure"),
+    ] {
+        for _ in 0..12 {
+            let zone = leaf(make("lame.test.")).servers(&[Mood::Lame, Mood::Healthy]);
+            let below = leaf(make("below.lame.test."));
+            let lab = Lab::new([zone, below]).await;
+            for (name, kind, expected) in [
+                ("www.lame.test.", A, "NoError 1"),
+                ("www.lame.test.", AAAA, "NoError 0"),
+                ("nope.lame.test.", A, "NXDomain 0"),
+                ("www.below.lame.test.", A, "NoError 1"),
+            ] {
+                let verdict = lab.verdict(name, kind).await;
+                assert_eq!(verdict, format!("{status} {expected}"), "{name} {kind}");
+            }
+        }
+    }
+    let lab = Lab::new([Zone::unsigned("lame.test.").servers(&[Mood::Lame])]).await;
+    let error = lab.ask("www.lame.test.", A).await.unwrap_err();
+    assert!(matches!(error, ResolveError::Unreachable(_)), "{error:?}");
+}
+
 #[tokio::test]
 async fn a_closed_port_costs_no_time() {
     for _ in 0..4 {

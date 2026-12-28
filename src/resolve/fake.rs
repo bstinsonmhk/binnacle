@@ -69,6 +69,8 @@ pub(super) enum Mood {
     Closed,
     /// Refers back to the root, as servers do for zones they do not have.
     Lost,
+    /// Does not have the zone, but its parent, and so refers to the zone.
+    Lame,
 }
 
 type Tamper = Arc<dyn Fn(&Query, &Zone, &mut Message) + Send + Sync>;
@@ -492,6 +494,9 @@ impl Server {
             Mood::Fails(code) => reply.metadata.response_code = *code,
             Mood::Lost => {
                 reply.add_authority(ns(&Name::root(), &name("ns0.")));
+            }
+            Mood::Lame => {
+                reply.add_authorities(self.zone.get(&self.zone.origin, RecordType::NS));
             }
             Mood::Healthy | Mood::Old | Mood::Moody(_) => {
                 let mut lower = query.clone();

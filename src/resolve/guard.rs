@@ -75,7 +75,8 @@ pub(super) const MAX_REPLY_RECORDS: usize = 500;
 /// How long one server may take to accept a connection, and again to answer.
 pub(super) const SERVER_TIMEOUT: Duration = Duration::from_millis(1500);
 
-/// How long to wait for a reply over UDP before trying TCP as well.
+/// How long to wait for a reply over UDP before trying TCP, or the next server.
+/// By then Hickory has sent the packet three times and will not do so again.
 const UDP_PATIENCE: Duration = Duration::from_millis(750);
 
 /// How long to wait before asking again a server that has more to say than it sends
@@ -439,7 +440,7 @@ impl Usage {
         if count(&response) > MAX_REPLY_RECORDS {
             return Err(self.exceed("records per reply").await);
         }
-        if let Some(objection) = self.objection(&response) {
+        if let Some(objection) = self.objection(question, &response) {
             if let Some(referral) = memory.referral(question) {
                 return Ok(referral);
             }
@@ -467,14 +468,14 @@ impl Usage {
     }
 
     /// What is wrong with a reply that a better server might not send.
-    fn objection(&self, response: &DnsResponse) -> Option<Objection> {
+    fn objection(&self, question: &Query, response: &DnsResponse) -> Option<Objection> {
         let code = response.response_code;
         if !matches!(code, ResponseCode::NoError | ResponseCode::NXDomain) {
             self.failure_code.store(code.into(), Relaxed);
             count_one(&self.stats.refusals);
             return Some(Objection::Fails(code));
         }
-        if code == ResponseCode::NXDomain || !response.answers.is_empty() {
+        if code == ResponseCode::NXDomain || !response.answers.is_empty() || response.truncation {
             return None;
         }
         // A server that does not serve the zone may refer us back to the root, or
@@ -483,8 +484,21 @@ impl Usage {
         if response.authorities.iter().any(refers_to_root) {
             return Some(Objection::RefersToRoot);
         }
-        let is_empty = response.authorities.is_empty() && !response.authoritative;
-        (is_empty && !response.truncation).then_some(Objection::SaysNothing)
+        if response.authoritative {
+            return None;
+        }
+        if response.authorities.is_empty() {
+            return Some(Objection::SaysNothing);
+        }
+        // Some servers do not have a zone that they are listed for, and refer to it
+        // when asked for something in it. Hickory asks for data only when it knows
+        // no closer servers, so this takes it nowhere.
+        let kinds = || response.authorities.iter().map(Record::record_type);
+        let is_referral = kinds().any(|kind| kind == RecordType::NS)
+            && !kinds().any(|kind| kind == RecordType::SOA);
+        let leads_on = is_about_cuts(question.query_type())
+            && (response.authorities.iter()).any(|record| is_ns_of(record, question.name()));
+        (is_referral && !leads_on).then_some(Objection::RefersToItself)
     }
 }
 
@@ -522,6 +536,8 @@ enum Objection {
     Fails(ResponseCode),
     /// A referral to where we came from.
     RefersToRoot,
+    /// A referral to the servers that we are already asking.
+    RefersToItself,
     /// Neither records nor a claim to know that there are none.
     SaysNothing,
 }
@@ -531,6 +547,7 @@ impl fmt::Display for Objection {
         match self {
             Self::Fails(code) => write!(formatter, "name server returned {code}"),
             Self::RefersToRoot => formatter.write_str("name server refers back to the root"),
+            Self::RefersToItself => formatter.write_str("name server does not have the zone"),
             Self::SaysNothing => formatter.write_str("name server says nothing"),
         }
     }
@@ -638,7 +655,16 @@ impl<P: ConnectionProvider> ConnectionProvider for Guard<P> {
             if !over_udp && CURRENT.try_with(|usage| usage.skips(ip, &memory)) == Ok(true) {
                 return Err(NetError::Timeout);
             }
-            match timeout(SERVER_TIMEOUT, connecting).await {
+            let connected = timeout(SERVER_TIMEOUT, connecting).await;
+            if !over_udp {
+                let accepts = matches!(connected, Ok(Ok(_)));
+                memory.remember_tcp(ip, accepts);
+                if !accepts {
+                    // The second attempt gets more out of UDP.
+                    let _ = CURRENT.try_with(|usage| usage.tolerates());
+                }
+            }
+            match connected {
                 Ok(connection) => Ok(GuardedConnection {
                     connection: connection?,
                     runtime,
@@ -761,7 +787,8 @@ impl<H: DnsHandle, R: RuntimeProvider> GuardedConnection<H, R> {
                 sleep(pause).await;
             }
             let response = self.exchange_once(usage, question, request.clone()).await?;
-            let is_final = !response.truncation || !self.over_udp || self.accepts_tcp().await;
+            let is_final =
+                !response.truncation || !self.over_udp || self.has_tcp_for(question).await;
             last = Ok(response);
             if is_final {
                 break;
@@ -780,34 +807,55 @@ impl<H: DnsHandle, R: RuntimeProvider> GuardedConnection<H, R> {
             return Err(usage.exceed(limit).await);
         }
         let mut replies = self.connection.send(request);
-        // Large replies may get lost on the way every time.
+        // Large replies may get lost on the way every time. Then TCP helps. Without
+        // it, only a very slow server would still answer.
         let tcp_instead = async {
-            sleep(UDP_PATIENCE).await;
-            if !self.over_udp || !self.accepts_tcp().await {
-                std::future::pending::<()>().await;
+            if !self.over_udp {
+                return std::future::pending().await;
             }
+            sleep(UDP_PATIENCE / 2).await;
+            let (accepts, ()) = tokio::join!(self.accepts_tcp(), sleep(UDP_PATIENCE / 2));
+            if !accepts && usage.tolerates() {
+                return std::future::pending().await;
+            }
+            accepts
         };
         let reply = tokio::select! {
             biased;
-            reply = timeout(SERVER_TIMEOUT, replies.next()) => reply,
-            () = tcp_instead => {
-                let mut truncated = nothing(question);
-                truncated.metadata.truncation = true;
-                return Ok(DnsResponse::from_message(truncated)?);
+            reply = timeout(SERVER_TIMEOUT, replies.next()) => {
+                reply.unwrap_or(Some(Err(NetError::Timeout)))
+            }
+            use_tcp = tcp_instead => {
+                if use_tcp {
+                    let mut truncated = nothing(question);
+                    truncated.metadata.truncation = true;
+                    return Ok(DnsResponse::from_message(truncated)?);
+                }
+                Some(Err(NetError::Timeout))
             }
         };
         match reply {
-            Ok(Some(Ok(response))) => {
+            Some(Ok(response)) => {
                 self.memory.answered(self.server);
                 Ok(undo_random_case(response))
             }
-            Ok(Some(Err(NetError::Timeout))) | Err(_) => {
+            Some(Err(NetError::Timeout)) => {
                 self.memory.silent(self.server);
                 usage.time_out();
                 Err(NetError::Timeout)
             }
-            Ok(Some(Err(error))) => Err(error),
-            Ok(None) => Err(NetError::ConnectionClosed),
+            Some(Err(error)) => Err(error),
+            None => Err(NetError::ConnectionClosed),
+        }
+    }
+
+    /// Whether to ask over TCP after a truncated reply. If that is not known, the
+    /// attempt will tell, and saves a round trip. But one failure to get a key makes
+    /// Hickory call a zone bogus for a while, so for keys, find out first.
+    async fn has_tcp_for(&self, question: &Query) -> bool {
+        match self.memory.accepts_tcp(self.server) {
+            Some(known) => known,
+            None => !is_about_keys(question.query_type()) || self.accepts_tcp().await,
         }
     }
 

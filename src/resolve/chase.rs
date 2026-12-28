@@ -46,8 +46,7 @@ where
     let mut name = question;
     let mut visited = Vec::new();
     let mut chain = Chain::default();
-    // The last name found to be below an insecure zone.
-    let mut insecure: Option<Name> = None;
+    let mut rescue = Rescue::default();
     loop {
         let sent = usage.queries();
         let result = ask(name.clone(), kind).await;
@@ -55,7 +54,12 @@ where
         chain.remember(&result);
         let mut rejected = None;
         let finding = outcome::examine(&name, kind, result, usage)?;
-        let finding = reconsider(finding, &name, kind, usage, &ask, &mut insecure).await;
+        // If there may be an alias, its own record decides whether that is needed.
+        let finding = if kind == RecordType::CNAME || finding.is_about(&name, kind) {
+            rescue.reconsider(finding, &name, kind, usage, &ask).await
+        } else {
+            finding
+        };
         let (answers, bogus, denial) = match finding {
             Finding::Answer {
                 records,
@@ -103,7 +107,7 @@ where
             let result = ask(name.clone(), RecordType::CNAME).await;
             chain.remember(&result);
             let alias = outcome::examine(&name, RecordType::CNAME, result, usage)?;
-            reconsider(alias, &name, RecordType::CNAME, usage, &ask, &mut insecure).await
+            (rescue.reconsider(alias, &name, RecordType::CNAME, usage, &ask)).await
         };
         let (target, records, wildcard_proof, dnssec) = match alias {
             Finding::Answer {
@@ -119,6 +123,12 @@ where
                 if let Some((code, authorities)) = denial.filter(|_| !bogus) {
                     chain.add(Vec::new(), authorities, DnssecStatus::Insecure);
                     return Ok(chain.finish(code));
+                }
+                if let Some((code, authorities)) = &rejected
+                    && rescue.covers(&name)
+                {
+                    chain.add(Vec::new(), authorities.clone(), DnssecStatus::Insecure);
+                    return Ok(chain.finish(*code));
                 }
                 return chain.give_up(&answers, rejected, &name, kind, bogus);
             }
@@ -138,44 +148,62 @@ where
     }
 }
 
-/// Corrects a finding that is only bogus because Hickory lost track of an insecure
+/// Corrects findings that are only bogus because Hickory lost track of an insecure
 /// zone. Everything below such a zone is insecure (RFC 4035 section 5.2), but
 /// Hickory calls a zone bogus if its DS record is in an insecure zone.
-async fn reconsider<F>(
-    finding: Finding,
-    name: &Name,
-    kind: RecordType,
-    usage: &Usage,
-    ask: &impl Fn(Name, RecordType) -> F,
-    insecure: &mut Option<Name>,
-) -> Finding
-where
-    F: Future<Output = Result<Message, RecursorError>>,
-{
-    if !matches!(finding, Finding::Unproven { bogus: true, .. }) {
-        return finding;
-    }
-    // Not remembered if it is not: other records may give better directions.
-    if insecure.as_ref() != Some(name) {
-        if !is_below_insecure_zone(name, finding.apex(name), usage, ask).await {
-            return finding;
-        }
-        *insecure = Some(name.clone());
-    }
-    finding.without_validation(name, kind)
+///
+/// Costs a few queries, so a question gets only one attempt that leads nowhere.
+#[derive(Default)]
+struct Rescue {
+    /// A name in a zone that is proven to be insecure.
+    insecure: Option<Name>,
+    failed: bool,
 }
 
-/// Whether `name` is in or below a zone that is proven to be insecure.
+impl Rescue {
+    /// Whether `name` is known to be insecure.
+    fn covers(&self, name: &Name) -> bool {
+        (self.insecure.as_ref()).is_some_and(|insecure| insecure.zone_of(name))
+    }
+
+    async fn reconsider<F>(
+        &mut self,
+        finding: Finding,
+        name: &Name,
+        kind: RecordType,
+        usage: &Usage,
+        ask: &impl Fn(Name, RecordType) -> F,
+    ) -> Finding
+    where
+        F: Future<Output = Result<Message, RecursorError>>,
+    {
+        if !matches!(finding, Finding::Unproven { bogus: true, .. }) {
+            return finding;
+        }
+        if !self.covers(name) && !self.failed {
+            let found = insecure_name_above(name, finding.apex(name), usage, ask).await;
+            self.failed = found.is_none();
+            self.insecure = found.or(self.insecure.take());
+        }
+        if self.covers(name) {
+            finding.without_validation(name, kind)
+        } else {
+            finding
+        }
+    }
+}
+
+/// Looks above `name` for one that is in a zone proven to be insecure.
 ///
 /// Goes from zone to parent zone. `apex` and the records on the way only say where
 /// to look next. What counts is Hickory's verdict on the SOA record of a zone above
 /// `name`: the first that is secure or insecure settles it.
-async fn is_below_insecure_zone<F>(
+async fn insecure_name_above<F>(
     name: &Name,
     apex: Option<Name>,
     usage: &Usage,
     ask: &impl Fn(Name, RecordType) -> F,
-) -> bool
+) -> Option<Name>
 where
     F: Future<Output = Result<Message, RecursorError>>,
 {
@@ -184,20 +212,18 @@ where
         // This name is in the zone above, if `below` is where a zone begins.
         let above = below.base_name();
         if above.is_root() {
-            return false;
+            return None;
         }
         let result = ask(above.clone(), RecordType::SOA).await;
-        let Ok(finding) = outcome::examine(&above, RecordType::SOA, result, usage) else {
-            return false;
-        };
+        let finding = outcome::examine(&above, RecordType::SOA, result, usage).ok()?;
         match finding.zone_status(&above) {
-            Some(DnssecStatus::Secure) => return false,
-            Some(DnssecStatus::Insecure) => return true,
+            Some(DnssecStatus::Secure) => return None,
+            Some(DnssecStatus::Insecure) => return Some(above),
             _ => {}
         }
         below = finding.apex(&above).unwrap_or(above);
     }
-    false
+    None
 }
 
 /// The reply as collected so far.

@@ -172,6 +172,12 @@ impl Finding {
         answers.iter().chain(authorities)
     }
 
+    /// Whether there are records of type `kind` at `name`, proven or not.
+    pub(super) fn is_about(&self, name: &Name, kind: RecordType) -> bool {
+        self.records()
+            .any(|record| record.name == *name && record.record_type() == kind)
+    }
+
     /// Where the zone of `name` begins, according to unproven records.
     pub(super) fn apex(&self, name: &Name) -> Option<Name> {
         let claims =
@@ -349,7 +355,7 @@ fn denial(
             // A signed SOA alone denies nothing.
             _ if !authorities.iter().any(is_denial) => DnssecStatus::Insecure,
             Some(soa) if signed_by_zone(&soa.name, &authorities) => {
-                if opt_out_leaves_doubt(name, code, &authorities) {
+                if opt_out_leaves_doubt(name, &authorities) {
                     DnssecStatus::Insecure
                 } else {
                     DnssecStatus::Secure
