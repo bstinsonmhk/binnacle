@@ -33,7 +33,7 @@ const PLENTY: u64 = 1 << 30;
 fn maintain(store: &mut Store, now: SystemTime, limits: &Limits) -> Vec<(Pruned, u64)> {
     let mut pruned = Vec::new();
     for _ in 0..10_000 {
-        let done = store.maintain(now, limits).unwrap();
+        let done = store.maintain(now, true, limits).unwrap();
         pruned.extend(done.pruned);
         if !done.more {
             return pruned;
@@ -270,6 +270,10 @@ fn queries_past_their_time_are_deleted_with_what_only_they_used() {
     let soon = at(30 * DAY + HOUR - 1);
     assert_eq!(maintain(&mut store, soon, &limits), []);
 
+    // Nor on the word of a doubtful clock.
+    let done = store.maintain(at(900 * DAY), false, &limits).unwrap();
+    assert_eq!(done, Maintained::default());
+
     // Then everything past the limit goes, not only past the hour, and in steps.
     let pruned = maintain(&mut store, at(30 * DAY + HOUR + 1), &limits);
     let (steps, last) = pruned.split_at(2);
@@ -329,11 +333,60 @@ fn a_lower_limit_shrinks_the_file() {
     }
     let small = limits(30, 16 * 1024 * 1024);
     assert!(store.usage().unwrap().database_bytes > small.max_bytes);
+    // Somebody who is reading keeps the write-ahead log in use, but costs nothing
+    // else, neither time nor queries.
+    let reader = schema::open_read_only(&directory.log()).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM names")
+        .unwrap();
     maintain(&mut store, at(150_000), &small);
-    // Closing moves the write-ahead log into the database.
-    drop(store);
-    let size = fs::metadata(directory.log()).unwrap().len();
-    assert!(size <= small.sizes().0, "{size}");
+    let kept = count(&store, "SELECT count(*) FROM queries");
+    assert!(store.usage().unwrap().file_bytes > small.max_bytes);
+    let started = std::time::Instant::now();
+    assert_eq!(maintain(&mut store, at(150_000), &small), []);
+    assert!(started.elapsed() < BUSY_TIMEOUT, "waits for the reader");
+
+    // The next round after that gives the space back, while the log stays open.
+    reader.execute_batch("COMMIT").unwrap();
+    assert_eq!(maintain(&mut store, at(150_000), &small), []);
+    let mut size = 0;
+    for end in ["", "-wal", "-shm"] {
+        size += fs::metadata(beside(&directory.log(), end)).unwrap().len();
+    }
+    assert_eq!(size, store.usage().unwrap().file_bytes);
+    assert!(size <= small.max_bytes, "{size}");
+    assert_eq!(count(&store, "SELECT count(*) FROM queries"), kept);
+    assert!(kept > 20_000, "{kept}");
+}
+
+#[test]
+fn a_damaged_log_stays_until_it_is_old_or_in_the_way() {
+    let directory = Directory::new();
+    let mut store = filled(&directory, vec![record("a.test.", at(0))]);
+    let files = [".corrupt", ".corrupt-wal"].map(|end| beside(&directory.log(), end));
+    let damage = |size: u64| {
+        for file in &files {
+            let file = fs::File::create(file).unwrap();
+            file.set_len(size / 2).unwrap();
+            file.set_modified(at(0)).unwrap();
+        }
+    };
+    let limits = limits(30, 16 * 1024 * 1024);
+    damage(4096);
+    let old = at(30 * DAY + 1);
+    for (now, trust) in [(at(30 * DAY), true), (old, false)] {
+        store.maintain(now, trust, &limits).unwrap();
+        assert!(files.iter().all(|file| file.exists()));
+    }
+    assert_eq!(store.usage().unwrap().aside_bytes, 4096);
+    maintain(&mut store, old, &limits);
+    assert!(!files.iter().any(|file| file.exists()), "too old");
+
+    // Both together must not exceed the limit, and the current log matters more.
+    damage(limits.max_bytes);
+    assert_eq!(maintain(&mut store, at(1), &limits), []);
+    assert!(!files.iter().any(|file| file.exists()), "too large");
+    assert_eq!(count(&store, "SELECT count(*) FROM queries"), 1);
 }
 
 /// Set for the process that [`a_killed_process_leaves_whole_batches`] starts.

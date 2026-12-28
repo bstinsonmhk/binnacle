@@ -151,12 +151,14 @@ Requests that are refused without a lookup are not in the log, only in `binnacle
 
 **What can be lost.** A crash loses the last 5 seconds. A power failure usually loses the last half minute, but does not damage the file. That is a choice in favour of SD cards, which wear out if every batch is forced to the disk.
 
-**Limits.** The oldest queries are deleted once they are older than the retention, up to an hour late, or once the log is too large. The size includes SQLite's extra files.
+**Limits.** The oldest queries are deleted once they are older than the retention, up to an hour late, or once the log is too large. The size includes SQLite's extra files, and the file does shrink if you lower the limit. If another program is reading the log for a long time, SQLite's `-wal` file grows until it is done. The space comes back within about 10 seconds after that.
+
+**If the clock leaps** more than a day ahead of when the log was last used, nothing is deleted for its age during the next 24 hours. So a machine that starts with a clock far in the future keeps its log, if the time is corrected within a day and Binnacle is not restarted meanwhile. The same delay applies after the server was off for more than a day. The size limit always applies.
 
 | Problem | What happens |
 | --- | --- |
 | The directory cannot be written, or the disk is full | One error in the log, `binnacle_query_log_up` is 0, and it is tried again, at least every 30 seconds |
-| The file is damaged | It is renamed to `query-log.sqlite3.corrupt`, replacing an earlier one, and a new log starts. The renamed file is not deleted by itself and does not count towards the size limit. |
+| The file is damaged | It is renamed to `query-log.sqlite3.corrupt`, replacing an earlier one, and a new log starts. The renamed file is deleted after the retention time, or earlier if both together exceed the size limit. |
 | The file is from a newer version, or not a query log | It is left alone, and there is no log until you move it away |
 | The file is deleted while the server runs | A new one starts within about 10 seconds |
 

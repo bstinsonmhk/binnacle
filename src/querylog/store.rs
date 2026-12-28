@@ -15,7 +15,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, Statement, Transaction,
 use super::{
     Event, Run,
     metrics::Pruned,
-    schema::{self, StoreError, beside},
+    schema::{self, BUSY_TIMEOUT, StoreError, beside},
     text,
 };
 use crate::{
@@ -51,7 +51,7 @@ const WAL_ALLOWANCE: u64 = 8 * 1024 * 1024;
 pub struct Limits {
     /// How long to keep a query.
     pub retention: Duration,
-    /// The size of the database and its write-ahead log, in bytes.
+    /// The size of all files of the log, in bytes.
     pub max_bytes: u64,
 }
 
@@ -131,8 +131,13 @@ pub fn dnssec_code(status: DnssecStatus) -> i64 {
 /// How large the log is, and how old.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Usage {
-    /// Bytes on disk, with the write-ahead log.
+    /// Bytes on disk, with SQLite's extra files and a damaged log that was set aside.
     pub file_bytes: u64,
+    /// The part of `file_bytes` that is the damaged log.
+    aside_bytes: u64,
+    /// Bytes of the main file. More than `database_bytes` while the write-ahead log
+    /// holds the news that the database has shrunk.
+    main_bytes: u64,
     /// Bytes of the database that hold something.
     live_bytes: u64,
     /// Bytes of the database, free pages included.
@@ -212,8 +217,14 @@ impl Store {
             self.connection
                 .query_row("SELECT min(id) FROM queries", (), |row| row.get(0))?;
         let size = |path: &Path| fs::metadata(path).map_or(0, |file| file.len());
+        let aside = schema::aside(&self.path);
+        let aside_bytes = size(&aside) + size(&beside(&aside, "-wal"));
+        let main_bytes = size(&self.path);
+        let extra = ["-wal", "-shm"].map(|end| size(&beside(&self.path, end)));
         Ok(Usage {
-            file_bytes: size(&self.path) + size(&beside(&self.path, "-wal")),
+            file_bytes: main_bytes + extra.iter().sum::<u64>() + aside_bytes,
+            aside_bytes,
+            main_bytes,
             live_bytes: pages.saturating_sub(free) * page,
             database_bytes: pages * page,
             oldest: oldest.map(time_of),
@@ -221,17 +232,27 @@ impl Store {
     }
 
     /// Deletes some of what the limits do not allow. Call again while there is
-    /// `more` to do; each call is one short transaction.
-    pub fn maintain(&mut self, now: SystemTime, limits: &Limits) -> Result<Maintained, StoreError> {
-        let usage = self.usage()?;
+    /// `more` to do; each call is one short transaction. Deletes nothing for its age
+    /// without `trust` in the clock.
+    pub fn maintain(
+        &mut self,
+        now: SystemTime,
+        trust: bool,
+        limits: &Limits,
+    ) -> Result<Maintained, StoreError> {
+        let mut usage = self.usage()?;
+        if usage.aside_bytes > 0 && self.forget_aside(&usage, now, trust, limits)? {
+            usage = self.usage()?;
+        }
         let expiry = |age| now.checked_sub(age).unwrap_or(SystemTime::UNIX_EPOCH);
         let cutoff = expiry(limits.retention);
         let older_than = |time| usage.oldest.is_some_and(|oldest| oldest < time);
         let (start, stop) = limits.sizes();
 
         let continuing = self.pruning;
-        self.pruning = if older_than(expiry(limits.retention + limits.grace()))
-            || continuing == Some(Pruned::Age) && older_than(cutoff)
+        self.pruning = if trust
+            && (older_than(expiry(limits.retention + limits.grace()))
+                || continuing == Some(Pruned::Age) && older_than(cutoff))
         {
             Some(Pruned::Age)
         } else if usage.live_bytes > start
@@ -257,9 +278,49 @@ impl Store {
         // is too large only if the limit was lowered.
         let more = usage.database_bytes > start && usage.database_bytes > usage.live_bytes && {
             self.shrink()?;
-            self.usage()?.database_bytes < usage.database_bytes
+            let before = usage.database_bytes;
+            usage = self.usage()?;
+            usage.database_bytes < before
         };
+        // Deleting more queries would not help here: that makes the write-ahead log
+        // longer still.
+        if !more && (usage.main_bytes > usage.database_bytes || usage.file_bytes > limits.max_bytes)
+        {
+            self.checkpoint()?;
+        }
         Ok(Maintained { pruned: None, more })
+    }
+
+    /// Deletes a damaged log that was set aside, if it is too old or takes space that
+    /// the current one needs. Returns whether it did.
+    fn forget_aside(
+        &self,
+        usage: &Usage,
+        now: SystemTime,
+        trust: bool,
+        limits: &Limits,
+    ) -> Result<bool, StoreError> {
+        let aside = schema::aside(&self.path);
+        let expired = || {
+            let written = fs::metadata(&aside).and_then(|file| file.modified());
+            written.is_ok_and(|written| {
+                now.duration_since(written)
+                    .is_ok_and(|age| age > limits.retention)
+            })
+        };
+        if usage.file_bytes <= limits.max_bytes && !(trust && expired()) {
+            return Ok(false);
+        }
+        for file in [beside(&aside, "-wal"), aside] {
+            match fs::remove_file(&file) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.into());
+                }
+                _ => {}
+            }
+        }
+        tracing::info!("deleted the damaged query log that was set aside");
+        Ok(true)
     }
 
     fn delete_oldest(&mut self, before: i64) -> Result<u64, StoreError> {
@@ -297,7 +358,26 @@ impl Store {
         Ok(rows)
     }
 
-    /// Returns some free pages to the file system.
+    /// Moves the write-ahead log into the database and empties it. Only this makes
+    /// the files smaller; SQLite does it by itself only after another 4 MiB.
+    ///
+    /// Does not wait for readers. If one is in the way, SQLite moves what it can, and
+    /// the next round of maintenance tries again.
+    fn checkpoint(&self) -> Result<(), StoreError> {
+        self.connection.busy_timeout(Duration::ZERO)?;
+        let blocked = self
+            .connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", (), |row| {
+                row.get::<_, bool>(0)
+            });
+        self.connection.busy_timeout(BUSY_TIMEOUT)?;
+        if blocked? {
+            tracing::debug!("a reader keeps the query log from giving back disk space");
+        }
+        Ok(())
+    }
+
+    /// Gives some free pages up. The files shrink at the next checkpoint.
     fn shrink(&self) -> Result<(), StoreError> {
         // The pragma takes no parameters, but this number is ours. It does its work
         // while its rows are read.

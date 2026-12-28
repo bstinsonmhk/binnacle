@@ -59,7 +59,7 @@ const WAL_KEEP_BYTES: i64 = 4 * 1024 * 1024;
 const PAGE_CACHE: i64 = -4 * 1024;
 
 /// How long to wait if another process is writing to the same file.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+pub const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Why the log cannot be used.
 #[derive(Debug, thiserror::Error)]
@@ -235,11 +235,16 @@ pub fn beside(path: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
+/// Where a damaged log goes.
+pub fn aside(path: &Path) -> PathBuf {
+    beside(path, ".corrupt")
+}
+
 /// Moves a damaged log out of the way, for whoever wants to rescue something, and
 /// returns where it is. Replaces one that was moved before, so that they cannot
 /// pile up.
 pub fn set_aside(path: &Path) -> io::Result<PathBuf> {
-    let aside = beside(path, ".corrupt");
+    let aside = aside(path);
     fs::rename(path, &aside)?;
     // Its write-ahead log belongs to it, and must not meet the new database.
     let wal = beside(path, "-wal");

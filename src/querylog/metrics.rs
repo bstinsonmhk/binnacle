@@ -92,7 +92,7 @@ impl LogMetrics {
         );
         registry.register(
             "query_log_size_bytes",
-            "Size of the query log on disk, including SQLite's write-ahead log",
+            "Size of all files of the query log, a damaged one that was set aside included",
             metrics.size.clone(),
         );
         registry.register(
