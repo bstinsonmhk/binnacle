@@ -14,8 +14,8 @@ Choices that shape the project. The first list describes the code today. **Every
 ## Planned
 
 - **Seed file:** versioned YAML, kept in Git. Every entry can have a `note`, which survives an export. Exports have a fixed order and drop comments.
-- **Equal instances:** no primary, no zone transfers and no leader. In a cluster, all instances read the seed file and one shared object with the changes made while running.
-- **Outside a cluster:** an instance reads only the seed file, and its web interface is read-only. Changes made in the cluster reach it once they are exported to the seed file.
+- **Equal instances:** one shared store of records, and no primary. How that will work is not designed yet.
+- **Outside a cluster:** an instance reads only the seed file, and its web interface is read-only.
 - **Blocking:** blocklists and allowlists will match exact names, so listing `ads.example.com` will not block `x.ads.example.com`. Alias targets will not be checked in the first version.
 - **Blocked answers:** the null address for A and AAAA and an empty answer for other types, or NXDOMAIN if configured, with a TTL of 2 seconds.
 - **Query log:** how long it is kept and whether client addresses are anonymised will be configurable.

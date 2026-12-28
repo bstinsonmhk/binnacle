@@ -2,9 +2,9 @@
 
 Binnacle (`binnacle-dns`) is a DNS server written in Rust. Today it is a caching resolver that checks DNSSEC signatures and asks the internet's name servers directly, with no third-party resolver in between. It is meant to become the one DNS server a home network points at, with ad blocking and local names.
 
-**Why another one?** Most homelab DNS servers are built around one primary. To run two, you copy the primary's settings to a replica, with a built-in feature or a separate tool. Binnacle is meant to run as several equal instances with no primary. Each one reads the same set of records from a shared store and answers from it on its own. Think of a mycelium: many separate mushrooms, one body underneath.
+**Why another one?** Most homelab DNS servers are built around one primary. To run two, you copy the primary's settings to a replica, with a built-in feature or a separate tool. Binnacle is meant to run as several equal instances that use one shared store of records, with no primary.
 
-**That shared part is not built yet.** Milestone 1 of 9, the resolver, is close to done. An instance today knows nothing about any other instance, blocks nothing and serves no local names. There is no release.
+**That shared part is not built yet.** Milestone 1 of 9, the resolver, is done. An instance today knows nothing about any other instance, blocks nothing and serves no local names. There is no release.
 
 ## Should you use it?
 
@@ -138,14 +138,14 @@ Only milestone 1 exists. Everything below it is a plan and may change.
 | 3 | **Caching and performance:** tuned defaults and an enforced speed target | not built |
 | 4 | **Local zone and deployment:** a configuration file kept in Git ("seed file"), local names, Helm chart for k3s | not built |
 | 5 | **Encrypted transport:** DNS over HTTPS for clients, and forwarding to other resolvers over it | not built |
-| 6 | **Web interface:** query log, allowing a blocked name, local records, changes shared between instances | not built |
+| 6 | **Web interface:** query log, allowing a blocked name, local records | not built |
 | 7 | **MCP server:** lets AI agents read statistics and make limited, attributed changes | not built |
 | 8 | **Log export:** events to Graylog and other collectors | not built |
 | 9 | **Release:** install guide, published images and chart | not built |
 
 Milestone 4 is planned to be the first with blocking, local names and a k3s install together.
 
-The plan for equal instances: in a cluster, all of them will read the same seed file from Git, plus a shared Kubernetes object with the changes made while running. Instances will also tell each other about a new change so that it applies at once, but the shared copy is what counts. An instance outside the cluster will read only the seed file. [docs/decisions.md](docs/decisions.md) has the choices made so far.
+[docs/decisions.md](docs/decisions.md) has the choices made so far.
 
 ## How it is tested
 
@@ -161,6 +161,8 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+Binnacle is a personal homelab project with one maintainer. It is built with AI coding agents, under the maintainer's review. Issues and pull requests are both welcome, and are reviewed as time allows.
 
 To report a security problem, see [SECURITY.md](SECURITY.md). Please do not open a public issue for it.
 
