@@ -27,6 +27,8 @@ What the binary accepts, limits and reports today. For how to use it, start with
 | `--query-log-max-mib N` | Largest size of the log on disk. Default 1024, at least 16. |
 | `--query-events` | Print one JSON object per query on stdout. Off by default. |
 | `--anonymise-clients` | Shorten client addresses in the log and in events to their network: `/24` for IPv4, `/48` for IPv6 |
+| `--serve-stale SECONDS` | How long after it expires an answer may still be used if there is no fresh one. 0 never does. Default: 86400, one day. See [Expired answers](#expired-answers). |
+| `--prefetch` | Look up a name again when it is asked for shortly before its answer expires. Off by default. See [Refreshing early](#refreshing-early). |
 | `--root-hints FILE` | Testing: zone file with the addresses of the root servers to start from |
 | `--trust-anchor FILE` | Testing: DNSKEY records to trust instead of the built-in root keys |
 | `--upstream-port PORT` | Testing: port of every authoritative server. Needs both flags above. |
@@ -38,7 +40,7 @@ A hidden flag, `--worker-threads N`, exists for benchmarks.
 
 Clients allowed by default: `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `::1/128`, `fc00::/7` and `fe80::/10`.
 
-Five environment variables do the same as flags. `BINNACLE_BLOCKLISTS` and `BINNACLE_ALLOW` hold any number of entries, separated by spaces or commas, and add to those of the flags. (Write a comma inside a URL as `%2C`.) `BINNACLE_STATE_DIR` and `BINNACLE_INSTANCE_NAME` count only if their flag is not given. `BINNACLE_QUERY_LOG` is `true` or `false`, and `--query-log` wins.
+Seven environment variables do the same as flags. `BINNACLE_BLOCKLISTS` and `BINNACLE_ALLOW` hold any number of entries, separated by spaces or commas, and add to those of the flags. (Write a comma inside a URL as `%2C`.) `BINNACLE_STATE_DIR`, `BINNACLE_INSTANCE_NAME` and `BINNACLE_SERVE_STALE` count only if their flag is not given. `BINNACLE_QUERY_LOG` and `BINNACLE_PREFETCH` are `true` or `false`, and `--query-log` and `--prefetch` win.
 
 A misspelled environment variable is ignored without a message. The log shows at startup which addresses are in use.
 
@@ -134,7 +136,24 @@ Clients that ask the same question at the same time share one lookup. It counts 
 
 Otherwise answers are kept for as long as their TTL says. Remembered failures have 2 MiB of their own. Hickory's internal caches come on top. They are limited by number of entries, not by bytes.
 
-Using expired answers and refreshing answers early are implemented but switched off.
+### Expired answers
+
+If name servers cannot be reached, an answer that has expired is often better than none. So Binnacle keeps answers for a day after they expire (`--serve-stale`), and works like this:
+
+- **A fresh lookup always comes first.** The old answer is used only if the lookup fails or takes more than 1.8 seconds. A slow lookup goes on, and its result is used from then on.
+- After a failure, the old answer is given at once, until the next attempt 5 to 30 seconds later.
+- The old answer has a TTL of at most 30 seconds. It is not marked as validated (no AD bit), and clients that use EDNS are told that it is stale (extended error 3).
+- **It never replaces an answer that fails validation.** That is SERVFAIL, and the old answer is dropped.
+
+What to know about it:
+
+- **It can keep an old answer in use.** Somebody who can block a domain's name servers can stretch an answer up to the limit, although its owner has changed it. A lower limit shortens that, and 0 turns it off.
+- It does not help if only the DNSSEC keys of a domain cannot be fetched. Nothing can be validated then, so the answer is SERVFAIL.
+- Only names that were asked for before can be answered. Old answers are in memory, so a restart loses them, and a full cache can drop them sooner.
+
+### Refreshing early
+
+With `--prefetch`, a name that is asked for in the last tenth of its answer's life is looked up again in the background, so that the next client does not wait. It applies to answers that were good for at least 60 seconds. It is skipped after a recent failure and while 64 lookups are in progress. It costs more queries to name servers.
 
 ## Query log
 
@@ -278,5 +297,6 @@ A query for an allowed name has the outcome `answered` or `cached`, like any oth
 - `binnacle_blocklist_names` at 0 means that a list has never been loaded, and `binnacle_blocklist_age_seconds` far above the refresh time that it cannot be refreshed.
 - `binnacle_requests_rejected_total{reason="client_not_allowed"}` grows if one of your devices is not in an allowed network.
 - `binnacle_resolutions_shed_over_share_total` grows if one client, or a forwarder, has used up its share of lookups.
+- `binnacle_cache_lookups_total{result="stale"}` grows if expired answers are in use because name servers fail or are slow. For all names at once, check the internet connection.
 - `binnacle_query_failures_total{reason="dnssec_bogus"}` grows if answers fail validation. A sudden jump for all names points to intercepted DNS.
 - `binnacle_query_log_up` is 0 if the query log does not work, for example because the disk is full.

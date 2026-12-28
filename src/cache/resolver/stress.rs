@@ -180,11 +180,7 @@ mod fixed {
     /// cannot be served as stale.
     #[tokio::test(start_paused = true)]
     async fn a_bogus_refresh_that_lands_after_expiry_removes_the_old_answer() {
-        let policy = CachePolicy {
-            serve_stale_for: 86_400 * S,
-            ..prefetching()
-        };
-        let (resolver, _) = rig(policy, |_, call| match call {
+        let (resolver, _) = rig(prefetching(), |_, call| match call {
             0 => Act::Give(Duration::ZERO, Ok(positive(300))),
             1 => Act::Give(3 * S, Ok(bogus(300))),
             _ => Act::Give(Duration::ZERO, Err(ResolveError::Timeout)),
@@ -267,7 +263,11 @@ mod fixed {
                 _ => Act::Give(Duration::ZERO, Ok(positive(300))),
             },
         });
-        let resolver = CachingResolver::with_runtime(fake, resolutions.handle().clone());
+        let resolver = CachingResolver::with_runtime(
+            fake,
+            resolutions.handle().clone(),
+            CacheConfig::default(),
+        );
         main.block_on(main_test(resolver, seen));
         resolutions.shutdown_background();
 

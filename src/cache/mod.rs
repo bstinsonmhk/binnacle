@@ -45,7 +45,7 @@ mod weight;
 use std::time::Duration;
 
 pub use self::resolver::{Answer, AnswerError, CacheLookup, CachingResolver};
-use crate::resolve::ResolveCounts;
+use crate::{config::CacheConfig, resolve::ResolveCounts};
 
 /// Memory for stored replies.
 pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
@@ -62,8 +62,8 @@ pub const MAX_WAITING: usize = 4096;
 /// The longest a resolution may run, and the longest a client waits for one.
 pub const RESOLVE_DEADLINE: Duration = Duration::from_secs(5);
 
-/// The choices an operator may one day be given. Until then only tests change
-/// them.
+/// How long answers are used. An operator chooses what is in [`CacheConfig`]; only
+/// tests change the rest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CachePolicy {
     /// Memory budget for stored replies.
@@ -74,8 +74,8 @@ struct CachePolicy {
     max_ttl: Duration,
     /// Lowers longer negative TTLs to this.
     max_negative_ttl: Duration,
-    /// How long after expiry a reply may still be used when resolution fails.
-    /// Zero turns stale answers off.
+    /// How long after expiry a reply may still be used when resolution fails or is
+    /// slow. Zero turns stale answers off.
     serve_stale_for: Duration,
     /// Refresh replies that are asked for in the last tenth of their life.
     prefetch: bool,
@@ -83,13 +83,19 @@ struct CachePolicy {
 
 impl Default for CachePolicy {
     fn default() -> Self {
+        CacheConfig::default().into()
+    }
+}
+
+impl From<CacheConfig> for CachePolicy {
+    fn from(config: CacheConfig) -> Self {
         Self {
             max_bytes: MAX_BYTES,
             min_ttl: Duration::ZERO,
             max_ttl: Duration::from_secs(86_400),
             max_negative_ttl: Duration::from_secs(900),
-            serve_stale_for: Duration::ZERO,
-            prefetch: false,
+            serve_stale_for: config.serve_stale,
+            prefetch: config.prefetch,
         }
     }
 }
@@ -101,7 +107,7 @@ impl Default for CachePolicy {
 /// [`CacheLookup`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CacheStats {
-    /// Replies stored now.
+    /// Replies stored now, expired ones that may still be used included.
     pub entries: u64,
     /// Estimated bytes those replies use.
     pub bytes: u64,
@@ -147,6 +153,17 @@ mod tests {
         assert_eq!(RESOLVE_DEADLINE.as_millis(), 5_000);
         let policy = CachePolicy::default();
         assert_eq!(policy.max_bytes, MAX_BYTES);
-        assert!(policy.serve_stale_for.is_zero() && !policy.prefetch && policy.min_ttl.is_zero());
+        assert_eq!(policy.serve_stale_for.as_secs(), 86_400);
+        assert!(!policy.prefetch && policy.min_ttl.is_zero());
+    }
+
+    #[test]
+    fn the_operators_choices_are_used() {
+        let policy = CachePolicy::from(CacheConfig {
+            serve_stale: Duration::from_secs(60),
+            prefetch: true,
+        });
+        assert_eq!(policy.serve_stale_for.as_secs(), 60);
+        assert!(policy.prefetch);
     }
 }
