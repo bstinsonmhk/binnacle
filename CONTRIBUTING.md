@@ -9,7 +9,7 @@ Everything starts as an [issue](https://github.com/bstinsonmhk/binnacle/issues):
 Security problems are the exception. See [SECURITY.md](SECURITY.md).
 
 - **GitHub milestones** match the [roadmap](README.md#roadmap). An issue without a milestone is not planned yet. Each milestone has one issue labelled `tracking`, with the condition for calling it done.
-- **`needs-owner`** marks issues that wait for the maintainer.
+- **`needs-maintainer`** marks issues that wait for the maintainer.
 - **An issue is closed with evidence:** a commit, a test or a CI run. If it is closed without a change, it says why.
 
 ## Branches
