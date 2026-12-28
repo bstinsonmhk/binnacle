@@ -5,10 +5,10 @@
 //! | `binnacle_queries_total` | counter | `type`, `rcode`, `outcome` |
 //! | `binnacle_query_duration_seconds` | histogram | `outcome` |
 //! | `binnacle_upstream_duration_seconds` | histogram | |
-//! | `binnacle_cache_lookups_total` | counter | `result` (`hit`, `miss`) |
+//! | `binnacle_cache_lookups_total` | counter | `result` (`hit`, `stale`, `miss`) |
 //! | `binnacle_cache_entries` | gauge | |
 //!
-//! The hit rate is `cache_lookups_total{result="hit"}` over the sum of both
+//! The hit rate is `cache_lookups_total{result="hit"}` over the sum of all
 //! results; Prometheus computes rates better than we can.
 //!
 //! Label values must come from a fixed set. A client chooses the record type, so
@@ -136,6 +136,7 @@ impl Metrics {
         }
         let result = match record.cache {
             CacheLookup::Hit => "hit",
+            CacheLookup::Stale => "stale",
             CacheLookup::Miss => "miss",
             CacheLookup::NotConsulted => return,
         };

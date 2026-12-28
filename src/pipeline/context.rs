@@ -56,6 +56,8 @@ pub enum CacheLookup {
     NotConsulted,
     /// The cache had the reply.
     Hit,
+    /// The cache had an expired reply, used because resolving failed or was slow.
+    Stale,
     /// The cache did not have the reply.
     Miss,
 }
