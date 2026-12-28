@@ -10,11 +10,14 @@ mod common;
 
 use hickory_proto::{op::ResponseCode, rr::RecordType};
 
-/// Every query fails until there is a resolver. Replace the expected response
-/// code, and keep the rest, when recursion lands.
+/// The only root server is an address where nothing answers, so every query fails,
+/// with or without Internet access.
 #[test]
 fn answers_over_udp_and_tcp_and_counts_both() {
-    let server = common::Server::start(&[]);
+    let hints = std::env::temp_dir().join(format!("binnacle-smoke-{}", std::process::id()));
+    std::fs::write(&hints, ". 1 IN NS ns.\nns. 1 IN A 127.255.255.254\n").expect("write hints");
+    let server = common::Server::start(&[&format!("--root-hints={}", hints.display())]);
+    std::fs::remove_file(&hints).expect("the hints are read at startup");
 
     let udp = server.query("example.com.", RecordType::A);
     assert_eq!(udp.metadata.response_code, ResponseCode::ServFail);
