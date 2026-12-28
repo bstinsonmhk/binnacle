@@ -26,4 +26,5 @@ want THIRD-PARTY.txt "$2" 100000 "hickory-resolver"
 # The first is a notice, and in no licence file. The second is C code inside ring.
 want THIRD-PARTY.txt "$2" 100000 "/NOTICE"
 want THIRD-PARTY.txt "$2" 100000 "third_party/fiat/LICENSE"
+want BASE-IMAGE.txt "$2" 500 "Red Hat Universal Base Image End User License Agreement"
 echo "ok    licence texts: $(du -sh "$2" | cut -f1)"

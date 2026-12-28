@@ -34,3 +34,4 @@ done >>"$out/THIRD-PARTY.txt"
 
 cp LICENSE "$out/LICENSE"
 cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$out/"
+cp "$here/BASE-IMAGE.txt" "$out/"

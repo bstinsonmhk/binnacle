@@ -63,6 +63,26 @@ jobs:
             exit 1
           fi
 
+  # Whether it still builds with the oldest Rust that Cargo.toml promises.
+  oldest-rust:
+    if: >-
+      github.event_name == 'push'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || github.head_ref != 'claude/eloquent-goodall-l1un1i'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust version that Cargo.toml names
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "${version:?Cargo.toml has no rust-version}" --profile minimal
+          rustup default "$version"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo check --locked --all-targets
+
   # The scripts and workflows that judge everything else.
   scripts:
     if: >-
@@ -160,7 +180,7 @@ jobs:
   # the jobs above cannot be required themselves. This one is never skipped.
   result:
     name: CI result
-    needs: [check, scripts, image]
+    needs: [check, oldest-rust, scripts, image]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 70
@@ -174,12 +194,12 @@ jobs:
       - name: Judge
         env:
           GH_TOKEN: ${{ github.token }}
-          RESULTS: ${{ needs.check.result }} ${{ needs.scripts.result }} ${{ needs.image.result }}
+          RESULTS: ${{ needs.check.result }} ${{ needs.oldest-rust.result }} ${{ needs.scripts.result }} ${{ needs.image.result }}
           PULL_REQUEST_TIP: ${{ github.event.pull_request.head.sha }}
         run: |
-          echo "check, scripts, image: $RESULTS"
+          echo "check, oldest-rust, scripts, image: $RESULTS"
           case "$RESULTS" in
-            "success success success") ;;
-            "skipped skipped skipped") ci/wait-for-run.sh ci.yml 60 push "$PULL_REQUEST_TIP" ;;
+            "success success success success") ;;
+            "skipped skipped skipped skipped") ci/wait-for-run.sh ci.yml 60 push "$PULL_REQUEST_TIP" ;;
             *) exit 1 ;;
           esac

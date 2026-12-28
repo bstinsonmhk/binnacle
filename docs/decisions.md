@@ -14,6 +14,8 @@ Choices that shape the project. The first list describes the code today. **Every
 - **Query log:** off unless asked for, because it shows who looks up what. A state directory alone does not turn it on. SQLite, one file per instance, full client addresses, 30 days and 1 GiB by default, with an option to shorten addresses. It may lose the last moments in a power failure, which spares SD cards. If it cannot keep up or the disk is full, queries go missing from the log, and DNS never waits.
 - **Query events:** JSON on stdout, off by default, with field names of the Elastic Common Schema.
 - **The image stores nothing by default.** It declares a volume at `/state`, but whoever runs it has to name that directory, and to turn on the query log.
+- **Container images are Red Hat's.** Binnacle is compiled in Universal Base Image 9 (UBI) and runs on its smallest variant, `ubi9-micro`. Both have the same C library, so the binary fits. `ubi9-micro` has a shell but no package manager. Red Hat Hardened Images would be allowed too. Their C library is newer than UBI's, so a binary built on UBI should also run there.
+- **Rust comes from rustup,** not from Red Hat's packages, so that the image is built with the version that CI tests.
 - **Tests:** whatever needs the internet or a container runtime runs in GitHub Actions. Everything else runs anywhere.
 - **Licence:** MIT.
 
