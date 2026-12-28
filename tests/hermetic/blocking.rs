@@ -494,6 +494,8 @@ fn b15_metrics() {
     }
     assert_eq!((count("") - all, count(blocked) - before), (3, 3));
 
+    let by_list = read_metric(server, metric::BLOCKED, "ads").expect("no metric for the list");
+    assert!((3.0..10.0).contains(&by_list), "{by_list}");
     // The list has two names. Others in it, like localhost, may count or not.
     let entries = read_metric(server, metric::ENTRIES, "ads").expect("no entries metric");
     assert!((2.0..=3.0).contains(&entries), "{entries}");

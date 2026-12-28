@@ -1,14 +1,27 @@
 # Everything is pinned, so nothing updates unless something proposes it.
+#
+# GitHub reads this file from the default branch, so a change works once it is on
+# main. target-branch: updates go to the development branch and reach main with the
+# milestone. Security updates ignore that, and always go to the default branch.
+#
+# rebase-strategy: every push to the development branch would rebase every open pull
+# request and run all checks on it again. Comment "@dependabot rebase" on one before
+# merging it.
+#
+# cooldown: a release that turns out to be malicious is usually found within days.
+# It does not delay security updates.
 version: 2
 updates:
-  # rebase-strategy: every push to the default branch would rebase every open pull
-  # request and run all checks on it again. Comment "@dependabot rebase" on one
-  # before merging it.
   - package-ecosystem: cargo
     directory: /
+    target-branch: claude/eloquent-goodall-l1un1i
     rebase-strategy: disabled
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
+      # Its releases often fix DNSSEC validation, and each one is tested by hand.
+      exclude: ["hickory-*"]
     groups:
       # Hickory's crates share a version and are pinned exactly.
       hickory:
@@ -19,14 +32,20 @@ updates:
         update-types: [minor, patch]
   - package-ecosystem: github-actions
     directory: /
+    target-branch: claude/eloquent-goodall-l1un1i
     rebase-strategy: disabled
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       actions:
         patterns: ["*"]
   - package-ecosystem: docker
     directory: /
+    target-branch: claude/eloquent-goodall-l1un1i
     rebase-strategy: disabled
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7

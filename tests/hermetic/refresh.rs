@@ -232,7 +232,10 @@ fn check_survives(what: &str, page: impl Fn(&ListServer) -> Page) {
     };
     let server = &lab.server;
     wait_blocked(server, "v1.invalid.");
-    let failures = || read_metric(server, metric::FETCHES, metric::FAILED).unwrap_or(0.0);
+    let failures = || -> f64 {
+        let read = |result| read_metric(server, metric::FETCHES, result).unwrap_or(0.0);
+        metric::UNUSED.into_iter().map(read).sum()
+    };
     let before = failures();
     web.publish("/ads", page(&web));
     web.wait_for_more("/ads", 2, A_WHILE);

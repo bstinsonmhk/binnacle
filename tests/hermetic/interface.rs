@@ -48,36 +48,34 @@ impl Settings {
         self
     }
 
-    // ASSUMED, both. Agreed: "plain http only with an explicit flag" and "no
-    // private or loopback addresses unless a flag allows it".
     pub fn allow_http(self) -> Self {
-        self.arg("--blocklist-allow-http")
+        self.arg("--allow-http-blocklists")
     }
 
     pub fn allow_private(self) -> Self {
-        self.arg("--blocklist-allow-private")
+        self.arg("--allow-blocklist-net=127.0.0.0/8")
     }
 
-    /// Repeatable. ASSUMED: the flag's name.
+    /// Repeatable.
     pub fn list(self, url: &str) -> Self {
         self.arg(format!("--blocklist={url}"))
     }
 
-    /// ASSUMED: how a source overrides its matching.
+    /// The word is that of the format whose matching is wanted.
     pub fn list_matching(self, url: &str, matching: Match) -> Self {
         let word = match matching {
-            Match::Exact => "exact",
-            Match::Subdomains => "subdomains",
+            Match::Exact => "hosts",
+            Match::Subdomains => "domains",
         };
-        self.arg(format!("--blocklist={word}:{url}"))
+        self.arg(format!("--blocklist={word}={url}"))
     }
 
-    /// Repeatable. ASSUMED: the flag's name.
+    /// Repeatable.
     pub fn allow(self, rule: &str) -> Self {
         self.arg(format!("--allow={rule}"))
     }
 
-    /// ASSUMED: the names, and commas between several.
+    /// Several are separated by commas or spaces.
     pub fn lists_from_env(self, urls: &[String]) -> Self {
         self.env("BINNACLE_BLOCKLISTS", &urls.join(","))
     }
@@ -86,24 +84,23 @@ impl Settings {
         self.env("BINNACLE_ALLOW", &rules.join(","))
     }
 
-    /// Time between two fetches of a list. ASSUMED: the name, that a second is
-    /// allowed, and that a failed fetch is retried no later than this.
+    /// Time between two fetches of a list. ASSUMED: that a failed fetch is
+    /// retried no later than this.
     pub fn refresh(self, every: Duration) -> Self {
         self.arg(format!("--blocklist-refresh={}s", every.as_secs()))
     }
 
-    /// The longest that one download may take. ASSUMED: that it can be set.
+    /// The longest that one download may take.
     pub fn fetch_timeout(self, limit: Duration) -> Self {
         self.arg(format!("--blocklist-timeout={}s", limit.as_secs()))
     }
 
-    /// ASSUMED: the names of the caps, which are settings by ruling 5.
     pub fn max_bytes(self, bytes: u64) -> Self {
         self.arg(format!("--blocklist-max-bytes={bytes}"))
     }
 
     pub fn max_entries(self, entries: usize) -> Self {
-        self.arg(format!("--blocklist-max-entries={entries}"))
+        self.arg(format!("--blocklist-max-names={entries}"))
     }
 
     /// The smallest part of the previous size that a new download may have.
@@ -111,12 +108,11 @@ impl Settings {
         self.arg(format!("--blocklist-min-percent={percent}"))
     }
 
-    /// ASSUMED: the name and the word.
     pub fn block_with_nxdomain(self) -> Self {
         self.arg("--block-response=nxdomain")
     }
 
-    /// The brief: "a TTL of 2 seconds, configurable". ASSUMED: the name.
+    /// The brief: "a TTL of 2 seconds, configurable".
     pub fn block_ttl(self, seconds: u32) -> Self {
         self.arg(format!("--block-ttl={seconds}"))
     }
@@ -423,20 +419,24 @@ pub fn event(line: &str) -> Result<Row, String> {
     })
 }
 
-/// Metric names. ASSUMED, except the first two.
+/// Metric names. ASSUMED: the last two.
 pub mod metric {
     /// Agreed, ruling 3.
     pub const DROPPED: &str = "binnacle_query_log_dropped_total";
     /// From milestone 1.
     pub const QUERIES: &str = "binnacle_queries_total";
     /// Label: the list.
-    pub const ENTRIES: &str = "binnacle_blocklist_entries";
-    /// Label: the list. Seconds since the content was last known to be current.
+    pub const ENTRIES: &str = "binnacle_blocklist_names";
+    /// Label: the list. Seconds since the content was last known to be current,
+    /// and missing without a copy.
     pub const AGE: &str = "binnacle_blocklist_age_seconds";
     /// Labels: the list, and `result`.
     pub const FETCHES: &str = "binnacle_blocklist_fetches_total";
-    /// The label of a fetch whose result was not used.
-    pub const FAILED: &str = r#"result="failed""#;
+    /// The labels of fetches whose result was not used: no download, or one that
+    /// does not look like the list.
+    pub const UNUSED: [&str; 2] = [r#"result="failed""#, r#"result="refused""#];
+    /// Label: the list, by its URL.
+    pub const BLOCKED: &str = "binnacle_blocked_queries_total";
     pub const WRITTEN: &str = "binnacle_query_log_written_total";
     pub const EVENTS_DROPPED: &str = "binnacle_events_dropped_total";
 }
