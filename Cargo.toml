@@ -15,6 +15,10 @@ publish = false
 [dependencies]
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+# Decodes the hashes in NSEC3 names. Hickory uses it too, so it adds no code.
+data-encoding = { version = "2", default-features = false, features = ["alloc"] }
+# Wraps the streams and futures of Hickory's connection traits.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Exact pins: the recursor is labelled experimental upstream, so moving to a new
 # release is a decision to test, not something `cargo update` should do.
 #
@@ -23,7 +27,8 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 # library and build. ring covers the algorithms signed zones use in practice
 # (RSA/SHA-2, ECDSA P-256 and P-384, Ed25519).
 hickory-proto = { version = "=0.26.4", default-features = false, features = ["std", "dnssec-ring"] }
-hickory-resolver = { version = "=0.26.4", default-features = false, features = ["tokio", "recursor", "dnssec-ring"] }
+# "serde" only because Hickory's per-type cache limits have no other constructor.
+hickory-resolver = { version = "=0.26.4", default-features = false, features = ["tokio", "recursor", "dnssec-ring", "serde"] }
 ipnet = "2.11"
 # The answer cache. hickory-resolver already builds it with the same feature.
 moka = { version = "0.12", default-features = false, features = ["sync"] }
@@ -31,6 +36,7 @@ moka = { version = "0.12", default-features = false, features = ["sync"] }
 # leaves it to somebody else to turn on "std"; without it the binary does not link.
 once_cell = { version = "1.20", default-features = false, features = ["std"] }
 prometheus-client = "0.24"
+serde_json = "1"
 socket2 = "0.6"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
@@ -39,6 +45,8 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 
 [dev-dependencies]
 hickory-server = { version = "=0.26.4", default-features = false }
+# Signs the fake zones in src/resolve/fake.rs; Hickory takes its timestamps.
+time = "0.3"
 # test-util lets the cache tests reach a deadline without waiting for it.
 tokio = { version = "1", features = ["test-util"] }
 

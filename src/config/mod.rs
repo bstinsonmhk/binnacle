@@ -32,7 +32,9 @@ Environment:
                          [default: 0.0.0.0:53]
   BINNACLE_HTTP_LISTEN   ip:port for /metrics, /livez and /readyz
                          [default: 0.0.0.0:8080]
-  RUST_LOG               Log filter, for example info,binnacle_dns=debug
+  RUST_LOG               Log filter, for example info,binnacle_dns=debug. Libraries
+                         that log query names are silent unless named, for
+                         example with hickory_resolver=warn.
 
 Options:
   --allow-client NET     Answer clients in this network and refuse everybody not
@@ -47,6 +49,8 @@ Options, for testing against private DNS servers:
   --upstream-port PORT        Port to use for every authoritative server [default: 53]
   --allow-nameserver-net NET  Allow name servers in this normally refused network,
                               such as 127.0.0.0/8 (repeatable)
+  The last two need both of the first two, so that they cannot weaken recursion
+  on the real internet.
 
   -h, --help                  Print this help
   -V, --version               Print the version
@@ -116,12 +120,35 @@ pub enum ConfigError {
     /// A flag we do not know.
     #[error("unknown argument {0:?}")]
     UnknownArgument(String),
+    /// A flag that would weaken recursion on the real internet.
+    #[error("{0} is for testing and needs both --root-hints and --trust-anchor")]
+    NeedsPrivateRoot(&'static str),
 }
 
 impl RecursionConfig {
     /// Whether any override is active, which deserves a warning at startup.
     pub fn is_overridden(&self) -> bool {
         *self != Self::default()
+    }
+
+    /// Refuses combinations that are only safe against a private DNS tree.
+    ///
+    /// Allowing name servers on private addresses, or on another port, lets any
+    /// zone on the internet aim our queries at the local network. Both are
+    /// harmless once recursion starts from somebody's own root servers and trusts
+    /// only their keys, so both of those are required. Replacing the root hints or
+    /// the trust anchor alone is allowed: validation still protects the answers.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.root_hints.is_some() && self.trust_anchor.is_some() {
+            return Ok(());
+        }
+        if self.upstream_port.is_some() {
+            return Err(ConfigError::NeedsPrivateRoot("--upstream-port"));
+        }
+        if !self.allow_nameserver_nets.is_empty() {
+            return Err(ConfigError::NeedsPrivateRoot("--allow-nameserver-net"));
+        }
+        Ok(())
     }
 }
 
@@ -176,6 +203,7 @@ pub fn load(
             _ => return Err(ConfigError::UnknownArgument(flag)),
         }
     }
+    recursion.validate()?;
 
     let dns_var = env_name("DNS_LISTEN");
     let dns_listen = match env(&dns_var) {
@@ -331,6 +359,33 @@ mod tests {
         assert_eq!(config.recursion.trust_anchor, Some("/anchor".into()));
         assert_eq!(config.recursion.upstream_port, Some(5300));
         assert_eq!(config.recursion.allow_nameserver_nets.len(), 2);
+    }
+
+    #[test]
+    fn loosened_recursion_needs_a_private_root_and_anchor() {
+        const PORT: &str = "--upstream-port=5300";
+        const NET: &str = "--allow-nameserver-net=127.0.0.0/8";
+        const HINTS: &str = "--root-hints=/hints";
+        const ANCHOR: &str = "--trust-anchor=/anchor";
+        for (args, refused) in [
+            (&[PORT][..], "--upstream-port"),
+            (&[NET], "--allow-nameserver-net"),
+            (&[PORT, HINTS], "--upstream-port"),
+            (&[NET, HINTS], "--allow-nameserver-net"),
+            (&[PORT, ANCHOR], "--upstream-port"),
+            (&[NET, ANCHOR], "--allow-nameserver-net"),
+        ] {
+            let error = load_with(args, &[]).unwrap_err();
+            assert_eq!(error, ConfigError::NeedsPrivateRoot(refused), "{args:?}");
+        }
+        for args in [
+            &[HINTS][..],
+            &[ANCHOR],
+            &[HINTS, ANCHOR],
+            &[HINTS, ANCHOR, PORT, NET],
+        ] {
+            assert!(load_with(args, &[]).is_ok(), "{args:?}");
+        }
     }
 
     #[test]
