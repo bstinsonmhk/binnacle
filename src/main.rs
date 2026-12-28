@@ -44,7 +44,7 @@ const RESOLUTION_THREADS: usize = 2;
 const THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 fn main() -> ExitCode {
-    let invocation = config::load(env::args().skip(1), |name| env::var(name).ok());
+    let invocation = config::load(env::args_os().skip(1), |name| env::var_os(name));
     match invocation {
         Ok(Invocation::Run(config)) => serve(config),
         Ok(Invocation::Help) => print(config::USAGE),
@@ -129,7 +129,11 @@ async fn run(config: Config, resolutions: Handle) -> Result<(), String> {
 
 /// Logs to stderr. Stdout is reserved for the JSON event stream of milestone 2.
 fn start_logging() -> Result<(), String> {
-    let filter = env::var("RUST_LOG").unwrap_or_else(|_| DEFAULT_LOG_FILTER.to_owned());
+    let filter = match env::var("RUST_LOG") {
+        Ok(filter) => filter,
+        Err(env::VarError::NotPresent) => DEFAULT_LOG_FILTER.to_owned(),
+        Err(error) => return Err(format!("RUST_LOG: {error}")),
+    };
     let filter =
         log_filter(&filter).map_err(|error| format!("RUST_LOG: cannot use {filter:?}: {error}"))?;
     tracing_subscriber::registry()

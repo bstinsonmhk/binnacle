@@ -2,7 +2,7 @@
 
 use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
-use tokio::{net::TcpListener, runtime::Handle, sync::oneshot, time::timeout};
+use tokio::{net::TcpListener, runtime::Handle, sync::oneshot, task::JoinSet, time::timeout};
 
 use crate::{
     cache::CachingResolver,
@@ -11,7 +11,7 @@ use crate::{
     pipeline::Pipeline,
     resolve,
     server::{
-        AccessList, DnsServer, DnsSockets, Edge,
+        AccessList, DnsServer, DnsSockets, Edge, explain_bind,
         http::{self, LimitedListener, Readiness},
     },
 };
@@ -117,7 +117,9 @@ pub async fn run(
     let mut dns = DnsServer::start(sockets, edge);
     let readiness = Arc::new(Readiness::default());
     let (stop_http, http_stopping) = oneshot::channel::<()>();
-    let mut http = tokio::spawn(
+    // A set of one, because it aborts its task when this function returns.
+    let mut http_task = JoinSet::new();
+    http_task.spawn(
         axum::serve(
             LimitedListener::new(http),
             http::router(metrics, readiness.clone()),
@@ -132,7 +134,14 @@ pub async fn run(
     tokio::select! {
         () = shutdown => {}
         reason = dns.failed() => return Err(AppError::DnsStopped(reason)),
-        result = &mut http => return Err(AppError::HttpStopped(describe(result))),
+        Some(result) = http_task.join_next() => {
+            let reason = match result {
+                Ok(Ok(())) => "no error reported".to_owned(),
+                Ok(Err(error)) => error.to_string(),
+                Err(error) => error.to_string(),
+            };
+            return Err(AppError::HttpStopped(reason));
+        }
     }
 
     // HTTP goes last, to report that this instance is not ready meanwhile.
@@ -142,21 +151,17 @@ pub async fn run(
         tracing::warn!("some queries took too long to finish and were dropped");
     }
     let _ = stop_http.send(());
-    if timeout(HTTP_SHUTDOWN_TIMEOUT, http).await.is_err() {
+    if timeout(HTTP_SHUTDOWN_TIMEOUT, http_task.join_next())
+        .await
+        .is_err()
+    {
         tracing::debug!("dropped open HTTP connections");
     }
     Ok(())
 }
 
 async fn bind_http(address: SocketAddr) -> std::io::Result<(TcpListener, SocketAddr)> {
-    let listener = TcpListener::bind(address).await?;
+    let listener = TcpListener::bind(address).await.map_err(explain_bind)?;
     let bound = listener.local_addr()?;
     Ok((listener, bound))
-}
-
-fn describe<T: std::fmt::Debug, E: std::fmt::Display>(result: Result<T, E>) -> String {
-    match result {
-        Ok(_) => "no error reported".to_owned(),
-        Err(error) => error.to_string(),
-    }
 }

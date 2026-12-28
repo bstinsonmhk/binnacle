@@ -7,7 +7,9 @@
 )]
 
 use std::{
+    ffi::OsString,
     net::UdpSocket,
+    os::unix::ffi::OsStringExt,
     process::{Command, Output},
 };
 
@@ -64,5 +66,32 @@ fn a_taken_port_is_exit_code_1_and_names_the_address() {
     assert_eq!(output.status.code(), Some(1));
     let log = text(&output.stderr);
     assert!(log.contains(&address), "{log}");
+    assert!(log.contains("another program has this port"), "{log}");
+}
+
+/// Taking such a value for a missing one would listen on every address.
+#[test]
+fn text_that_is_not_unicode_is_a_bad_configuration() {
+    let broken = || OsString::from_vec(b"127.0.0.1:0\xff".to_vec());
+    let binary = || Command::new(env!("CARGO_BIN_EXE_binnacle-dns"));
+    for output in [
+        binary().env("BINNACLE_DNS_LISTEN", broken()).output(),
+        binary().env("BINNACLE_HTTP_LISTEN", broken()).output(),
+        binary().env("RUST_LOG", broken()).output(),
+        binary().arg(broken()).output(),
+    ] {
+        let output = output.unwrap();
+        let log = text(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{log}");
+        assert!(log.to_lowercase().contains("unicode"), "{log}");
+    }
+}
+
+#[test]
+fn a_taken_http_port_is_explained_too() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = taken.local_addr().unwrap().to_string();
+    let output = run(&[], &[("BINNACLE_HTTP_LISTEN", &address)]);
+    let log = text(&output.stderr);
     assert!(log.contains("another program has this port"), "{log}");
 }
