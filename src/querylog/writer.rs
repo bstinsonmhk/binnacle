@@ -26,9 +26,10 @@ const BATCH_TIME: Duration = Duration::from_secs(5);
 /// How often to look for old queries and update the gauges when nothing happens.
 const TICK: Duration = Duration::from_secs(10);
 
-/// How long to wait after a failure. Doubles up to the second value.
+/// How long to wait after a failure. Doubles up to the second value, which is
+/// therefore how long the log may stay off once there is space on the disk again.
 const RETRY: Duration = Duration::from_secs(1);
-const MAX_RETRY: Duration = Duration::from_secs(60);
+const MAX_RETRY: Duration = Duration::from_secs(30);
 
 /// How often to say in the log that queries are being dropped.
 const DROP_NOTICE: Duration = Duration::from_secs(60);
@@ -156,9 +157,7 @@ impl Writer {
             // Nothing to wait for.
             return true;
         }
-        let doublings = self.failures.saturating_sub(1).min(16);
-        let wait = RETRY.saturating_mul(1 << doublings).min(MAX_RETRY);
-        intake.sleep(Instant::now() + wait);
+        intake.sleep(Instant::now() + retry_delay(self.failures));
         true
     }
 
@@ -265,6 +264,12 @@ impl Writer {
             }
         }
     }
+}
+
+/// How long to wait after this many failures in a row.
+fn retry_delay(failures: u32) -> Duration {
+    let doublings = failures.saturating_sub(1).min(16);
+    RETRY.saturating_mul(1 << doublings).min(MAX_RETRY)
 }
 
 /// The open database. A function rather than a method, because it must not borrow

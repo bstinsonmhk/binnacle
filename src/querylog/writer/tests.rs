@@ -180,6 +180,16 @@ fn an_unusable_directory_only_costs_the_log() {
 }
 
 /// Stopping does not wait for a log that does not work, and counts what is lost.
+/// However long the disk was full, the log is back this soon after.
+#[test]
+fn the_wait_between_attempts_is_bounded() {
+    let seconds = |failures| retry_delay(failures).as_secs();
+    assert_eq!([1, 2, 3, 4, 5, 6].map(seconds), [1, 2, 4, 8, 16, 30]);
+    for failures in [7, 100, u32::MAX] {
+        assert_eq!(seconds(failures), 30);
+    }
+}
+
 #[test]
 fn stopping_gives_up_on_a_log_that_does_not_work() {
     let directory = Directory::new();

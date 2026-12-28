@@ -188,12 +188,7 @@ pub fn start(
     };
 
     match state_dir {
-        _ if !config.enabled => tracing::info!("query log is off (--no-query-log)"),
-        None => tracing::info!(
-            "query log is off, because there is no state directory (--state-dir or \
-             BINNACLE_STATE_DIR)"
-        ),
-        Some(directory) => {
+        Some(directory) if config.enabled => {
             let path = directory.join(FILE_NAME);
             tracing::info!(
                 path = %path.display(),
@@ -217,6 +212,7 @@ pub fn start(
             let started = writer::start(settings, metrics, QUEUE_CAPACITY);
             add("the query log", started);
         }
+        _ => tracing::info!("query log is off"),
     }
     if config.events {
         tracing::info!(

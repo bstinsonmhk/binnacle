@@ -7,13 +7,13 @@ Choices that shape the project. The first list describes the code today. **Every
 - **Names:** the repository is `bstinsonmhk/binnacle`. The crate, binary and image are `binnacle-dns`.
 - **Recursion:** Hickory DNS, behind an interface of our own so that it can be replaced. Its recursive resolver is labelled experimental.
 - **DNSSEC cryptography:** `ring` rather than `aws-lc-rs`. It cross-compiles to arm64 with only a C compiler. It is also smaller: a minimal validating resolver was 2.8 MB with `ring` and 5.0 MB with `aws-lc-rs` (amd64, December 2026).
-- **Settings:** environment variables hold listen addresses, the instance name and the log filter. Flags hold the client list, everything about blocking, what the query log keeps, and test options. Blocklists, allowed names and the state directory can be given either way until the seed file exists.
+- **Settings:** environment variables hold listen addresses, the instance name and the log filter. Flags hold the client list, everything about blocking, what the query log keeps, and test options. Blocklists, allowed names, the state directory and the switch of the query log can be given either way until the seed file exists.
 - **Blocking:** hosts files match exact names. Plain lists of domains match the name and everything under it, because their authors leave subdomains out. Each list can override this. Allows are exact, or cover everything under a name if written `*.example.com`, and always win. Alias targets are not checked.
 - **Blocked answers:** the null address for A and AAAA and an empty answer for other types, or NXDOMAIN if configured, with a TTL of 2 seconds. Negative ones carry an SOA record, or clients would not keep them at all.
 - **HTTPS client:** `hyper` with `rustls` on `ring`, so that there is one cryptography library. `ring` has no post-quantum key exchange, which does not matter for downloading public lists.
-- **Query log:** SQLite, one file per instance, full client addresses, 30 days and 1 GiB by default, with an option to shorten addresses. It may lose the last moments in a power failure, which spares SD cards. If it cannot keep up or the disk is full, queries go missing from the log, and DNS never waits.
+- **Query log:** off unless asked for, because it shows who looks up what. A state directory alone does not turn it on. SQLite, one file per instance, full client addresses, 30 days and 1 GiB by default, with an option to shorten addresses. It may lose the last moments in a power failure, which spares SD cards. If it cannot keep up or the disk is full, queries go missing from the log, and DNS never waits.
 - **Query events:** JSON on stdout, off by default, with field names of the Elastic Common Schema.
-- **The image stores nothing by default.** It declares a volume at `/state`, but `BINNACLE_STATE_DIR` has to be set to use it, because the query log shows who looks up what.
+- **The image stores nothing by default.** It declares a volume at `/state`, but whoever runs it has to name that directory, and to turn on the query log.
 - **Tests:** whatever needs the internet or a container runtime runs in GitHub Actions. Everything else runs anywhere.
 - **Licence:** MIT.
 
