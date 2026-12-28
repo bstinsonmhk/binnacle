@@ -40,7 +40,10 @@ impl UpstreamPort {
     /// Uses `port` for every connection, or the standard port if `None`.
     pub fn new(port: Option<u16>) -> Self {
         Self {
-            runtime: Runtime::default(),
+            runtime: Runtime {
+                tokio: TokioRuntimeProvider::default(),
+                port,
+            },
             port,
         }
     }
@@ -69,9 +72,13 @@ impl ConnectionProvider for UpstreamPort {
     }
 }
 
-/// Hickory's Tokio runtime, except that UDP sockets are connected.
+/// Hickory's Tokio runtime, except that UDP sockets are connected and that TCP goes
+/// to the fixed port, if there is one.
 #[derive(Clone, Default)]
-pub struct Runtime(TokioRuntimeProvider);
+pub struct Runtime {
+    tokio: TokioRuntimeProvider,
+    port: Option<u16>,
+}
 
 type Connecting<T> = Pin<Box<dyn Send + Future<Output = io::Result<T>>>>;
 
@@ -82,16 +89,17 @@ impl RuntimeProvider for Runtime {
     type Tcp = <TokioRuntimeProvider as RuntimeProvider>::Tcp;
 
     fn create_handle(&self) -> Self::Handle {
-        self.0.create_handle()
+        self.tokio.create_handle()
     }
 
     fn connect_tcp(
         &self,
-        server: SocketAddr,
+        mut server: SocketAddr,
         local: Option<SocketAddr>,
         timeout: Option<Duration>,
     ) -> Connecting<Self::Tcp> {
-        self.0.connect_tcp(server, local, timeout)
+        server.set_port(self.port.unwrap_or(server.port()));
+        self.tokio.connect_tcp(server, local, timeout)
     }
 
     fn bind_udp(&self, local: SocketAddr, server: SocketAddr) -> Connecting<Self::Udp> {
