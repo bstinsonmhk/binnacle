@@ -373,7 +373,11 @@ impl Zone {
 
     /// Whether the name owns records or has descendants that do.
     fn exists(&self, owner: &Name) -> bool {
-        self.sets.keys().any(|(found, _)| owner.zone_of(found))
+        // Descendants follow their ancestor in the order of names.
+        let mut after = self.sets.range((owner.clone(), RecordType::ZERO)..);
+        after
+            .next()
+            .is_some_and(|((found, _), _)| owner.zone_of(found))
     }
 
     fn closest_encloser(&self, owner: &Name) -> Name {

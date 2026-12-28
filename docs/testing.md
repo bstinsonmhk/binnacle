@@ -21,6 +21,7 @@ BINNACLE_TEST_SUBJECT=unbound cargo test --test hermetic
 | `ci.yml` | Lints, runs the tests, compiles with the oldest supported Rust, checks that a build with Docker or Podman sees only the files it needs, builds the image for amd64 and arm64, and checks the running container: its answers with `dig`, blocking and the query log against a local list server, and one real blocklist. Pushes the image to a registry inside the job and checks it with the script that checks a release | every push to `main` and the development branch, and every pull request |
 | `supply-chain.yml` | `cargo deny`: known vulnerabilities, licences, banned crates, sources | as above, and daily on `main` |
 | `live.yml` | Compares the container with Unbound on real names | relevant pushes to `main` and the development branch, daily on `main`, and by hand. Never for pull requests |
+| `perf.yml` | Measures the speed of the release build on several runners, and how much they differ. See [Performance](#performance) | every push to the development branch, and by hand |
 | `runner-dns.yml` | Measures how many DNS queries a hosted runner can send | by hand |
 | `release.yml` | Publishes a tag, release notes and the image | when a merge into `main` brings a new version. For a pull request to `main` it only says what would happen, and how to merge it. It warns if a milestone was squashed or rebased, but still releases it. If a release was stopped, the next merge with the same version finishes it, with the notes of the pull request that brought that version |
 
@@ -51,3 +52,50 @@ python3 -m unittest discover -s ci/live/tests    # the script's own tests; no ne
 ```
 
 The groups are `positive`, `negative-and-algorithms` and `bogus`.
+
+## Performance
+
+```sh
+ci/perf/run.sh                                    # builds and measures; about 15 minutes
+ci/perf/judge.py judge target/perf/result.json    # a table and a verdict
+```
+
+This needs Linux with at least two processors, `taskset` and `jq`, and a machine with nothing else to do. It is not part of `cargo test`. Figures from different machines cannot be compared, and only those from the GitHub runner count for the target.
+
+`PERF_SCENARIOS=cached,miss ci/perf/run.sh measure` measures some scenarios with what was built before.
+
+| Scenario | What is asked | Where the time goes |
+| --- | --- | --- |
+| `yardstick` | the same questions, but a tiny program returns each packet unchanged | the kernel and the load generator. Shows what this machine can do |
+| `cached` | 1,400 questions that are in the cache: A, AAAA and HTTPS, signed and unsigned, some for names that do not exist | the normal case |
+| `blocked` | 10,000 names out of a blocklist with a million | |
+| `query-log` | as `cached`, with `--query-log` | what the log costs |
+| `tcp` | as `cached`, over 50 TCP connections | reported only |
+| `miss`, `miss-signed` | 200 new names a second. Each fake name server answers after 10 ms | recursion, and DNSSEC |
+| `one-client` | one address looks up far more names than the 64 at a time that it may | shows the limit, not the speed. Most of these queries are meant to fail |
+| `dead-upstream` | as `cached`, while no name server answers and other clients ask for new names | |
+| `stalled-log` | as `cached`, while another program locks the query log | |
+| `list-swap` | as `cached`, while a list of a million names is replaced ten times | memory, too |
+| `cold` | the first question after a start, with 50, 150 and 400 ms to every name server | round trips |
+| `cross-check` | as `cached`, measured by `dnsperf` if it is installed | whether our own generator is right |
+| `prefetch`, `soak` | studies: only if named in `PERF_SCENARIOS` | whether `--prefetch` is worth it; memory over 200,000 names |
+
+How it is measured:
+
+- **Queries leave at fixed times.** Latency counts from the time a query was due. So if the server stops for 50 ms, every query that falls into that time is slow. A client that waits for its answers would record one slow query.
+- **Every answer is checked:** the question, the response code, whether there are records, and the AD bit for signed names. A query without a right answer counts as failed, and its latency as the full time that the client waits.
+- Latency is measured at 10,000 queries a second (misses at 200), in five windows of five seconds. The scenarios take turns. The median window counts.
+- **Capacity** is the highest rate at which at most 0.1% of the queries fail and 99% are answered within 10 ms (50 ms for misses), to about 5%.
+- The server is confined to one half of the processors, at most two, and everything else to the other half. Two processors of one physical core are never on different sides.
+- **A window is "sound"** if the generator was at most 0.5 ms late (for misses, 5% of the median latency) for 99% of the queries, and the hypervisor took less than 5% of the processor time. Others are repeated and do not count. With fewer than three sound windows the result is INCONCLUSIVE.
+- "x yardstick" is processor time per query, compared with the yardstick on the same machine. It should differ less between machines than plain times do. The runs on GitHub have to show whether it does.
+
+`ci/perf/thresholds.json` has the limits. While `enforce` is `false`, a missed limit is a warning. Failed queries and crashes always turn the run red. To choose limits from several results:
+
+```sh
+ci/perf/judge.py noise result-*.json
+```
+
+It prints how much the runs differ, the tightest limit that all of them pass with 5% to spare, and in how many of the runs that limit would notice a server that is 20% worse. To switch the limits on, write them into the file with the measured noise next to them, and set `enforce` to `true`.
+
+To measure something of your own, `tests/perf/load.rs` is a load generator that works against any address, and `PERF_SCENARIOS=soak PERF_SOAK_NAMES=200000 ci/perf/run.sh measure` is an example of its use.

@@ -106,6 +106,8 @@ jobs:
         run: /usr/bin/python3 -m unittest discover -s ci/live/tests
       - name: Test the release scripts
         run: /usr/bin/python3 -m unittest discover -s ci/release/tests
+      - name: Test the judge of the performance suite
+        run: /usr/bin/python3 -m unittest discover -s ci/perf/tests
 
   image:
     if: >-
