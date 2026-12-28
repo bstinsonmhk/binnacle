@@ -829,9 +829,7 @@ fn a_client_that_never_reads_is_disconnected() {
             Ok(_) => answers += 1,
             Err(error) => break error.kind(),
         }
-        if answers == QUERIES {
-            panic!("the server was still waiting");
-        }
+        assert!(answers != QUERIES, "the server was still waiting");
     };
     assert!(
         matches!(end, ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset),
