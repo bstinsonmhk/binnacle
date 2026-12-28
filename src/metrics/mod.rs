@@ -10,6 +10,14 @@
 //! | `binnacle_upstream_duration_seconds` | histogram | |
 //! | `binnacle_cache_lookups_total` | counter | `result` (`hit`, `stale`, `miss`, `remembered_failure`) |
 //! | `binnacle_cache_entries` | gauge | |
+//! | `binnacle_cache_bytes` | gauge | |
+//! | `binnacle_cache_evictions_total` | counter | |
+//! | `binnacle_cache_prefetches_total` | counter | |
+//! | `binnacle_cache_remembered_failures_total` | counter | |
+//! | `binnacle_resolutions_in_flight` | gauge | |
+//! | `binnacle_resolutions_coalesced_total` | counter | |
+//! | `binnacle_resolutions_shed_total` | counter | |
+//! | `binnacle_resolution_deadline_timeouts_total` | counter | |
 //!
 //! Every DNS request that arrives is counted once, in `queries_total` if it went
 //! through the pipeline and in `requests_rejected_total` if it did not.
@@ -22,7 +30,7 @@
 //! one device could create 65,536 time series. Never add a label for the client,
 //! the name or the upstream server.
 
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering::Relaxed};
 
 use axum::{
     Router,
@@ -40,7 +48,7 @@ use prometheus_client::{
 
 use crate::{
     PROJECT_NAME,
-    cache::CachingResolver,
+    cache::{CacheStats, CachingResolver},
     pipeline::{CacheLookup, Outcome, QueryRecord},
 };
 
@@ -49,6 +57,61 @@ use crate::{
 const LATENCY_BUCKETS: [f64; 17] = [
     0.00001, 0.000025, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05,
     0.1, 0.25, 1.0, 5.0, 10.0,
+];
+
+/// Picks one number from the cache's statistics.
+type Statistic = fn(&CacheStats) -> u64;
+
+/// Sizes that the cache keeps: name, help and value.
+const CACHE_GAUGES: [(&str, &str, Statistic); 3] = [
+    ("cache_entries", "Replies currently in the cache", |stats| {
+        stats.entries
+    }),
+    (
+        "cache_bytes",
+        "Estimated memory used by the replies in the cache",
+        |stats| stats.bytes,
+    ),
+    (
+        "resolutions_in_flight",
+        "Resolutions currently in progress",
+        |stats| stats.in_flight,
+    ),
+];
+
+/// Counters that the cache keeps. Its hits, stale answers and misses are left
+/// out, because `cache_lookups` counts them.
+const CACHE_COUNTERS: [(&str, &str, Statistic); 6] = [
+    (
+        "cache_evictions",
+        "Replies removed from the cache, or not stored, for lack of space",
+        |stats| stats.evictions,
+    ),
+    (
+        "cache_prefetches",
+        "Replies resolved again before they expired",
+        |stats| stats.prefetches,
+    ),
+    (
+        "cache_remembered_failures",
+        "Queries not resolved because the same question failed moments ago",
+        |stats| stats.remembered_failures,
+    ),
+    (
+        "resolutions_coalesced",
+        "Queries that joined a resolution already in progress",
+        |stats| stats.coalesced,
+    ),
+    (
+        "resolutions_shed",
+        "Queries refused because too many resolutions were in progress",
+        |stats| stats.shed,
+    ),
+    (
+        "resolution_deadline_timeouts",
+        "Resolutions abandoned because they took too long",
+        |stats| stats.deadline_timeouts,
+    ),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, EncodeLabelSet)]
@@ -167,12 +230,14 @@ pub struct Metrics {
     query_duration: Family<OutcomeLabel, Histogram>,
     upstream_duration: Histogram,
     cache_lookups: Family<ResultLabel, Counter>,
-    cache_entries: Gauge,
+    cache_gauges: [(Gauge, Statistic); CACHE_GAUGES.len()],
+    cache_counters: [(Counter, Statistic); CACHE_COUNTERS.len()],
     cache: CachingResolver,
 }
 
 impl Metrics {
-    /// Registers every metric. The cache is asked for its size on each scrape.
+    /// Registers every metric. The cache is asked for its statistics on each
+    /// scrape.
     pub fn new(cache: CachingResolver) -> Self {
         let mut registry = Registry::with_prefix(PROJECT_NAME.to_ascii_lowercase());
         let queries = Family::default();
@@ -190,7 +255,6 @@ impl Metrics {
         let query_duration = Family::new_with_constructor(new_histogram as fn() -> Histogram);
         let upstream_duration = new_histogram();
         let cache_lookups = Family::default();
-        let cache_entries = Gauge::default();
 
         registry.register(
             "queries",
@@ -228,11 +292,16 @@ impl Metrics {
             "Cache lookups by result",
             cache_lookups.clone(),
         );
-        registry.register(
-            "cache_entries",
-            "Replies currently in the cache",
-            cache_entries.clone(),
-        );
+        let cache_gauges = CACHE_GAUGES.map(|(name, help, statistic)| {
+            let gauge = Gauge::default();
+            registry.register(name, help, gauge.clone());
+            (gauge, statistic)
+        });
+        let cache_counters = CACHE_COUNTERS.map(|(name, help, statistic)| {
+            let counter = Counter::default();
+            registry.register(name, help, counter.clone());
+            (counter, statistic)
+        });
 
         Self {
             registry,
@@ -243,7 +312,8 @@ impl Metrics {
             query_duration,
             upstream_duration,
             cache_lookups,
-            cache_entries,
+            cache_gauges,
+            cache_counters,
             cache,
         }
     }
@@ -297,8 +367,14 @@ impl Metrics {
 
     /// Renders all metrics in the OpenMetrics text format.
     pub fn render(&self) -> Result<String, std::fmt::Error> {
-        self.cache_entries
-            .set(i64::try_from(self.cache.stats().entries).unwrap_or(i64::MAX));
+        let stats = self.cache.stats();
+        for (gauge, statistic) in &self.cache_gauges {
+            gauge.set(i64::try_from(statistic(&stats)).unwrap_or(i64::MAX));
+        }
+        for (counter, statistic) in &self.cache_counters {
+            // Never backwards, even if two scrapes overlap.
+            counter.inner().fetch_max(statistic(&stats), Relaxed);
+        }
         let mut text = String::new();
         encode(&mut text, &self.registry)?;
         Ok(text)
@@ -379,14 +455,14 @@ fn response_code_label(response_code: ResponseCode) -> &'static str {
 mod tests {
     use std::{
         net::{IpAddr, Ipv4Addr},
-        time::{Duration, SystemTime},
+        time::{Duration, Instant, SystemTime},
     };
 
-    use hickory_proto::rr::DNSClass;
+    use hickory_proto::rr::{DNSClass, RData, Record, rdata::A};
 
     use super::*;
     use crate::{
-        dns::{DnssecStatus, QueryFlags, Question},
+        dns::{DnssecStatus, QueryFlags, Question, Reply},
         pipeline::{PolicyMatch, Source, Stage, Transport},
         resolve::ResolveError,
     };
@@ -433,8 +509,95 @@ mod tests {
             "binnacle_upstream_duration_seconds_count 1",
             r#"binnacle_cache_lookups_total{result="miss"} 1"#,
             "binnacle_cache_entries 0",
+            "binnacle_cache_bytes 0",
+            "binnacle_cache_evictions_total 0",
+            "binnacle_cache_prefetches_total 0",
+            "binnacle_cache_remembered_failures_total 0",
+            "binnacle_resolutions_in_flight 0",
+            "binnacle_resolutions_coalesced_total 0",
+            "binnacle_resolutions_shed_total 0",
+            "binnacle_resolution_deadline_timeouts_total 0",
         ] {
             assert!(text.lines().any(|l| l == line), "no {line:?} in:\n{text}");
+        }
+    }
+
+    /// Every statistic is distinct here, so that a mix-up would show.
+    #[tokio::test(start_paused = true)]
+    async fn the_statistics_of_the_cache_are_exported() {
+        use crate::{cache::MAX_RESOLUTIONS, resolve};
+
+        /// Answers names under "good" and never finishes any other.
+        struct Partial;
+
+        #[async_trait::async_trait]
+        impl resolve::Resolver for Partial {
+            async fn resolve(
+                &self,
+                request: &resolve::ResolveRequest,
+            ) -> Result<Reply, ResolveError> {
+                let name = request.question.name.to_string();
+                if !name.ends_with("good.") {
+                    std::future::pending::<()>().await;
+                }
+                let data = RData::A(A::new(192, 0, 2, 1));
+                let mut reply = Reply::empty(ResponseCode::NoError);
+                reply.answers = vec![Record::from_rdata(name.parse().unwrap(), 300, data)];
+                Ok(reply)
+            }
+        }
+
+        let cache = CachingResolver::new(Arc::new(Partial));
+        let metrics = Metrics::new(cache.clone());
+        let ask = |name: String| {
+            let cache = cache.clone();
+            let request = resolve::ResolveRequest {
+                question: Question {
+                    name: name.parse().unwrap(),
+                    record_type: RecordType::A,
+                    class: DNSClass::IN,
+                },
+                flags: QueryFlags::default(),
+            };
+            tokio::spawn(async move { cache.answer(&request, Instant::now()).await })
+        };
+        let soon = || tokio::time::sleep(Duration::from_millis(1));
+        let value = |series: &str| -> u64 {
+            let text = metrics.render().unwrap();
+            let line = text.lines().find_map(|line| line.strip_prefix(series));
+            line.unwrap().trim().parse().unwrap()
+        };
+
+        ask("www.good.".to_owned()).await.unwrap();
+        let mut waiting: Vec<_> = (0..MAX_RESOLUTIONS)
+            .map(|index| ask(format!("x{index}.stuck.")))
+            .collect();
+        soon().await;
+        // Three join, two are turned away.
+        waiting.extend((0..3).map(|index| ask(format!("x{index}.stuck."))));
+        for index in 0..2 {
+            ask(format!("y{index}.stuck.")).await.unwrap();
+        }
+        soon().await;
+        assert_eq!(value("binnacle_cache_entries "), 1);
+        assert!(value("binnacle_cache_bytes ") > 500);
+        assert_eq!(value("binnacle_resolutions_in_flight "), 256);
+
+        for query in waiting {
+            query.await.unwrap();
+        }
+        for _ in 0..4 {
+            ask("x0.stuck.".to_owned()).await.unwrap();
+        }
+        // Rendering again must not add anything up.
+        for _ in 0..2 {
+            assert_eq!(value("binnacle_resolutions_in_flight "), 0);
+            assert_eq!(value("binnacle_resolutions_coalesced_total "), 3);
+            assert_eq!(value("binnacle_resolutions_shed_total "), 2);
+            let timeouts = value("binnacle_resolution_deadline_timeouts_total ");
+            assert_eq!(timeouts, 256);
+            let remembered = value("binnacle_cache_remembered_failures_total ");
+            assert_eq!(remembered, 4);
         }
     }
 
