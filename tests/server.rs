@@ -807,6 +807,36 @@ fn a_truncated_answer_is_whole_over_tcp() {
 }
 
 #[test]
+fn a_client_that_never_reads_is_disconnected() {
+    // Far more than the socket buffers on both sides hold: over 10 MB.
+    const QUERIES: usize = 2500;
+    let server = InProcess::start();
+    let mut stream = tcp_client([127, 0, 0, 1], server.dns);
+    let request = question("big.example.", RecordType::TXT);
+    let queries = framed(&request.to_vec().unwrap()).repeat(QUERIES);
+    stream.write_all(&queries).unwrap();
+    thread::sleep(TCP_IDLE_TIMEOUT + Duration::from_secs(2));
+
+    // Whatever the buffers held is still there. Had the server waited, reading
+    // would set it going again, and every answer would arrive.
+    let mut answers = 0;
+    let end = loop {
+        match read_framed(&mut stream) {
+            Ok(_) => answers += 1,
+            Err(error) => break error.kind(),
+        }
+        if answers == QUERIES {
+            panic!("the server was still waiting");
+        }
+    };
+    assert!(
+        matches!(end, ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset),
+        "{end:?} after {answers} answers"
+    );
+    server.runtime.shutdown_background();
+}
+
+#[test]
 fn shutdown_finishes_queries_in_progress() {
     let InProcess {
         runtime,

@@ -47,6 +47,8 @@ COPY --from=build /binnacle-dns /binnacle-dns
 # The port is above 1024 so that the container needs no capabilities at all. Map
 # port 53 to it: `docker run -p 53:1053/udp -p 53:1053/tcp`, or in a Service.
 ENV BINNACLE_DNS_LISTEN=0.0.0.0:1053
+# The default is loopback, which neither probes nor published ports can reach.
+ENV BINNACLE_HTTP_LISTEN=0.0.0.0:8080
 EXPOSE 1053/udp 1053/tcp 8080/tcp
 
 # Numeric, so that Kubernetes can verify runAsNonRoot.

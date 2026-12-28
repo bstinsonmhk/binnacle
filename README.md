@@ -19,7 +19,7 @@ curl http://127.0.0.1:8080/metrics
 | Variable | Meaning | Default |
 | --- | --- | --- |
 | `BINNACLE_DNS_LISTEN` | Comma-separated `ip:port` list for DNS over UDP and TCP | `0.0.0.0:53` |
-| `BINNACLE_HTTP_LISTEN` | `ip:port` for `/metrics`, which has no authentication | `0.0.0.0:8080` |
+| `BINNACLE_HTTP_LISTEN` | `ip:port` for `/metrics`, which has no authentication | `127.0.0.1:8080`; `0.0.0.0:8080` in the container image |
 | `RUST_LOG` | Log filter, such as `info,binnacle_dns=debug`; logs go to stderr | `info`, quieter for libraries |
 
 On a machine with several addresses, such as a router, list each one in `BINNACLE_DNS_LISTEN` instead of using `0.0.0.0`: with `0.0.0.0`, UDP answers can leave from a different address than the one that was asked, and clients ignore those. A pod has one address, so there `0.0.0.0` is fine.

@@ -31,8 +31,8 @@ Usage: binnacle-dns [OPTIONS]
 Environment:
   BINNACLE_DNS_LISTEN    Comma-separated ip:port list for DNS over UDP and TCP
                          [default: 0.0.0.0:53]
-  BINNACLE_HTTP_LISTEN   ip:port for /metrics, /livez and /readyz
-                         [default: 0.0.0.0:8080]
+  BINNACLE_HTTP_LISTEN   ip:port for /metrics, /livez and /readyz, which anybody
+                         who can reach it may read [default: 127.0.0.1:8080]
   RUST_LOG               Log filter, for example info,binnacle_dns=debug. Libraries
                          that log query names are silent unless named, for
                          example with hickory_resolver=warn.
@@ -232,7 +232,8 @@ where
     let http_var = env_name("HTTP_LISTEN");
     let http_listen = match env(&http_var)? {
         Some(value) => parse_listen(&http_var, &value)?,
-        None => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 8080)),
+        // Only this machine, because the metrics have no access control.
+        None => SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)),
     };
 
     if allow_clients.is_empty() {
@@ -325,7 +326,7 @@ mod tests {
     fn defaults_are_normal_internet_operation() {
         let config = config(&[], &[]);
         assert_eq!(config.dns_listen, ["0.0.0.0:53".parse().unwrap()]);
-        assert_eq!(config.http_listen, "0.0.0.0:8080".parse().unwrap());
+        assert_eq!(config.http_listen, "127.0.0.1:8080".parse().unwrap());
         assert!(!config.recursion.is_overridden());
         assert_eq!(config.allow_clients.len(), DEFAULT_ALLOWED.len());
         assert_eq!(config.worker_threads, None);
