@@ -46,6 +46,8 @@ jobs:
       - run: ci/live/install-packages.sh
       - name: Preflight
         run: ci/live/preflight.sh
+      - name: Count DNS traffic
+        run: ci/live/dns-traffic.sh start
       - name: Start three Unbounds, one without validation
         run: |
           ci/live/unbound-up.sh validating 5301 out/reference.log
@@ -69,7 +71,7 @@ jobs:
       - name: Was the network still there at the end?
         if: always()
         run: |
-          nstat -az UdpOutDatagrams UdpInDatagrams || true
+          ci/live/dns-traffic.sh report
           ci/live/preflight.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -136,6 +138,8 @@ jobs:
       - run: ci/live/install-packages.sh tcpdump
       - name: Preflight
         run: ci/live/preflight.sh
+      - name: Count DNS traffic
+        run: ci/live/dns-traffic.sh start
       - name: Capture DNS traffic
         run: |
           mkdir -p out
@@ -158,7 +162,7 @@ jobs:
       - name: Was the network still there at the end?
         if: always()
         run: |
-          nstat -az UdpOutDatagrams UdpInDatagrams || true
+          ci/live/dns-traffic.sh report
           ci/live/preflight.sh
       - name: Collect logs
         if: always()

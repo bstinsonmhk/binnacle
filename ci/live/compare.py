@@ -554,7 +554,10 @@ def judge(
     s_unmet, u_unmet = unmet(row, s), unmet(row, u)
     got_answer = s.answered and s.rcode in ("NOERROR", "NXDOMAIN")
 
-    if row.bogus and got_answer and not known and (not u.answered or u.rcode == "SERVFAIL"):
+    # An empty answer counts only if the reference confirms that the name is bogus:
+    # with no word from it, the test domain may simply have disappeared.
+    refused = u.answered and u.rcode == "SERVFAIL"
+    if row.bogus and got_answer and not known and (refused or (not u.answered and s.has_data)):
         return Judgement("WRONG", ["SERVED BOGUS DATA", *differs], served_bogus=True)
 
     if known:
@@ -571,6 +574,9 @@ def judge(
         if row.rcode != "agree" or differs:
             return Judgement("NETWORK", [f"reference: {u.brief()}"])
 
+    # Reached with `shape`, which compares too little to notice.
+    if not differs and s_unmet and not u_unmet:
+        return Judgement("WRONG", [f"expected: {why}" for why in s_unmet])
     if not differs:
         judgement = Judgement("DRIFT", u_unmet) if u_unmet else Judgement("PASS")
         if row.mode == "exact" and s.ttl is not None and u.ttl is not None:
@@ -609,13 +615,22 @@ class Result:
     warnings: list[str] = field(default_factory=list)
     witness: str = ""
 
+    @property
+    def last(self) -> Attempt:
+        """The last plain attempt, not a follow-up with CD=1."""
+        return [a for a in self.attempts if not a.phase][-1]
+
 
 # Asks both resolvers one question: (row, cd) -> (subject, reference).
 AskBoth = Callable[[Row, bool], tuple[Observation, Observation]]
 
 
 def examine(
-    row: Row, ask_both: AskBoth, known: dict | None = None, sleep: Callable[[float], None] = time.sleep
+    row: Row,
+    ask_both: AskBoth,
+    known: dict | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    retry: bool = True,
 ) -> Result:
     """Asks, judges, and retries what does not match, keeping every attempt."""
     attempts: list[Attempt] = []
@@ -631,7 +646,7 @@ def examine(
         if (found.served_bogus and row.bogus) or found.verdict in ("PASS", "DRIFT", "KNOWN", "STALE-KNOWN"):
             break
         # Dead names are expected among the advisory rows; do not wait long for them.
-        if found.verdict == "NETWORK" and not row.gate and len(attempts) == 2:
+        if not retry or (found.verdict == "NETWORK" and not row.gate and len(attempts) == 2):
             break
         if found.verdict in ("WRONG", "DISAGREE") and found.reasons != [ROTATION]:
             our_failure = our_failure or f"attempt {len(attempts)}: {'; '.join(found.reasons)}"
@@ -803,7 +818,7 @@ def markdown(name: str, status: int, why: list[str], results: list[Result]) -> s
     order = {"WRONG": 0, "DISAGREE": 1, "STALE-KNOWN": 2, "REFERENCE-ODD": 3, "SLOW": 4,
              "PASS-ON-RETRY": 5, "DRIFT": 6, "NETWORK": 7, "KNOWN": 8, "PASS": 9}  # fmt: skip
     for r in sorted(results, key=lambda r: (order[r.verdict], not r.row.gate)):
-        last = [a for a in r.attempts if not a.phase][-1]
+        last = r.last
         first = r.attempts[0]
         notes = "; ".join(r.reasons + [f"note: {w}" for w in r.warnings])
         cells = [
@@ -889,6 +904,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--known", type=Path, help="known-differences.yaml; none by default")
     parser.add_argument("--json", type=Path, help="write everything observed to this file")
     parser.add_argument("--summary", type=Path, help="append a Markdown table to this file")
+    parser.add_argument("--no-retries", action="store_true", help="judge the first attempt")
     parser.add_argument("--witness", action="store_true", help="ask dns.google about odd rows")
     args = parser.parse_args(argv)
     args.started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -919,7 +935,7 @@ def main(argv: list[str] | None = None) -> int:
             if len(tail) == GIVE_UP_AFTER and all(r.verdict == "NETWORK" for r in tail):
                 results.append(not_asked(row))
                 continue
-            result = examine(row, ask_both, known.get(row.id))
+            result = examine(row, ask_both, known.get(row.id), retry=not args.no_retries)
             odd = result.verdict not in ("PASS", "KNOWN")
             if odd and args.witness and result.verdict != "NETWORK":
                 result.witness = ask_witness(row)
@@ -927,7 +943,9 @@ def main(argv: list[str] | None = None) -> int:
             first = result.attempts[0]
             print(
                 f"{result.verdict:<14} {'gate' if row.gate else 'advisory':<8} {row.id:<24} "
-                f"{row.name} {row.type}  {first.subject.ms}/{first.reference.ms} ms",
+                f"{row.name} {row.type}  {first.subject.ms}/{first.reference.ms} ms  "
+                # The log must be enough to review names.yaml without the artifact.
+                f"| Unbound: {result.last.reference.brief()}",
                 flush=True,
             )
             time.sleep(PACING)

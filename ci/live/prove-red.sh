@@ -14,7 +14,7 @@ mkdir -p "$3"
 code=0
 # Without GITHUB_ACTIONS, because the errors it reports here are the wanted ones.
 env --unset=GITHUB_ACTIONS /usr/bin/python3 "$here/compare.py" \
-    --subject "$1" --reference "$2" --group bogus \
+    --subject "$1" --reference "$2" --group bogus --no-retries \
     --names "${NAMES:-$here/names.yaml}" \
     --label "Unbound without validation" --json "$3/prove-red.json" | sed 's/^/  | /' || code=$?
 

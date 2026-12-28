@@ -221,6 +221,12 @@ class BogusData(unittest.TestCase):
         found = judge(question, reply(question, a()), TIMEOUT)
         self.assertEqual((found.verdict, found.served_bogus), ("WRONG", True))
 
+    def test_an_empty_answer_needs_the_reference_to_confirm(self):
+        question = bogus_row()
+        empty = reply(question, authority=[SOA.format(1)])
+        self.assertEqual(judge(question, empty, TIMEOUT).verdict, "NETWORK")
+        self.assertEqual(judge(question, empty, servfail(question, ede=6)).verdict, "WRONG")
+
     def test_an_nxdomain_for_a_bogus_name_is_wrong_too(self):
         question = bogus_row()
         self.assertEqual(judge(question, nxdomain(question), servfail(question)).verdict, "WRONG")
@@ -288,6 +294,11 @@ class Retries(unittest.TestCase):
         self.assertEqual(result.verdict, "PASS-ON-RETRY")
         self.assertEqual([x.verdict for x in result.attempts], ["WRONG", "PASS"])
         self.assertEqual(script.slept, [5.0])
+
+    def test_retries_can_be_turned_off(self):
+        question = row()
+        script = Script((servfail(question), reply(question, a())))
+        self.assertEqual(examine(question, script, retry=False).verdict, "WRONG")
 
     def test_two_failures_wait_longer(self):
         question = row()
@@ -385,6 +396,15 @@ class SameAnswer(unittest.TestCase):
         self.assert_differs(question, reply(question, a()), with_cname, "one side only")
         empty = reply(question, authority=[SOA.format(1)])
         self.assert_differs(question, empty, with_cname, "0 records")
+
+    def test_shape_does_not_hide_an_unmet_expectation(self):
+        question = row(mode="shape", chain=("b.example.",))
+        s, u = (
+            reply(question, f"a.example. 300 IN CNAME {target}", a(name=target))
+            for target in ("c.example.", "b.example.")
+        )
+        self.assertEqual(judge(question, s, u).verdict, "WRONG")
+        self.assertEqual(judge(question, u, u).verdict, "PASS")
 
     def test_negative_answers_compare_the_soa_owner_but_not_the_serial(self):
         question = nxdomain_row()
