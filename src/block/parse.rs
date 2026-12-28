@@ -19,7 +19,7 @@ use super::{
 /// seconds on a small computer, so this only stops one that is made to be slow.
 const TIME_LIMIT: Duration = Duration::from_secs(30);
 
-/// After how many entries to look at the clock.
+/// After how many lines and names to look at the clock.
 const CLOCK_EVERY: u32 = 256;
 
 /// How the names of a source are to be matched.
@@ -82,27 +82,31 @@ pub fn parse(
     max_names: usize,
     keys: &RandomState,
 ) -> Result<Parsed, ParseError> {
-    parse_within(TIME_LIMIT, bytes, format, max_names, keys)
+    let started = Instant::now();
+    parse_by(|| started.elapsed(), bytes, format, max_names, keys)
 }
 
-fn parse_within(
-    limit: Duration,
+/// Reads a list by a clock that tells how much time has passed since the start.
+fn parse_by(
+    mut elapsed: impl FnMut() -> Duration,
     bytes: &[u8],
     format: Format,
     max_names: usize,
     keys: &RandomState,
 ) -> Result<Parsed, ParseError> {
-    let started = Instant::now();
-    let mut entries = 0_u32;
+    let mut ticks = 0_u32;
+    let mut tick = || {
+        ticks = ticks.wrapping_add(1);
+        if ticks.is_multiple_of(CLOCK_EVERY) && elapsed() > TIME_LIMIT {
+            return Err(ParseError::TooSlow(TIME_LIMIT));
+        }
+        Ok(())
+    };
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     let mut names = NameSetBuilder::default();
     let mut rejected = 0;
     let (mut hosts_lines, mut domain_lines) = (0_u64, 0_u64);
     let mut add = |text: &[u8]| {
-        entries = entries.wrapping_add(1);
-        if entries.is_multiple_of(CLOCK_EVERY) && started.elapsed() > limit {
-            return Err(ParseError::TooSlow(limit));
-        }
         match WireName::from_text(text) {
             // A single label is the name of a machine or a whole top-level domain.
             Ok(name) if name.labels() >= 2 => names.push(&name),
@@ -114,6 +118,7 @@ fn parse_within(
         Ok(true)
     };
     for line in bytes.split(|byte| *byte == b'\n') {
+        tick()?;
         match classify(line) {
             Line::Nothing => {}
             Line::Junk => rejected += 1,
@@ -132,6 +137,7 @@ fn parse_within(
             }
             Line::Hosts(texts) => {
                 for text in words(texts).filter(|text| !is_boilerplate(text)) {
+                    tick()?;
                     if add(text)? {
                         hosts_lines += 1;
                     } else {
@@ -344,16 +350,46 @@ mod tests {
         }
     }
 
+    /// By a clock that moves on by a second whenever somebody looks, so the speed of
+    /// the machine does not matter.
     #[test]
-    fn reading_a_list_takes_only_so_long() {
-        let text = "a.example\n".repeat(1000);
-        let keys = RandomState::new();
-        let read = |limit| parse_within(limit, text.as_bytes(), Format::Auto, 1000, &keys);
-        assert_eq!(
-            read(Duration::ZERO).err(),
-            Some(ParseError::TooSlow(Duration::ZERO))
-        );
-        assert!(read(TIME_LIMIT).is_ok());
+    fn reading_a_list_stops_at_the_time_limit() {
+        let read = |text: &str| {
+            let mut seconds = 0;
+            let elapsed = || {
+                seconds += 1;
+                Duration::from_secs(seconds)
+            };
+            let keys = RandomState::new();
+            let result = parse_by(elapsed, text.as_bytes(), Format::Auto, usize::MAX, &keys);
+            (result.err(), seconds)
+        };
+        let limit = TIME_LIMIT.as_secs();
+        let in_time = usize::try_from(limit).unwrap() * CLOCK_EVERY as usize;
+        let too_slow = Some(ParseError::TooSlow(TIME_LIMIT));
+        // Whatever is in it: names, words that are none, and lines that make no sense.
+        for line in [
+            "a.example\n",
+            "0.0.0.0 a.example\n",
+            "\u{4e00}.example\n",
+            "nonsense!\n",
+            "no sense\n",
+            "# nothing\n",
+        ] {
+            // Far more than there is time for. It stops at the first look too late.
+            assert_eq!(
+                read(&line.repeat(10 * in_time)),
+                (too_slow.clone(), limit + 1),
+                "{line}"
+            );
+        }
+        // All in one line.
+        let names = " a.example".repeat(10 * in_time);
+        let result = read(&format!("0.0.0.0{names}"));
+        assert_eq!(result, (too_slow, limit + 1));
+        // Just in time. What follows the last line break counts as a line.
+        let result = read(&"a.example\n".repeat(in_time));
+        assert_eq!(result, (None, limit));
     }
 
     #[test]
