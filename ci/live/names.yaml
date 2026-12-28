@@ -1,0 +1,666 @@
+# The names that the live comparison asks for. See compare.py for how rows are
+# judged.
+#
+#   id       Shown in reports. Rows with several names or types get a suffix, as in
+#            B06/no-ksk; known-differences.yaml uses the full form.
+#   names    Several names, completed with `under` unless they end in a dot.
+#   mode     exact    the same records
+#            overlap  at least one address in common, for rotating addresses
+#            chain    the same CNAME chain, then overlap
+#            shape    same response code, AD and kind of answer, for geo-steered names
+#   source   Why we believe the name exists and behaves as stated:
+#            S  seen in a current, dated source
+#            R  several public documents, undated
+#            M  from memory
+#   gate     Whether the row can fail the job. S rows gate. R and M rows are
+#            advisory until they have matched in three runs on different days; then
+#            set gate to true. The job summary lists the candidates.
+#   expect   rcode "agree" means that no fixed answer is known, so the two resolvers
+#            only have to agree. Without `ad` the AD flags only have to agree.
+#   query    do (default true) and ad (default false) bits of the query.
+#   cd       How to repeat a bogus row with CD=1. strict: the data must come back,
+#            and must not stay in the cache afterwards. loose: a difference from
+#            Unbound is a note.
+#   control  If this row fails, the group proves nothing and is INCONCLUSIVE.
+#
+# Left out on purpose: names that Unbound answers from built-in local zones
+# (invalid., test., onion., home.arpa., private reverse zones), and test domains
+# that others report as unreliable (fail01.dnssec.works, servfail.nl). The names
+# below test.dnssec-tools.org are gone: on 2026-12-28 all of them, good and bad,
+# were unsigned and empty, or timed out.
+
+groups:
+  positive:
+    rows:
+      - id: P01
+        name: "."
+        type: NS
+        mode: exact
+        source: S
+        gate: true
+        expect:
+          rcode: NOERROR
+          ad: true
+        covers: "the root"
+      - id: P02
+        name: "."
+        type: DNSKEY
+        mode: exact
+        source: S
+        gate: true
+        expect:
+          rcode: NOERROR
+          ad: true
+        covers: "trust anchor; a large signed answer"
+      - id: P03
+        name: "isc.org."
+        mode: overlap
+        source: S
+        gate: true
+        expect:
+          rcode: NOERROR
+          ad: true
+        covers: "signed gTLD"
+      - id: P04
+        name: "ietf.org."
+        mode: overlap
+        source: S
+        gate: true
+        expect:
+          rcode: NOERROR
+          ad: true
+        covers: "signed gTLD"
+      - id: P05
+        name: "nlnetlabs.nl."
+        type: DNSKEY
+        mode: exact
+        source: S
+        gate: true
+        expect:
+          rcode: NOERROR
+          ad: true
+        covers: "signed ccTLD"
+      - id: P06
+        name: "valid.extended-dns-errors.com."
+        mode: exact
+        source: S
+        gate: true
+        expect:
+          rcode: NOERROR
+          ad: true
+        covers: "control for the bogus group"
+      - id: P06-adflag
+        name: "valid.extended-dns-errors.com."
+        mode: exact
+        source: S
+        gate: true
+        query: {do: false, ad: true}
+        expect:
+          rcode: NOERROR
+          ad: true
+        covers: "AD=1 without DO: AD is set, no signatures"
+      - id: P06-plain
+        name: "valid.extended-dns-errors.com."
+        mode: exact
+        source: S
+        gate: true
+        query: {do: false, ad: false}
+        expect:
+          rcode: NOERROR
+          ad: false
+        covers: "neither AD nor DO: AD stays clear"
+      - id: P07
+        name: "unsigned.extended-dns-errors.com."
+        mode: exact
+        source: S
+        gate: true
+        expect:
+          rcode: NOERROR
+          ad: false
+        covers: "unsigned child of a signed zone"
+      - id: P07-adflag
+        name: "unsigned.extended-dns-errors.com."
+        mode: exact
+        source: S
+        gate: true
+        query: {do: false, ad: true}
+        expect:
+          rcode: NOERROR
+          ad: false
+        covers: "AD=1 on unsigned data"
+      - id: P07-plain
+        name: "unsigned.extended-dns-errors.com."
+        mode: exact
+        source: S
+        gate: true
+        query: {do: false, ad: false}
+        expect:
+          rcode: NOERROR
+          ad: false
+      - id: P08
+        name: "sigok.ippacket.stream."
+        mode: exact
+        source: R
+        gate: false
+        expect:
+          rcode: NOERROR
+          ad: true
+        covers: "Ubuntu's documented good name"
+      - id: P09
+        name: "example.com."
+        types: [A, AAAA]
+        mode: overlap
+        source: M
+        gate: false
+        expect:
+          rcode: NOERROR
+      - id: P10
+        name: "a.root-servers.net."
+        mode: exact
+        source: M
+        gate: false
+        expect:
+          rcode: NOERROR
+          data: ["198.41.0.4"]
+        covers: "a fixed address"
+      - id: P11
+        name: "one.one.one.one."
+        mode: exact
+        source: M
+        gate: false
+        expect:
+          rcode: NOERROR
+          data: ["1.1.1.1", "1.0.0.1"]
+        covers: "fixed addresses, deep name"
+      - id: P12
+        name: "dns.google."
+        mode: exact
+        source: M
+        gate: false
+        expect:
+          rcode: NOERROR
+          data: ["8.8.8.8", "8.8.4.4"]
+      - id: P12-v6
+        name: "dns.google."
+        type: AAAA
+        mode: exact
+        source: M
+        gate: false
+        expect:
+          rcode: NOERROR
+          data: ["2001:4860:4860::8888", "2001:4860:4860::8844"]
+      - id: P13
+        name: "www.iana.org."
+        mode: chain
+        source: M
+        gate: false
+        expect:
+          rcode: NOERROR
+        covers: "CNAME across zones"
+      # github.com returns one address at a time and caches keep it for a minute, so two
+      # correct resolvers can disagree on it for the whole test. Compare the chain only.
+      - id: P14
+        name: "www.github.com."
+        mode: shape
+        source: M
+        gate: false
+        expect:
+          rcode: NOERROR
+          chain: ["github.com."]
+        covers: "CNAME inside an unsigned zone"
+      - id: P15
+        name: "www.github.com."
+        type: CNAME
+        mode: exact
+        source: M
+        gate: false
+        expect:
+          rcode: NOERROR
+          data: ["github.com."]
+        covers: "a CNAME query is not followed"
+      - id: P16
+        name: "www.microsoft.com."
+        mode: shape
+        source: M
+        gate: false
+        expect:
+          rcode: NOERROR
+        covers: "long CDN chain, geo-steered"
+      - id: P17
+        name: "wWw.GiThUb.CoM."
+        mode: shape
+        source: M
+        gate: false
+        expect:
+          rcode: NOERROR
+          chain: ["github.com."]
+        covers: "the question's case is echoed"
+      - id: P18
+        name: "ietf.org."
+        type: MX
+        mode: exact
+        source: M
+        gate: false
+        expect:
+          rcode: NOERROR
+      - id: P19
+        name: "gmail.com."
+        type: MX
+        mode: exact
+        source: M
+        gate: false
+        expect:
+          rcode: NOERROR
+          count: 5
+      - id: P20
+        name: "google.com."
+        type: TXT
+        mode: exact
+        source: M
+        gate: false
+        expect:
+          rcode: NOERROR
+        covers: "large TXT, needs TCP upstream"
+      - id: P21
+        name: "_imaps._tcp.gmail.com."
+        type: SRV
+        mode: exact
+        source: M
+        gate: false
+        expect:
+          rcode: NOERROR
+          data_regex: "^\\d+ \\d+ 993 "
+      - id: P22
+        name: "8.8.8.8.in-addr.arpa."
+        type: PTR
+        mode: exact
+        source: M
+        gate: false
+        expect:
+          rcode: NOERROR
+          data: ["dns.google."]
+      - id: P23
+        name: "8.8.8.8.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.6.8.4.0.6.8.4.1.0.0.2.ip6.arpa."
+        type: PTR
+        mode: exact
+        source: M
+        gate: false
+        expect:
+          rcode: NOERROR
+          data: ["dns.google."]
+        covers: "34 labels: Hickory's default recursion limit is too low for it"
+      - id: P24
+        name: "domaintest.xn--q9jyb4c."
+        type: SOA
+        mode: shape
+        source: R
+        gate: false
+        expect:
+          rcode: NOERROR
+        covers: "IDN name under an IDN TLD"
+      - id: P25
+        name: "xn--p1ai."
+        type: NS
+        mode: exact
+        source: M
+        gate: false
+        expect:
+          rcode: NOERROR
+        covers: "IDN TLD"
+      - id: P26
+        name: "cloudflare.com."
+        type: HTTPS
+        mode: shape
+        source: M
+        gate: false
+        expect:
+          rcode: NOERROR
+        covers: "a newer record type"
+      # SIDN says its Workbench moved on 2026-12-11 and may change without warning, so
+      # its rows stay advisory although the source is current.
+      - id: P27
+        name: "bind9.powerdns.knot.delegations.wb.sidnlabs.nl."
+        type: SOA
+        mode: shape
+        source: S
+        gate: false
+        expect:
+          rcode: NOERROR
+        covers: "deep signed delegations across three server products"
+      - id: P28
+        name: "type16.types.wb.sidnlabs.nl."
+        type: TXT
+        mode: exact
+        source: S
+        gate: false
+        expect:
+          rcode: NOERROR
+      - id: P28-srv
+        name: "srv.types.wb.sidnlabs.nl."
+        type: SRV
+        mode: exact
+        source: M
+        gate: false
+        expect:
+          rcode: agree
+        covers: "the label is a guess"
+      - id: P28-caa
+        name: "caa.types.wb.sidnlabs.nl."
+        type: CAA
+        mode: exact
+        source: M
+        gate: false
+        expect:
+          rcode: agree
+        covers: "the label is a guess"
+      - id: P28-naptr
+        name: "naptr.types.wb.sidnlabs.nl."
+        type: NAPTR
+        mode: exact
+        source: M
+        gate: false
+        expect:
+          rcode: agree
+        covers: "the label is a guess"
+      - id: P29
+        name: "a.b.qnamemin-test.internet.nl."
+        type: TXT
+        mode: exact
+        source: R
+        gate: false
+        expect:
+          rcode: NOERROR
+          data_regex: "^\"HOORAY"
+        covers: "QNAME minimisation"
+      - id: P30
+        name: "192-0-2-1.sslip.io."
+        mode: exact
+        source: M
+        gate: false
+        expect:
+          rcode: NOERROR
+          data: ["192.0.2.1"]
+        covers: "synthesised answers"
+      - id: P31
+        name: "binnacle-qe.wildcards-nsec3.wb.sidnlabs.nl."
+        types: [A, TXT]
+        mode: exact
+        source: M
+        gate: false
+        expect:
+          rcode: agree
+        covers: "signed wildcard; the zone is real, the label is a guess"
+
+  negative-and-algorithms:
+    rows:
+      - id: N01
+        name: "no-such-tld-7f3a."
+        mode: exact
+        source: S
+        gate: true
+        expect:
+          rcode: NXDOMAIN
+          ad: true
+        covers: "NXDOMAIN from the root"
+      - id: N02
+        name: "binnacle-qe-nx.isc.org."
+        mode: exact
+        source: M
+        gate: false
+        expect:
+          rcode: NXDOMAIN
+          ad: true
+        covers: "signed zone"
+      # Seen on 2026-12-28: github.com answers NOERROR without records for names that do
+      # not exist, not NXDOMAIN.
+      - id: N03
+        name: "binnacle-qe-nx.github.com."
+        mode: exact
+        source: M
+        gate: false
+        expect:
+          rcode: NOERROR
+          ad: false
+          answer: none
+        covers: "unsigned zone without NXDOMAIN"
+      - id: N03-nx
+        name: "binnacle-qe-nx.google.com."
+        mode: exact
+        source: M
+        gate: false
+        expect:
+          rcode: NXDOMAIN
+          ad: false
+        covers: "NXDOMAIN, unsigned zone"
+      - id: N04
+        name: "foo.nsec3-iter-0.extended-dns-errors.com."
+        mode: exact
+        source: S
+        gate: true
+        expect:
+          rcode: NXDOMAIN
+          ad: true
+        covers: "NSEC3"
+      - id: N05
+        names: [foo.nsec3-iter-1, foo.nsec3-iter-50, foo.nsec3-iter-100]
+        under: extended-dns-errors.com.
+        mode: exact
+        source: S
+        gate: true
+        expect:
+          rcode: NXDOMAIN
+          ad: true
+        covers: "NSEC3 iterations"
+      - id: N06
+        name: "foo.nsec3-iter-150.extended-dns-errors.com."
+        mode: exact
+        source: S
+        gate: true
+        expect:
+          rcode: NXDOMAIN
+          ad: true
+        covers: "Unbound's limit; Hickory's default soft limit is 100"
+      - id: N07
+        names: [foo.nsec3-iter-200, foo.nsec3-iter-500]
+        under: extended-dns-errors.com.
+        mode: exact
+        source: S
+        gate: true
+        expect:
+          rcode: NXDOMAIN
+          ad: false
+        covers: "above the limit: insecure"
+      - id: N08
+        name: "foo.nsec3-iter-2500.extended-dns-errors.com."
+        mode: exact
+        source: S
+        gate: true
+        expect:
+          rcode: NXDOMAIN
+          ad: false
+        covers: "far above the limit"
+      - id: N09
+        name: "isc.org."
+        type: SSHFP
+        mode: exact
+        source: R
+        gate: false
+        expect:
+          rcode: NOERROR
+          ad: true
+          answer: none
+        covers: "NODATA, signed"
+      - id: N10
+        name: "github.com."
+        type: SSHFP
+        mode: exact
+        source: M
+        gate: false
+        expect:
+          rcode: NOERROR
+          ad: false
+          answer: none
+        covers: "NODATA, unsigned"
+      - id: N11
+        names: [rsasha256, rsasha512, ecdsap256sha256, ecdsap384sha384, ed25519]
+        under: extended-dns-errors.com.
+        mode: exact
+        source: S
+        gate: true
+        expect:
+          rcode: NOERROR
+          ad: true
+        covers: "algorithms"
+      - id: N12
+        name: "ed448.extended-dns-errors.com."
+        mode: exact
+        source: S
+        gate: true
+        expect:
+          rcode: NOERROR
+          ad: true
+        covers: "Hickory has no Ed448"
+      - id: N13
+        names: [rsasha1, rsasha1-nsec3-sha1, rsamd5, dsa, dsa-nsec3-sha1]
+        under: extended-dns-errors.com.
+        mode: exact
+        source: S
+        gate: true
+        expect:
+          rcode: agree
+        covers: "old algorithms"
+      - id: N14
+        names: [no-ds, ds-unassigned-digest-algo, ds-unassigned-key-algo, ds-reserved-key-algo]
+        under: extended-dns-errors.com.
+        mode: exact
+        source: S
+        gate: true
+        expect:
+          rcode: NOERROR
+          ad: false
+        covers: "an unusable DS set means insecure, not bogus"
+
+  bogus:
+    min_confirmed_bogus: 8
+    rows:
+      - id: B00
+        name: "valid.extended-dns-errors.com."
+        mode: exact
+        source: S
+        gate: true
+        control: true
+        expect:
+          rcode: NOERROR
+          ad: true
+        covers: "the test zone is up and good names still resolve"
+      - id: B01
+        name: "dnssec-failed.org."
+        mode: exact
+        source: S
+        gate: true
+        cd: strict
+        expect:
+          rcode: SERVFAIL
+      - id: B02
+        name: "brokendnssec.net."
+        mode: exact
+        source: S
+        gate: true
+        cd: loose
+        expect:
+          rcode: SERVFAIL
+      - id: B03
+        name: "sigfail.ippacket.stream."
+        mode: exact
+        source: R
+        gate: false
+        cd: loose
+        expect:
+          rcode: SERVFAIL
+        covers: "Ubuntu's documented bad name"
+      - id: B04
+        name: "bogus.nlnetlabs.nl."
+        mode: exact
+        source: R
+        gate: false
+        cd: loose
+        expect:
+          rcode: SERVFAIL
+      - id: B05
+        names: [ds-bad-tag, ds-bogus-digest-value]
+        under: extended-dns-errors.com.
+        mode: exact
+        source: S
+        gate: true
+        cd: strict
+        expect:
+          rcode: SERVFAIL
+      - id: B06
+        names: [no-zsk, no-ksk, no-dnskey, bad-zsk, bad-ksk, no-dnskey-rrsig, bad-dnskey-rrsig]
+        under: extended-dns-errors.com.
+        mode: exact
+        source: S
+        gate: true
+        cd: loose
+        expect:
+          rcode: SERVFAIL
+      - id: B07
+        names: [no-rrsig-all, no-rrsig-a]
+        under: extended-dns-errors.com.
+        mode: exact
+        source: S
+        gate: true
+        cd: strict
+        expect:
+          rcode: SERVFAIL
+      - id: B08
+        names: [rrsig-exp-all, rrsig-exp-a, rrsig-exp-before-all, rrsig-exp-before-a]
+        under: extended-dns-errors.com.
+        mode: exact
+        source: S
+        gate: true
+        cd: strict
+        expect:
+          rcode: SERVFAIL
+      - id: B09
+        names: [rrsig-not-yet-all, rrsig-not-yet-a]
+        under: extended-dns-errors.com.
+        mode: exact
+        source: S
+        gate: true
+        expect:
+          rcode: agree
+        covers: "the outcome depends on the date"
+      - id: B10
+        names: [foo.no-nsec3, foo.no-nsec3-rrsig, foo.bad-nsec3-hash, foo.bad-nsec3-rrsig, foo.no-nsec3param-nsec3]
+        under: extended-dns-errors.com.
+        mode: exact
+        source: S
+        gate: true
+        cd: loose
+        expect:
+          rcode: SERVFAIL
+      - id: B11
+        names: [foo.no-nsec3param, foo.bad-nsec3-next, foo.bad-nsec3param-salt, ds-bad-key-algo]
+        under: extended-dns-errors.com.
+        mode: exact
+        source: S
+        gate: true
+        expect:
+          rcode: agree
+      - id: B12
+        name: "rhybar.cz."
+        mode: exact
+        source: R
+        gate: false
+        cd: loose
+        expect:
+          rcode: SERVFAIL
+      - id: B13
+        name: "sigfail.verteiltesysteme.net."
+        mode: exact
+        source: R
+        gate: false
+        cd: loose
+        expect:
+          rcode: SERVFAIL

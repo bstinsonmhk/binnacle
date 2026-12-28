@@ -30,9 +30,26 @@ Environment variables cover listener addresses and logging only. Everything else
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo deny check
 ```
 
-`cargo test` needs no network. The tests in `tests/live/` query the real internet, and do nothing unless `BINNACLE_LIVE_TESTS=1` is set.
+`cargo test` needs no network. Everything that needs the real internet or a container runtime runs in GitHub Actions:
+
+| Workflow | What it does | When |
+| --- | --- | --- |
+| `ci.yml` | Lints, tests, builds the image for amd64 and arm64, and checks the answers of the running container with `dig` | every push |
+| `supply-chain.yml` | `cargo deny`: advisories, licences, banned crates, sources | every push and daily |
+| `live.yml` | Compares Binnacle with a validating Unbound on real names | changes to the code, and daily |
+| `runner-dns.yml` | Measures whether a hosted runner can resolve names iteratively | by hand |
+
+The live comparison ends green, RED (a wrong answer) or INCONCLUSIVE (the network stopped it from judging, which also fails the job). `ci/resolver-ready` says whether recursion has been merged; while it is `false`, `ci.yml` only checks that every query fails cleanly and `live.yml` reports NOT JUDGED.
+
+The comparison also runs at home, against any two resolvers. It needs Python with `dnspython` and `PyYAML`:
+
+```sh
+ci/live/compare.py --subject 127.0.0.1:5300 --reference 127.0.0.1:5301 --group bogus
+python3 -m unittest discover -s ci/live/tests   # its own tests, no network
+```
 
 ## Decisions
 

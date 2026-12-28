@@ -3,8 +3,9 @@
 //! Two sources, kept apart on purpose:
 //!
 //! - **Environment variables** hold listener addresses and nothing else.
-//! - **Command-line flags** hold the recursion overrides in
-//!   [`RecursionConfig`]. They exist so that tests can run against fake root
+//! - **Command-line flags** hold the client access list, which belongs to an
+//!   instance as its listen addresses do, and the recursion overrides in
+//!   [`RecursionConfig`]. The overrides exist so that tests can run against fake root
 //!   servers on loopback. Some of them weaken security, so they are flags rather
 //!   than environment variables: a flag is visible in the process list and the
 //!   pod spec, and cannot be inherited from a parent environment by accident.
@@ -13,13 +14,14 @@
 //! the YAML seed file in milestone 4 and does not belong here.
 
 use std::{
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    num::NonZeroUsize,
     path::PathBuf,
 };
 
 use ipnet::IpNet;
 
-use crate::PROJECT_NAME;
+use crate::{PROJECT_NAME, server::DEFAULT_ALLOWED};
 
 /// Usage text for `--help`.
 pub const USAGE: &str = "\
@@ -28,8 +30,18 @@ Usage: binnacle-dns [OPTIONS]
 Environment:
   BINNACLE_DNS_LISTEN    Comma-separated ip:port list for DNS over UDP and TCP
                          [default: 0.0.0.0:53]
-  BINNACLE_HTTP_LISTEN   ip:port for /metrics [default: 0.0.0.0:8080]
-  RUST_LOG               Log filter, for example info,binnacle_dns=debug
+  BINNACLE_HTTP_LISTEN   ip:port for /metrics, /livez and /readyz
+                         [default: 0.0.0.0:8080]
+  RUST_LOG               Log filter, for example info,binnacle_dns=debug. Libraries
+                         that log query names are silent unless named, for
+                         example with hickory_resolver=warn.
+
+Options:
+  --allow-client NET     Answer clients in this network and refuse everybody not
+                         named (repeatable). [default: loopback, private, shared
+                         (100.64.0.0/10) and link-local networks]. Devices with
+                         global IPv6 addresses need this; name your private
+                         networks too, because the default no longer applies.
 
 Options, for testing against private DNS servers:
   --root-hints FILE           Zone file of root server addresses to start from
@@ -37,6 +49,8 @@ Options, for testing against private DNS servers:
   --upstream-port PORT        Port to use for every authoritative server [default: 53]
   --allow-nameserver-net NET  Allow name servers in this normally refused network,
                               such as 127.0.0.0/8 (repeatable)
+  The last two need both of the first two, so that they cannot weaken recursion
+  on the real internet.
 
   -h, --help                  Print this help
   -V, --version               Print the version
@@ -47,8 +61,14 @@ Options, for testing against private DNS servers:
 pub struct Config {
     /// Addresses that serve DNS, each on UDP and TCP. Never empty.
     pub dns_listen: Vec<SocketAddr>,
-    /// Address of the HTTP listener that serves `/metrics`.
+    /// Address of the HTTP listener that serves metrics and health.
     pub http_listen: SocketAddr,
+    /// Networks whose DNS queries are answered. Never empty.
+    pub allow_clients: Vec<IpNet>,
+    /// Size of the async runtime. `None` means a choice based on the machine.
+    /// Set by `--worker-threads`, which is for benchmarks and therefore not in
+    /// the usage text.
+    pub worker_threads: Option<NonZeroUsize>,
     /// Overrides for recursive resolution.
     pub recursion: RecursionConfig,
 }
@@ -100,12 +120,35 @@ pub enum ConfigError {
     /// A flag we do not know.
     #[error("unknown argument {0:?}")]
     UnknownArgument(String),
+    /// A flag that would weaken recursion on the real internet.
+    #[error("{0} is for testing and needs both --root-hints and --trust-anchor")]
+    NeedsPrivateRoot(&'static str),
 }
 
 impl RecursionConfig {
     /// Whether any override is active, which deserves a warning at startup.
     pub fn is_overridden(&self) -> bool {
         *self != Self::default()
+    }
+
+    /// Refuses combinations that are only safe against a private DNS tree.
+    ///
+    /// Allowing name servers on private addresses, or on another port, lets any
+    /// zone on the internet aim our queries at the local network. Both are
+    /// harmless once recursion starts from somebody's own root servers and trusts
+    /// only their keys, so both of those are required. Replacing the root hints or
+    /// the trust anchor alone is allowed: validation still protects the answers.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.root_hints.is_some() && self.trust_anchor.is_some() {
+            return Ok(());
+        }
+        if self.upstream_port.is_some() {
+            return Err(ConfigError::NeedsPrivateRoot("--upstream-port"));
+        }
+        if !self.allow_nameserver_nets.is_empty() {
+            return Err(ConfigError::NeedsPrivateRoot("--allow-nameserver-net"));
+        }
+        Ok(())
     }
 }
 
@@ -116,6 +159,8 @@ pub fn load(
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Invocation, ConfigError> {
     let mut recursion = RecursionConfig::default();
+    let mut allow_clients = Vec::new();
+    let mut worker_threads = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         // Accept both `--flag value` and `--flag=value`.
@@ -133,6 +178,14 @@ pub fn load(
         match flag.as_str() {
             "-h" | "--help" => return Ok(Invocation::Help),
             "-V" | "--version" => return Ok(Invocation::Version),
+            "--allow-client" => {
+                let value = value()?;
+                allow_clients.push(parse_client_net(&flag, &value)?);
+            }
+            "--worker-threads" => {
+                let value = value()?;
+                worker_threads = Some(parse(&flag, &value)?);
+            }
             "--root-hints" => recursion.root_hints = Some(value()?.into()),
             "--trust-anchor" => recursion.trust_anchor = Some(value()?.into()),
             "--upstream-port" => {
@@ -150,6 +203,7 @@ pub fn load(
             _ => return Err(ConfigError::UnknownArgument(flag)),
         }
     }
+    recursion.validate()?;
 
     let dns_var = env_name("DNS_LISTEN");
     let dns_listen = match env(&dns_var) {
@@ -165,11 +219,32 @@ pub fn load(
         None => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 8080)),
     };
 
+    if allow_clients.is_empty() {
+        for network in DEFAULT_ALLOWED {
+            allow_clients.push(parse("--allow-client", network)?);
+        }
+    }
+
     Ok(Invocation::Run(Config {
         dns_listen,
         http_listen,
+        allow_clients,
+        worker_threads,
         recursion,
     }))
+}
+
+/// Reads a network, or a single address as the network that holds just that.
+fn parse_client_net(flag: &str, value: &str) -> Result<IpNet, ConfigError> {
+    let network = match value.parse::<IpAddr>() {
+        Ok(address) => IpNet::from(address),
+        Err(_) => parse(flag, value)?,
+    };
+    // Clients with such an address are treated as IPv4, so this could never match.
+    if matches!(network.addr(), IpAddr::V6(address) if address.to_ipv4_mapped().is_some()) {
+        return Err(invalid(flag, value, "write it as an IPv4 network"));
+    }
+    Ok(network)
 }
 
 /// The full name of one of our environment variables.
@@ -220,6 +295,29 @@ mod tests {
         assert_eq!(config.dns_listen, ["0.0.0.0:53".parse().unwrap()]);
         assert_eq!(config.http_listen, "0.0.0.0:8080".parse().unwrap());
         assert!(!config.recursion.is_overridden());
+        assert_eq!(config.allow_clients.len(), DEFAULT_ALLOWED.len());
+        assert_eq!(config.worker_threads, None);
+    }
+
+    #[test]
+    fn allowed_clients_replace_the_default() {
+        let config = config(
+            &["--allow-client", "2001:db8::/56", "--allow-client=10.0.0.9"],
+            &[],
+        );
+        assert_eq!(
+            config.allow_clients,
+            [
+                "2001:db8::/56".parse().unwrap(),
+                "10.0.0.9/32".parse().unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn the_number_of_threads_can_be_set() {
+        let config = config(&["--worker-threads", "2"], &[]);
+        assert_eq!(config.worker_threads, NonZeroUsize::new(2));
     }
 
     #[test]
@@ -264,6 +362,33 @@ mod tests {
     }
 
     #[test]
+    fn loosened_recursion_needs_a_private_root_and_anchor() {
+        const PORT: &str = "--upstream-port=5300";
+        const NET: &str = "--allow-nameserver-net=127.0.0.0/8";
+        const HINTS: &str = "--root-hints=/hints";
+        const ANCHOR: &str = "--trust-anchor=/anchor";
+        for (args, refused) in [
+            (&[PORT][..], "--upstream-port"),
+            (&[NET], "--allow-nameserver-net"),
+            (&[PORT, HINTS], "--upstream-port"),
+            (&[NET, HINTS], "--allow-nameserver-net"),
+            (&[PORT, ANCHOR], "--upstream-port"),
+            (&[NET, ANCHOR], "--allow-nameserver-net"),
+        ] {
+            let error = load_with(args, &[]).unwrap_err();
+            assert_eq!(error, ConfigError::NeedsPrivateRoot(refused), "{args:?}");
+        }
+        for args in [
+            &[HINTS][..],
+            &[ANCHOR],
+            &[HINTS, ANCHOR],
+            &[HINTS, ANCHOR, PORT, NET],
+        ] {
+            assert!(load_with(args, &[]).is_ok(), "{args:?}");
+        }
+    }
+
+    #[test]
     fn bad_values_name_their_source() {
         for (args, env, source) in [
             (&[][..], &[("BINNACLE_DNS_LISTEN", "")][..], "DNS_LISTEN"),
@@ -272,6 +397,15 @@ mod tests {
             (&["--root-hints"], &[], "--root-hints"),
             (&["--root-hints="], &[], "--root-hints"),
             (&["--nonsense"], &[], "--nonsense"),
+            (&["--allow-client", ""], &[], "--allow-client"),
+            (&["--allow-client", "lan"], &[], "--allow-client"),
+            (&["--allow-client", "10.0.0.0/33"], &[], "--allow-client"),
+            (
+                &["--allow-client", "::ffff:10.0.0.0/104"],
+                &[],
+                "--allow-client",
+            ),
+            (&["--worker-threads", "0"], &[], "--worker-threads"),
         ] {
             let error = load_with(args, env).unwrap_err().to_string();
             assert!(error.contains(source), "{error}");

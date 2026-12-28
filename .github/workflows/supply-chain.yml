@@ -1,0 +1,31 @@
+# Known vulnerabilities, licences, banned crates and sources. Daily, because new
+# advisories appear without a push: Hickory alone has more than 20 from 2026.
+name: Supply chain
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  # Runs on the default branch only.
+  schedule:
+    - cron: "43 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cargo-deny:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ci/install-tool.sh cargo-deny
+      - run: cargo-deny --locked check

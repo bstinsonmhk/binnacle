@@ -1,7 +1,7 @@
 //! Names exempt from blocking. Arrives in milestone 2.
 //!
 //! An allowed name still has to be resolved, so this stage never replies. It
-//! sets [`QueryContext::allowed`] instead.
+//! sets [`QueryContext::policy`] instead.
 
 use super::{Filter, QueryContext};
 use crate::dns::Reply;

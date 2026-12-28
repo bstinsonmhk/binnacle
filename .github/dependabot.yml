@@ -1,0 +1,32 @@
+# Everything is pinned, so nothing updates unless something proposes it.
+version: 2
+updates:
+  # rebase-strategy: every push to the default branch would rebase every open pull
+  # request and run all checks on it again. Comment "@dependabot rebase" on one
+  # before merging it.
+  - package-ecosystem: cargo
+    directory: /
+    rebase-strategy: disabled
+    schedule:
+      interval: weekly
+    groups:
+      # Hickory's crates share a version and are pinned exactly.
+      hickory:
+        patterns: ["hickory-*"]
+      other:
+        patterns: ["*"]
+        exclude-patterns: ["hickory-*"]
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directory: /
+    rebase-strategy: disabled
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: docker
+    directory: /
+    rebase-strategy: disabled
+    schedule:
+      interval: weekly

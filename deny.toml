@@ -1,0 +1,41 @@
+# Rules for `cargo deny check`, run on every push and once a day.
+
+[graph]
+# What the image is built for. Crates for other platforms are not shipped.
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+all-features = true
+
+[advisories]
+# Vulnerabilities always fail. An unmaintained crate fails if we chose it
+# ourselves; for one deep in the tree there is rarely anything to do.
+unmaintained = "workspace"
+yanked = "deny"
+ignore = []
+
+[licenses]
+# All of these allow distribution inside an MIT-licensed program. Add one only
+# after reading it; copyleft licences do not belong here.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = [
+    { crate = "aws-lc-rs", reason = "ring is the only cryptography library; see the README" },
+    { crate = "aws-lc-sys", reason = "ring is the only cryptography library; see the README" },
+    { crate = "openssl-sys", reason = "ring is the only cryptography library; see the README" },
+    { crate = "hickory-proto:<0.26.4", reason = "DNSSEC validation bypasses were fixed up to 0.26.2" },
+    { crate = "hickory-net:<0.26.4", reason = "DNSSEC validation bypasses were fixed up to 0.26.2" },
+    { crate = "hickory-resolver:<0.26.4", reason = "DNSSEC validation bypasses were fixed up to 0.26.2" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

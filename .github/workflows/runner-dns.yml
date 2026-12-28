@@ -1,0 +1,58 @@
+# How many DNS queries can a GitHub-hosted runner send before it is cut off, and
+# what does the limit count? The live comparison in live.yml has to stay below it.
+# ci/live/runner_dns_spike.py explains the four modes.
+#
+# In each job's log, search for "SPIKE ANSWER". Green means that the measurement
+# worked, not that there is no limit.
+name: Runner DNS spike
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  spike:
+    name: Spike (${{ matrix.mode }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [new-flows, reused-flows, fast, iterative]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ci/live/install-packages.sh publicsuffix
+      - name: Describe the runner
+        run: |
+          # The cloud differs from job to job, and the limit may too.
+          sudo dmidecode --string system-manufacturer || true
+          ip -brief address
+          sysctl net.netfilter.nf_conntrack_max net.ipv4.ip_local_port_range || true
+      - name: Start Unbound
+        run: ci/live/unbound-up.sh validating 5301 out/unbound.log
+      - name: Count DNS traffic
+        run: ci/live/dns-traffic.sh start
+      - name: Measure
+        env:
+          MODE: ${{ matrix.mode }}
+        run: /usr/bin/python3 -u ci/live/runner_dns_spike.py --mode "$MODE" --unbound 127.0.0.1:5301 >out/spike.log
+      - name: Result
+        if: always()
+        run: |
+          cat out/spike.log
+          { echo '```'; grep '^SPIKE' out/spike.log; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+      - name: State of the machine
+        if: always()
+        run: |
+          ci/live/dns-traffic.sh count
+          sysctl net.netfilter.nf_conntrack_count || true
+          nstat -az UdpOutDatagrams UdpSndbufErrors UdpNoPorts || true
+          sudo dmesg | grep -iE 'conntrack|table full|drop' | tail -5 || true

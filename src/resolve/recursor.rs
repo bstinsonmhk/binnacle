@@ -1,0 +1,227 @@
+//! The [`Resolver`] that recurses from the root servers, built on Hickory.
+
+use std::{panic::AssertUnwindSafe, sync::Arc, time::Instant};
+
+use async_trait::async_trait;
+use futures_util::FutureExt;
+use hickory_proto::{
+    op::{Message, Query},
+    rr::{DNSClass, Name, RecordType},
+};
+use hickory_resolver::{
+    ConnectionProvider, TtlConfig,
+    recursor::{
+        DnssecConfig, DnssecPolicy, QNameMinimization, Recursor, RecursorError, RecursorOptions,
+    },
+};
+use ipnet::IpNet;
+
+use super::{
+    BuildError, ResolveError, ResolveRequest, Resolver, UpstreamPort, chase,
+    guard::{Guard, Usage},
+    roots,
+};
+use crate::{
+    config::RecursionConfig,
+    dns::{DnssecStatus, Reply},
+};
+
+/// Entries in each of Hickory's two response caches. They count entries, not
+/// bytes, and default to a million.
+const RESPONSE_CACHE_ENTRIES: u64 = 4_096;
+
+/// Entries in the cache of validated record sets.
+const VALIDATION_CACHE_ENTRIES: usize = 8_192;
+
+/// Zones whose name servers are remembered, and name servers whose response times
+/// are.
+const NAME_SERVER_CACHE_ENTRIES: usize = 1_024;
+
+/// Hickory spends one step per label when it looks for a zone's name servers. Its
+/// default of 24 is too few for the 34 labels of an IPv6 reverse name.
+const NAME_SERVER_DEPTH: u8 = 48;
+
+/// Hickory also spends three steps per CNAME. Its default of 24 stops it at eight
+/// aliases, before `chase` could take over. The query budget is the real limit.
+const ALIAS_DEPTH: u8 = 48;
+
+/// Seconds that Hickory keeps records that only answer questions. Our own cache
+/// holds the answers. A second copy costs memory, and would keep a broken record
+/// after its zone was fixed.
+const LEAF_TTL: u32 = 30;
+
+/// NSEC3 iterations up to which a denial can be secure. Above, it is insecure.
+///
+/// RFC 9276 lets resolvers pick the limits. This is Unbound's, so that both give
+/// the same answers for zones that still use many iterations.
+pub(super) const NSEC3_SOFT_ITERATIONS: u16 = 150;
+
+/// NSEC3 iterations above which a denial is bogus. Unbound has no such limit; 500
+/// is Hickory's default, and what RFC 5155 allowed for 2048-bit keys.
+const NSEC3_HARD_ITERATIONS: u16 = 500;
+
+/// Networks that Hickory does not refuse to query by default but that are no more
+/// a place for public name servers than the ones it does refuse.
+const ALSO_DENIED: [&str; 5] = [
+    "224.0.0.0/4",   // multicast
+    "198.18.0.0/15", // benchmarking
+    "64:ff9b::/96",  // NAT64, which can embed a private IPv4 address
+    "2002::/16",     // 6to4, likewise
+    "fe80::/10",     // link-local; Hickory covers only a /64 of it
+];
+
+/// Recursion with DNSSEC validation, starting at the root servers.
+pub(super) struct HickoryResolver<P: ConnectionProvider = UpstreamPort> {
+    recursor: Recursor<Guard<P>>,
+}
+
+impl HickoryResolver {
+    pub(super) fn new(config: &RecursionConfig) -> Result<Self, BuildError> {
+        Self::with_leaf_ttl(config, LEAF_TTL)
+    }
+
+    /// Tests shorten the leaf TTL so as not to wait for it.
+    pub(super) fn with_leaf_ttl(
+        config: &RecursionConfig,
+        leaf_ttl: u32,
+    ) -> Result<Self, BuildError> {
+        let servers = roots::root_servers(config.root_hints.as_deref())?;
+        let mut dnssec = DnssecConfig::default();
+        let anchors = roots::trust_anchors(config.trust_anchor.as_deref())?;
+        dnssec.trust_anchor = Some(Arc::new(anchors));
+        dnssec.nsec3_soft_iteration_limit = Some(NSEC3_SOFT_ITERATIONS);
+        dnssec.nsec3_hard_iteration_limit = Some(NSEC3_HARD_ITERATIONS);
+        dnssec.validation_cache_size = Some(VALIDATION_CACHE_ENTRIES);
+
+        let recursor = Recursor::new(
+            &servers,
+            DnssecPolicy::ValidateWithStaticKey(dnssec),
+            None,
+            options(config, leaf_ttl)?,
+            Guard::new(UpstreamPort::new(config.upstream_port)),
+        )
+        .map_err(|error| BuildError(error.to_string()))?;
+        if !recursor.is_validating() {
+            return Err(BuildError("DNSSEC validation is not active".to_owned()));
+        }
+        Ok(Self { recursor })
+    }
+}
+
+fn options(config: &RecursionConfig, leaf_ttl: u32) -> Result<RecursorOptions, BuildError> {
+    let mut options = RecursorOptions {
+        ns_cache_size: NAME_SERVER_CACHE_ENTRIES,
+        response_cache_size: RESPONSE_CACHE_ENTRIES,
+        ns_recursion_limit: NAME_SERVER_DEPTH,
+        recursion_limit: ALIAS_DEPTH,
+        allow_server: config.allow_nameserver_nets.clone(),
+        cache_policy: cache_policy(leaf_ttl)?,
+        // Makes answers harder to spoof. A server that does not return the
+        // question as sent is asked again over TCP.
+        case_randomization: true,
+        // Some servers wrongly say NXDOMAIN for a name that has names below it.
+        // `Strict` would believe them, and lose every name below. `Relaxed` asks
+        // on, as Unbound and BIND do by default, and leaves the verdict to
+        // validation.
+        qname_minimization: QNameMinimization::Relaxed,
+        ..RecursorOptions::default()
+    };
+    for network in ALSO_DENIED {
+        let network: IpNet = network
+            .parse()
+            .map_err(|error| BuildError(format!("{network}: {error}")))?;
+        options.deny_server.push(network);
+    }
+    Ok(options)
+}
+
+/// How long Hickory may cache what.
+///
+/// Records that describe the DNS tree are kept, since every resolution needs
+/// them. Everything else expires quickly.
+///
+/// The `RRSIG` entry governs something else as well: how long Hickory remembers
+/// that a record set validated (positive) or did not (negative). A failure can be
+/// the fault of a server that was slow for a moment, and it is remembered for
+/// everybody who needs the same key, so it is kept only briefly.
+///
+/// This goes through JSON because `TtlBounds` has no public constructor.
+fn cache_policy(leaf_ttl: u32) -> Result<TtlConfig, BuildError> {
+    let limits = |positive: u32, negative: u32| serde_json::json!({ "positive_max_ttl": positive, "negative_max_ttl": negative });
+    serde_json::from_value(serde_json::json!({
+        "default": limits(leaf_ttl, leaf_ttl),
+        "NS": limits(86_400, 900),
+        "DS": limits(3_600, 900),
+        "DNSKEY": limits(3_600, 900),
+        "RRSIG": limits(3_600, 5),
+    }))
+    .map_err(|error| BuildError(format!("cache limits: {error}")))
+}
+
+impl<P: ConnectionProvider> HickoryResolver<P> {
+    /// Asks Hickory one question. All upstream traffic comes from here.
+    pub(super) async fn ask(
+        &self,
+        name: Name,
+        record_type: RecordType,
+        usage: &Arc<Usage>,
+    ) -> Result<Message, RecursorError> {
+        let query = Query::query(name, record_type);
+        // DNSSEC records are always asked for; the server removes them for
+        // clients that did not.
+        let resolution = self.recursor.resolve(query, Instant::now(), true);
+        // Hickory has had panics that a packet could trigger. The caller may be
+        // resolving for several clients at once, so do not take it down.
+        usage
+            .track(AssertUnwindSafe(resolution).catch_unwind())
+            .await
+            .unwrap_or(Err(RecursorError::Message("the recursor panicked")))
+            .inspect_err(|error| tracing::debug!(%error, "recursion ended without records"))
+    }
+}
+
+#[async_trait]
+impl<P: ConnectionProvider> Resolver for HickoryResolver<P> {
+    async fn resolve(&self, request: &ResolveRequest) -> Result<Reply, ResolveError> {
+        let question = &request.question;
+        if question.class != DNSClass::IN || !is_data_type(question.record_type) {
+            return Err(ResolveError::Internal(
+                "not a question for recursion".into(),
+            ));
+        }
+        let mut name = Name::from(&question.name);
+        name.set_fqdn(true);
+
+        let usage = Arc::new(Usage::default());
+        let ask = |name, kind| self.ask(name, kind, &usage);
+        let mut reply = chase::resolve(name.clone(), question.record_type, &usage, ask).await;
+        let failed = !matches!(&reply, Ok(reply) if reply.dnssec != DnssecStatus::Bogus);
+        if failed && usage.insist() {
+            // It may have failed only because every server was passed over.
+            reply = chase::resolve(name, question.record_type, &usage, ask).await;
+        }
+        tracing::debug!(
+            name = %question.name,
+            record_type = %question.record_type,
+            upstream_queries = usage.queries(),
+            status = ?reply.as_ref().map(|reply| (reply.response_code, reply.dnssec)),
+            "recursion finished"
+        );
+        reply
+    }
+}
+
+/// Whether a type can name records in a zone, as opposed to a protocol feature
+/// such as a zone transfer. ANY is neither: there is no single record set whose
+/// proof would settle it.
+fn is_data_type(record_type: RecordType) -> bool {
+    !matches!(
+        record_type,
+        RecordType::ANY
+            | RecordType::AXFR
+            | RecordType::IXFR
+            | RecordType::OPT
+            | RecordType::TSIG
+            | RecordType::ZERO
+    )
+}

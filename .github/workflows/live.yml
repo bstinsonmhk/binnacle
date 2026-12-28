@@ -1,0 +1,230 @@
+# Judges milestone 1: Binnacle in its container against Unbound, on real names.
+#
+# Kept apart from ci.yml so that the weather on the internet never blocks an
+# unrelated change. A job ends in one of three ways, and says which at the top of
+# the run: green, RED (a wrong answer), or INCONCLUSIVE (a failure too, but the
+# network's). See ci/live/compare.py for the verdicts.
+name: Live DNS
+
+on:
+  workflow_dispatch:
+  # Runs on the default branch only.
+  schedule:
+    - cron: "17 4 * * *"
+  push:
+    branches: [main, claude/eloquent-goodall-l1un1i]
+    paths:
+      - .github/workflows/live.yml
+      - ci/**
+      - src/**
+      - Cargo.toml
+      - Cargo.lock
+      - Dockerfile
+
+permissions:
+  contents: read
+
+# Sign-off needs several runs on one commit, so only a push replaces a push.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'push' && 'push' || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  DOCKER_BUILD_SUMMARY: "false"
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
+
+jobs:
+  # Needs no Binnacle, so it also runs before there is a resolver.
+  comparator:
+    name: Can the comparison be trusted?
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      code: ${{ steps.twin.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ci/live/install-packages.sh tcpdump
+      - name: Preflight
+        run: ci/live/preflight.sh
+      - name: Count DNS traffic
+        run: ci/live/dns-traffic.sh start
+      - name: Capture DNS traffic
+        run: |
+          mkdir -p out
+          sudo tcpdump -Z root -i any -U -w out/port53.pcap 'port 53' >/dev/null 2>&1 </dev/null &
+      - name: Start two Unbounds, one without validation
+        run: |
+          ci/live/unbound-up.sh validating 5301 out/reference.log
+          ci/live/unbound-up.sh not-validating 5303 out/not-validating.log
+      - name: It goes red for a resolver that does not validate
+        run: ci/live/prove-red.sh 127.0.0.1:5303 127.0.0.1:5301 out
+      # Also shows whether names.yaml still describes the internet. Two fresh
+      # Unbounds, because the one above has already met these names: Unbound often
+      # takes over 10 seconds to refuse some of them, and a head start of one side
+      # makes the other look wrong.
+      - name: It goes green for a second Unbound
+        id: twin
+        shell: bash
+        run: |
+          ci/live/unbound-up.sh validating 5302 out/twin.log
+          ci/live/unbound-up.sh validating 5304 out/twin-reference.log
+          worst=0
+          for group in bogus positive negative-and-algorithms; do
+            code=0
+            /usr/bin/python3 -u ci/live/compare.py --self-check --label "a second Unbound" \
+              --subject 127.0.0.1:5302 --reference 127.0.0.1:5304 --group "$group" \
+              --json "out/twin-$group.json" --summary "$GITHUB_STEP_SUMMARY" || code=$?
+            # Any other failure outranks "inconclusive".
+            case "$worst/$code" in
+              0/* | 75/[1-9]) worst=$code ;;
+            esac
+          done
+          echo "code=$worst" >>"$GITHUB_OUTPUT"
+          exit "$worst"
+      - name: Was the network still there at the end?
+        if: always()
+        run: |
+          ci/live/dns-traffic.sh report
+          ci/live/unanswered.sh out/port53.pcap || true
+          ci/live/preflight.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: comparator
+          path: out/
+
+  # Built once, so that every group judges the same image.
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      ready: ${{ steps.switch.outputs.ready }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read ci/resolver-ready
+        id: switch
+        shell: bash
+        run: |
+          . ci/lib.sh
+          ready=$(resolver_ready)
+          echo "ready=$ready" | tee -a "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.switch.outputs.ready == 'true'
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        if: steps.switch.outputs.ready == 'true'
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: binnacle-dns:ci
+          build-args: REVISION=${{ github.sha }}
+          cache-from: type=gha
+      - name: Save the image
+        if: steps.switch.outputs.ready == 'true'
+        run: docker save --output image.tar binnacle-dns:ci
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.switch.outputs.ready == 'true'
+        with:
+          name: image
+          path: image.tar
+          retention-days: 7
+
+  # One machine per group, so that each stays well below any limit on DNS traffic.
+  compare:
+    name: Compare (${{ matrix.group }})
+    needs: build
+    if: needs.build.outputs.ready == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # The exit code of each group. One output per group, because the jobs of a
+    # matrix overwrite each other's.
+    outputs:
+      positive: ${{ steps.compare.outputs.positive }}
+      negative-and-algorithms: ${{ steps.compare.outputs.negative-and-algorithms }}
+      bogus: ${{ steps.compare.outputs.bogus }}
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [positive, negative-and-algorithms, bogus]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+      - run: ci/live/install-packages.sh tcpdump
+      - name: Preflight
+        run: ci/live/preflight.sh
+      - name: Count DNS traffic
+        run: ci/live/dns-traffic.sh start
+      - name: Capture DNS traffic
+        run: |
+          mkdir -p out
+          sudo tcpdump -Z root -i any -U -w out/port53.pcap 'port 53' >/dev/null 2>&1 </dev/null &
+      - name: Start both resolvers
+        run: |
+          docker load --input image.tar
+          docker image inspect --format '{{.Id}} revision={{index .Config.Labels "org.opencontainers.image.revision"}}' binnacle-dns:ci
+          ci/live/unbound-up.sh validating 5301 out/unbound.log
+          ci/container/run.sh dns binnacle-dns:ci 127.0.0.1:5300 127.0.0.1:8080 \
+            --env RUST_LOG=info,binnacle_dns=debug,hickory_resolver=warn,hickory_net=warn
+      - name: Compare
+        id: compare
+        run: |
+          code=0
+          /usr/bin/python3 -u ci/live/compare.py --subject 127.0.0.1:5300 --reference 127.0.0.1:5301 \
+            --group "$GROUP" --known ci/live/known-differences.yaml --witness \
+            --json out/results.json --summary "$GITHUB_STEP_SUMMARY" || code=$?
+          echo "$GROUP=$code" >>"$GITHUB_OUTPUT"
+          exit "$code"
+        env:
+          GROUP: ${{ matrix.group }}
+      # If this fails after the comparison passed, the group is INCONCLUSIVE.
+      - name: Was the network still there at the end?
+        if: always()
+        run: |
+          ci/live/dns-traffic.sh report
+          ci/live/unanswered.sh out/port53.pcap || true
+          ci/live/preflight.sh
+      - name: Collect logs
+        if: always()
+        run: |
+          docker logs dns >out/binnacle.log 2>&1 || true
+          curl --silent --output out/metrics.txt http://127.0.0.1:8080/metrics || true
+          sudo pkill -INT tcpdump || true
+          sudo chown -R "$USER" out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: live-${{ matrix.group }}
+          path: out/
+
+  # The one job to look at. Fails if anything above failed or did not run, so a
+  # skipped comparison cannot look like a passed one.
+  verdict:
+    name: Live DNS verdict
+    needs: [comparator, build, compare]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Judge
+        env:
+          READY: ${{ needs.build.outputs.ready }}
+          COMPARATOR: ${{ needs.comparator.result }}
+          BUILD: ${{ needs.build.result }}
+          COMPARE: ${{ needs.compare.result }}
+          SELF_CHECK: ${{ needs.comparator.outputs.code }}
+          CODES: >-
+            ${{ needs.compare.outputs.positive || 'none' }}
+            ${{ needs.compare.outputs.negative-and-algorithms || 'none' }}
+            ${{ needs.compare.outputs.bogus || 'none' }}
+        run: ci/live/verdict.sh

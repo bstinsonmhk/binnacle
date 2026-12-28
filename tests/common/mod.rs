@@ -5,12 +5,11 @@
 //! - `tests/smoke.rs`: the binary starts, answers, reports metrics and stops.
 //! - `tests/hermetic/`: recursion against fake root, TLD and authoritative
 //!   servers in the test process. Must pass with no network at all.
-//! - `tests/live/`: queries that need the real internet. Every test there starts
-//!   with [`live_tests_enabled`] and does nothing unless it returns true.
+//!
+//! Checks against the real internet are not Rust tests: see `ci/live/`.
 //!
 //! Environment variables:
 //!
-//! - `BINNACLE_LIVE_TESTS=1` runs the live suite.
 //! - `BINNACLE_FORBID_SKIPS=1` makes a test fail where it would skip itself.
 //!   Set in CI, which must not turn green by skipping.
 //! - `BINNACLE_TEST_SUBJECT=unbound` runs the hermetic suite against Unbound
@@ -43,18 +42,6 @@ fn patience() -> Duration {
         // Keeps trying dead servers long after clients have given up.
         Subject::Unbound => Duration::from_secs(90),
     }
-}
-
-/// Setting this to `1` runs the tests that need the internet.
-const LIVE_TESTS: &str = "BINNACLE_LIVE_TESTS";
-
-/// Whether to run tests that need the internet. Says so when it skips.
-pub fn live_tests_enabled() -> bool {
-    let enabled = env::var(LIVE_TESTS).is_ok_and(|value| value == "1");
-    if !enabled {
-        eprintln!("skipped: set {LIVE_TESTS}=1 to run tests that need the internet");
-    }
-    enabled
 }
 
 /// Setting this to `1` turns every skipped test into a failure.
