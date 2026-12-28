@@ -22,6 +22,10 @@ curl http://127.0.0.1:8080/metrics
 | `BINNACLE_HTTP_LISTEN` | `ip:port` for `/metrics`, which has no authentication | `0.0.0.0:8080` |
 | `RUST_LOG` | Log filter, such as `info,binnacle_dns=debug`; logs go to stderr | `info`, quieter for libraries |
 
+On a machine with several addresses, such as a router, list each one in `BINNACLE_DNS_LISTEN` instead of using `0.0.0.0`: with `0.0.0.0`, UDP answers can leave from a different address than the one that was asked, and clients ignore those. A pod has one address, so there `0.0.0.0` is fine.
+
+Only clients on loopback, private, shared (`100.64.0.0/10`) and link-local addresses are answered; the rest get REFUSED. `--allow-client NET`, repeated as needed, replaces that list. Devices that use global IPv6 addresses need it. `/livez` and `/readyz` are on the HTTP listener, next to `/metrics`; the client list does not cover that listener.
+
 Environment variables cover listener addresses and logging only. Everything else will be configured in a seed file, from milestone 4. `binnacle-dns --help` lists a few flags that point recursion at private name servers for testing.
 
 ## Development

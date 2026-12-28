@@ -5,12 +5,14 @@
 
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv6Addr},
+    net::IpAddr,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::dns::ClientKey;
 
 /// UDP queries being answered at once. Beyond this, packets are dropped: an
 /// overloaded server should not spend time saying so, and clients retry.
@@ -56,7 +58,7 @@ pub struct ClientSlots {
     places: Arc<Semaphore>,
     total: u32,
     per_client: usize,
-    held: Mutex<HashMap<IpAddr, usize>>,
+    held: Mutex<HashMap<ClientKey, usize>>,
 }
 
 /// Why there was no place.
@@ -72,7 +74,7 @@ pub enum Full {
 #[derive(Debug)]
 pub struct Slot {
     slots: Arc<ClientSlots>,
-    holder: IpAddr,
+    holder: ClientKey,
     _place: OwnedSemaphorePermit,
 }
 
@@ -90,7 +92,7 @@ impl ClientSlots {
 
     /// Takes a place if there is one. Never waits.
     pub fn try_acquire(self: &Arc<Self>, client: IpAddr) -> Result<Slot, Full> {
-        let holder = holder(client);
+        let holder = ClientKey::from(client);
         let mut held = self.held();
         let count = held.get(&holder).copied().unwrap_or_default();
         if count >= self.per_client {
@@ -114,7 +116,7 @@ impl ClientSlots {
         let _ = self.places.acquire_many(self.total).await;
     }
 
-    fn held(&self) -> MutexGuard<'_, HashMap<IpAddr, usize>> {
+    fn held(&self) -> MutexGuard<'_, HashMap<ClientKey, usize>> {
         // Nothing below can panic while holding the lock, and if it did, a count
         // that is off by one is better than a server that stops.
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
@@ -130,17 +132,6 @@ impl Drop for Slot {
                 held.remove(&self.holder);
             }
         }
-    }
-}
-
-/// Who a place is charged to. An IPv6 device can use any address in its /64, so
-/// the whole network counts as one client.
-fn holder(client: IpAddr) -> IpAddr {
-    match client.to_canonical() {
-        IpAddr::V6(address) => {
-            IpAddr::V6(Ipv6Addr::from_bits(address.to_bits() & (u128::MAX << 64)))
-        }
-        address => address,
     }
 }
 

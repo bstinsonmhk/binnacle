@@ -830,7 +830,9 @@ fn shutdown_finishes_queries_in_progress() {
     let response = read_framed(&mut tcp).unwrap();
     assert_eq!(response.metadata.response_code, ResponseCode::NoError);
     assert_closed(&mut tcp);
+    // Nobody listens any more, on either transport.
     assert!(TcpStream::connect(dns).is_err());
+    UdpSocket::bind(dns).unwrap();
 }
 
 #[test]

@@ -49,7 +49,7 @@ use prometheus_client::{
 use crate::{
     PROJECT_NAME,
     cache::{CacheStats, CachingResolver},
-    pipeline::{CacheLookup, Outcome, QueryRecord},
+    pipeline::{CacheLookup, FAILURE_REASONS, Outcome, QueryRecord},
 };
 
 /// Bucket bounds in seconds: fine enough below a millisecond to see a cached
@@ -241,11 +241,14 @@ impl Metrics {
     pub fn new(cache: CachingResolver) -> Self {
         let mut registry = Registry::with_prefix(PROJECT_NAME.to_ascii_lowercase());
         let queries = Family::default();
-        let query_failures = Family::default();
+        let query_failures = Family::<ReasonLabel, Counter>::default();
         let requests_rejected = Family::<ReasonLabel, Counter>::default();
         let connections_rejected = Family::<ReasonLabel, Counter>::default();
-        // These start at zero rather than appearing with the first rejection,
-        // because Prometheus cannot see a counter's first step otherwise.
+        // These start at zero rather than appearing with the first event, because
+        // Prometheus cannot see a counter's first step otherwise.
+        for reason in FAILURE_REASONS {
+            drop(query_failures.get_or_create(&ReasonLabel { reason }));
+        }
         for rejection in Rejection::ALL {
             drop(requests_rejected.get_or_create(&rejection.label()));
         }
@@ -648,5 +651,77 @@ mod tests {
             .filter(|line| line.starts_with("binnacle_queries_total"))
             .count();
         assert_eq!(series, 1, "{text}");
+    }
+
+    /// Dashboards are written against these words, so changing one is a
+    /// decision, not a refactoring.
+    #[test]
+    fn labels_are_the_documented_words() {
+        for (outcome, label) in [
+            (Outcome::Answered, "answered"),
+            (Outcome::Blocked, "blocked"),
+            (Outcome::Cached, "cached"),
+            (Outcome::Failed, "failed"),
+        ] {
+            assert_eq!(outcome_label(outcome), label);
+        }
+        for code in 0..24 {
+            let code = ResponseCode::from(code >> 4, code & 15);
+            let label = response_code_label(code);
+            let expected = match u16::from(code) {
+                0 => "NOERROR",
+                1 => "FORMERR",
+                2 => "SERVFAIL",
+                3 => "NXDOMAIN",
+                4 => "NOTIMP",
+                5 => "REFUSED",
+                _ => "other",
+            };
+            assert_eq!(label, expected);
+        }
+        for name in [
+            "A", "AAAA", "ANY", "CAA", "CNAME", "DNSKEY", "DS", "HTTPS", "MX", "NS", "PTR", "SOA",
+            "SRV", "SVCB", "TXT",
+        ] {
+            assert_eq!(record_type_label(name.parse().unwrap()), name);
+        }
+        assert_eq!(record_type_label(RecordType::NULL), "other");
+    }
+
+    #[test]
+    fn lookups_are_counted_by_result_and_only_when_the_cache_was_asked() {
+        let metrics = Metrics::new(empty_cache());
+        for (cache, times) in [
+            (CacheLookup::Hit, 1),
+            (CacheLookup::Stale, 2),
+            (CacheLookup::Miss, 3),
+            (CacheLookup::NotConsulted, 4),
+        ] {
+            for _ in 0..times {
+                metrics.observe(&QueryRecord {
+                    cache,
+                    upstream: None,
+                    ..record(RecordType::A)
+                });
+            }
+        }
+        let text = metrics.render().unwrap();
+        for (result, count) in [("hit", 1), ("stale", 2), ("miss", 3)] {
+            let line = format!(r#"binnacle_cache_lookups_total{{result="{result}"}} {count}"#);
+            assert!(text.lines().any(|l| l == line), "no {line:?} in:\n{text}");
+        }
+        assert_eq!(text.matches("binnacle_cache_lookups_total{").count(), 3);
+        // A query that did not wait for the resolver is not an upstream sample.
+        let none = "binnacle_upstream_duration_seconds_count 0";
+        assert!(text.lines().any(|l| l == none), "{text}");
+    }
+
+    #[test]
+    fn failures_are_counted_from_zero() {
+        let text = Metrics::new(empty_cache()).render().unwrap();
+        for reason in FAILURE_REASONS {
+            let line = format!(r#"binnacle_query_failures_total{{reason="{reason}"}} 0"#);
+            assert!(text.lines().any(|l| l == line), "no {line:?} in:\n{text}");
+        }
     }
 }

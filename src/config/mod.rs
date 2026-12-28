@@ -14,6 +14,7 @@
 //! the YAML seed file in milestone 4 and does not belong here.
 
 use std::{
+    ffi::OsString,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     num::NonZeroUsize,
     path::PathBuf,
@@ -118,7 +119,7 @@ pub enum ConfigError {
     #[error("{0} needs a value")]
     MissingValue(String),
     /// A flag we do not know.
-    #[error("unknown argument {0:?}")]
+    #[error("unknown argument {0:?}; --help lists those there are")]
     UnknownArgument(String),
     /// A flag that would weaken recursion on the real internet.
     #[error("{0} is for testing and needs both --root-hints and --trust-anchor")]
@@ -154,13 +155,28 @@ impl RecursionConfig {
 
 /// Builds the configuration from command-line arguments (without the program
 /// name) and an environment lookup.
-pub fn load(
-    args: impl IntoIterator<Item = String>,
-    env: impl Fn(&str) -> Option<String>,
-) -> Result<Invocation, ConfigError> {
+pub fn load<A, V>(
+    args: impl IntoIterator<Item = A>,
+    env: impl Fn(&str) -> Option<V>,
+) -> Result<Invocation, ConfigError>
+where
+    A: Into<OsString>,
+    V: Into<OsString>,
+{
     let mut recursion = RecursionConfig::default();
     let mut allow_clients = Vec::new();
     let mut worker_threads = None;
+    // Before anything else, so that a bad argument is never taken for a missing
+    // value.
+    let args = args
+        .into_iter()
+        .map(|arg| unicode("argument", arg.into()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let env = |name: &str| {
+        env(name)
+            .map(|value| unicode(name, value.into()))
+            .transpose()
+    };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         // Accept both `--flag value` and `--flag=value`.
@@ -206,16 +222,16 @@ pub fn load(
     recursion.validate()?;
 
     let dns_var = env_name("DNS_LISTEN");
-    let dns_listen = match env(&dns_var) {
+    let dns_listen = match env(&dns_var)? {
         Some(value) => value
             .split(',')
-            .map(|address| parse(&dns_var, address.trim()))
+            .map(|address| parse_listen(&dns_var, address))
             .collect::<Result<_, _>>()?,
         None => vec![SocketAddr::from((Ipv4Addr::UNSPECIFIED, 53))],
     };
     let http_var = env_name("HTTP_LISTEN");
-    let http_listen = match env(&http_var) {
-        Some(value) => parse(&http_var, value.trim())?,
+    let http_listen = match env(&http_var)? {
+        Some(value) => parse_listen(&http_var, &value)?,
         None => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 8080)),
     };
 
@@ -232,6 +248,22 @@ pub fn load(
         worker_threads,
         recursion,
     }))
+}
+
+/// Refuses text that is not Unicode, rather than ignoring or altering it.
+fn unicode(name: &str, value: OsString) -> Result<String, ConfigError> {
+    value
+        .into_string()
+        .map_err(|value| invalid(name, &value.to_string_lossy(), "it is not valid Unicode"))
+}
+
+/// Reads an address to listen on.
+fn parse_listen(name: &str, value: &str) -> Result<SocketAddr, ConfigError> {
+    let value = value.trim();
+    value.parse().map_err(|_| {
+        let form = "it has to be ip:port, such as 192.168.1.1:53, 0.0.0.0:53 or [fd00::1]:53";
+        invalid(name, value, form)
+    })
 }
 
 /// Reads a network, or a single address as the network that holds just that.
@@ -406,9 +438,32 @@ mod tests {
                 "--allow-client",
             ),
             (&["--worker-threads", "0"], &[], "--worker-threads"),
+            // What to do instead is part of the message.
+            (&["--nonsense"], &[], "--help"),
+            (&[], &[("BINNACLE_DNS_LISTEN", "localhost:53")], "ip:port"),
+            (&[], &[("BINNACLE_DNS_LISTEN", "127.0.0.1:53,")], "ip:port"),
+            (&[], &[("BINNACLE_HTTP_LISTEN", "8080")], "ip:port"),
         ] {
             let error = load_with(args, env).unwrap_err().to_string();
             assert!(error.contains(source), "{error}");
+        }
+    }
+
+    /// Falling back to the default would listen on every address.
+    #[test]
+    fn text_that_is_not_unicode_is_refused() {
+        use std::os::unix::ffi::OsStringExt;
+        let broken = || OsString::from_vec(b"127.0.0.1:53\xff".to_vec());
+        let nothing = || None::<OsString>;
+        for name in ["BINNACLE_DNS_LISTEN", "BINNACLE_HTTP_LISTEN"] {
+            let error = load([] as [OsString; 0], |asked| (asked == name).then(broken))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(name) && error.contains("Unicode"), "{error}");
+        }
+        for args in [vec![broken()], vec!["--root-hints".into(), broken()]] {
+            let error = load(args, |_| nothing()).unwrap_err().to_string();
+            assert!(error.contains("Unicode"), "{error}");
         }
     }
 

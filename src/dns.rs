@@ -4,6 +4,8 @@
 //! recursor is experimental upstream; the wire types are not what we need to be
 //! able to replace, and wrapping them would cost a conversion per record.
 
+use std::net::{IpAddr, Ipv6Addr};
+
 use hickory_proto::{
     op::ResponseCode,
     rr::{DNSClass, LowerName, Record, RecordType},
@@ -18,6 +20,24 @@ pub struct Question {
     pub record_type: RecordType,
     /// The class asked for. Normally [`DNSClass::IN`], but any can arrive.
     pub class: DNSClass,
+}
+
+/// Who a share of something is charged to, when clients have to share.
+///
+/// An IPv6 device can use any address in its /64, so the whole network counts as
+/// one client. An IPv4 address is one client, however it is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ClientKey(IpAddr);
+
+impl From<IpAddr> for ClientKey {
+    fn from(client: IpAddr) -> Self {
+        Self(match client.to_canonical() {
+            IpAddr::V6(address) => {
+                Ipv6Addr::from_bits(address.to_bits() & (u128::MAX << 64)).into()
+            }
+            address => address,
+        })
+    }
 }
 
 /// The header and EDNS bits of a request that can change its answer.
@@ -97,6 +117,12 @@ impl Reply {
 /// `error as u16` is the code on the wire. Only the code is ever sent: the
 /// optional text would have to come from somewhere, and text from another name
 /// server must not be passed on as if it were ours.
+///
+/// [`StaleAnswer`](Self::StaleAnswer) and [`CachedError`](Self::CachedError) are
+/// not sent yet. Serving stale answers is off; before it is turned on, stale
+/// answers have to carry the first of them, or clients cannot tell that their
+/// answer is old. A remembered failure is reported with its original cause, which
+/// says more than the second.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum ExtendedError {

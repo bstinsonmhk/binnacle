@@ -67,7 +67,7 @@ impl DnsSockets {
         };
         let mut attempt = 1;
         loop {
-            let tcp = TcpListener::bind(address).await?;
+            let tcp = TcpListener::bind(address).await.map_err(explain_bind)?;
             let bound = tcp.local_addr()?;
             match UdpSocket::bind(bound).await {
                 Ok(udp) => {
@@ -81,7 +81,7 @@ impl DnsSockets {
                 Err(error) if error.kind() == io::ErrorKind::AddrInUse && attempt < attempts => {
                     attempt += 1;
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(explain_bind(error)),
             }
         }
     }
@@ -90,6 +90,24 @@ impl DnsSockets {
     pub fn address(&self) -> SocketAddr {
         self.address
     }
+}
+
+/// Adds what to do about it to the usual reasons why an address cannot be bound.
+/// The kind of the error stays the same.
+pub fn explain_bind(error: io::Error) -> io::Error {
+    let advice = match error.kind() {
+        io::ErrorKind::PermissionDenied => {
+            "ports below 1024 are reserved; choose a higher one, or grant the CAP_NET_BIND_SERVICE \
+             capability"
+        }
+        io::ErrorKind::AddrInUse => {
+            "another program has this port; on many systems that is systemd-resolved, or it is a \
+             second copy of this server. `ss -lntup` lists programs and ports"
+        }
+        io::ErrorKind::AddrNotAvailable => "no network interface has this address",
+        _ => return error,
+    };
+    io::Error::new(error.kind(), format!("{error}; {advice}"))
 }
 
 fn enlarge_receive_buffer(socket: &UdpSocket) {
@@ -182,5 +200,55 @@ impl DnsServer {
             self.tcp_connections.all_free().await;
         };
         timeout(within, finished).await.is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn any_port_is_the_same_on_both_transports_and_a_taken_one_is_an_error() {
+        let first = DnsSockets::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = first.address();
+        assert_ne!(address.port(), 0);
+        assert_eq!(first.tcp.local_addr().unwrap(), address);
+        for udp in &first.udp {
+            assert_eq!(udp.local_addr().unwrap(), address);
+        }
+
+        // Both ways: the port is taken for TCP, then for UDP only.
+        let error = DnsSockets::bind(address).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        let DnsSockets { udp, tcp, .. } = first;
+        drop(tcp);
+        let error = DnsSockets::bind(address).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        drop(udp);
+        DnsSockets::bind(address).await.unwrap();
+    }
+
+    #[test]
+    fn bind_errors_say_what_to_do() {
+        for (code, cause, advice) in [
+            (13, "Permission denied", "CAP_NET_BIND_SERVICE"),
+            (98, "Address already in use", "ss -lntup"),
+            (
+                99,
+                "Cannot assign requested address",
+                "no network interface",
+            ),
+        ] {
+            let error = io::Error::from_raw_os_error(code);
+            let kind = error.kind();
+            let explained = explain_bind(error);
+            assert_eq!(explained.kind(), kind);
+            let text = explained.to_string();
+            assert!(text.contains(cause) && text.contains(advice), "{text}");
+        }
+        let other = explain_bind(io::Error::from_raw_os_error(24));
+        assert_eq!(other.raw_os_error(), Some(24));
     }
 }
