@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Shows what happened during the attempts that failed in the run itself.
 
-    explain_attempts.py RESULTS_JSON BINNACLE_LOG CAPTURE
+    explain_attempts.py RESULTS_JSON BINNACLE_LOG CAPTURE [UNBOUND_LOG]
 
 For rows that are WRONG or passed only on a retry. A new server may not fail in the
-same way (explain-wrong.sh tries that), so this shows Binnacle's log and its traffic
-with name servers at the time. They are found by time and not by name, because the
+same way (explain-wrong.sh tries that), so this shows the logs of both
+resolvers and their traffic with name servers at the time. Unbound's matters when it
+is the one that failed. They are found by time and not by name, because the
 cause is often in a question about another name. That works because compare.py asks
 one row at a time. Information only.
 """
@@ -16,6 +17,7 @@ import datetime
 import ipaddress
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -50,6 +52,36 @@ def log_lines(log: str, start: float, end: float) -> list[str]:
     return found
 
 
+def unbound_lines(log: str, start: float, end: float) -> list[str]:
+    """The same for Unbound's log, whose times are whole seconds since 1970."""
+    found, inside = [], False
+    for line in log.splitlines():
+        if stamp := re.match(r"\[(\d+)\] ", line):
+            inside = int(start) <= int(stamp[1]) <= end
+        if inside:
+            found.append(line.replace("\t", " "))
+    return found
+
+
+def from_containers(one: decode.Datagram) -> bool:
+    return any(ipaddress.ip_address(end[0]) in CONTAINERS for end in (one.source, one.target))
+
+
+def split(every: list[decode.Datagram]) -> tuple[list[decode.Datagram], list[decode.Datagram]]:
+    """Binnacle's messages, and those of Unbound, which runs on the machine itself.
+
+    The capture has Binnacle's a second time, on their way out with the machine's
+    address and perhaps another port, but the same content and the same far end."""
+
+    def far_end(one: decode.Datagram) -> tuple:
+        end = one.target if one.target[1] == decode.DNS_PORT else one.source
+        return one.transport, end, one.wire
+
+    ours = [one for one in every if from_containers(one)]
+    copies = {far_end(one) for one in ours}
+    return ours, [one for one in every if not from_containers(one) and far_end(one) not in copies]
+
+
 def shorten(lines: list[str], limit: int) -> list[str]:
     if len(lines) <= limit:
         return lines
@@ -66,7 +98,8 @@ def show_group(title: str, lines: list[str], width: int) -> None:
 
 
 def main(argv: list[str]) -> int:
-    results, log_file, capture = map(Path, argv)
+    results, log_file, capture = map(Path, argv[:3])
+    unbound_file = Path(argv[3]) if len(argv) > 3 else None
     every_row = json.loads(results.read_text("utf-8"))["rows"]
     rows = [r for r in every_row if r["verdict"] in ("WRONG", "PASS-ON-RETRY")]
     if not rows:
@@ -77,15 +110,14 @@ def main(argv: list[str]) -> int:
 
     log = log_file.read_text("utf-8", "replace") if log_file.exists() else ""
     print(f"{log_file.name} has {len(log.splitlines())} lines")
+    unbound_log = ""
+    if unbound_file and unbound_file.exists():
+        unbound_log = unbound_file.read_text("utf-8", "replace")
     notes: list[str] = []
     try:
-        every = [
-            one
-            for one in decode.messages(capture.read_bytes(), notes)
-            if any(ipaddress.ip_address(end[0]) in CONTAINERS for end in (one.source, one.target))
-        ]
+        ours, unbounds = split(list(decode.messages(capture.read_bytes(), notes)))
     except (OSError, ValueError) as error:
-        every = []
+        ours, unbounds = [], []
         notes.append(f"cannot read {capture}: {error}")
 
     for number, row in enumerate(rows, 1):
@@ -94,16 +126,19 @@ def main(argv: list[str]) -> int:
             print(f"  not explained, only {MAX_ROWS} rows are")
             continue
         for index, attempt in failed_attempts(row):
-            seen = attempt["subject"]
-            start, end = seen["started"] - BEFORE, seen["started"] + seen["ms"] / 1000 + AFTER
-            end = min([end, *(s - 0.001 for s in starts if s > seen["started"])])
             title = f"{row['id']} original attempt {index} ({attempt['verdict']})"
-            own_notes = list(notes)
-            found = decode.exchanges((one for one in every if start <= one.time <= end), own_notes)
-            exchange = decode.render(found, own_notes, MAX_QUESTIONS)
-            show_group(f"{title}: Binnacle and the name servers", exchange, decode.WIDTH)
-            lines = log_lines(log, start, end) or ["nothing was logged at that time"]
-            show_group(f"{title}: Binnacle's log", shorten(lines, MAX_LINES), 500)
+            for who, side, messages in (("Binnacle", "subject", ours), ("Unbound", "reference", unbounds)):
+                seen = attempt[side]
+                start, end = seen["started"] - BEFORE, seen["started"] + seen["ms"] / 1000 + AFTER
+                end = min([end, *(s - 0.001 for s in starts if s > seen["started"])])
+                own_notes = list(notes)
+                found = decode.exchanges((one for one in messages if start <= one.time <= end), own_notes)
+                # A recursor never asks with RD. On the machine itself others do.
+                exchange = decode.render(found, own_notes, MAX_QUESTIONS, skip_rd=who == "Unbound")
+                show_group(f"{title}: {who} and the name servers", exchange, decode.WIDTH)
+                lines = log_lines(log, start, end) if who == "Binnacle" else unbound_lines(unbound_log, start, end)
+                lines = lines or ["nothing was logged at that time"]
+                show_group(f"{title}: {who}'s log", shorten(lines, MAX_LINES), 500)
     return 0
 
 
