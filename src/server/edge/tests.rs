@@ -333,6 +333,9 @@ async fn any_gets_a_minimal_answer() {
         panic!("{response}");
     };
     assert_eq!(answer.name, name());
+    // Long enough that clients do not ask again and again.
+    assert_eq!(answer.ttl, ANY_TTL);
+    const { assert!(ANY_TTL >= 60) };
     assert!(matches!(&answer.data, RData::HINFO(hinfo) if *hinfo.cpu == *b"RFC8482"));
     assert_eq!(rejected(&edge, "any"), 1);
 }
@@ -460,6 +463,19 @@ async fn a_negative_answer_keeps_its_soa_in_the_authority_section() {
     assert!(!response.metadata.authoritative);
     assert!(response.answers.is_empty());
     assert_eq!(types(&response.authorities), [RecordType::SOA]);
+}
+
+#[tokio::test]
+async fn a_response_says_what_we_accept_and_whether_the_data_is_ours() {
+    for authoritative in [false, true] {
+        let edge = edge(Ok(Reply {
+            authoritative,
+            ..signed_reply(DnssecStatus::Insecure)
+        }));
+        let response = ask(&edge, &with_edns(query(RecordType::A), |_| {})).await;
+        assert_eq!(response.metadata.authoritative, authoritative);
+        assert_eq!(response.edns.unwrap().max_payload(), 1232);
+    }
 }
 
 #[tokio::test]

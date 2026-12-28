@@ -72,6 +72,16 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn errors_do_not_make_a_listener_spin() {
+        let started = tokio::time::Instant::now();
+        let mut retry = Retry::default();
+        for _ in 0..20 {
+            retry.after(out_of_descriptors()).await.unwrap();
+        }
+        assert!(started.elapsed() >= Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn one_clients_error_is_not_the_listeners() {
         let mut retry = Retry::default();
         for _ in 0..2 * GIVE_UP_AFTER {
