@@ -141,6 +141,12 @@ jobs:
       - name: Container log
         if: always()
         run: docker logs dns
+      # Milestone 2: a listed name is blocked, an allowed one is not, and both are
+      # in the log.
+      - name: Check blocking and the query log
+        run: ci/container/blocking.sh binnacle-dns:ci 127.0.53.1 53 127.0.0.1:8080
+      - name: Fetch a real blocklist over HTTPS
+        run: ci/container/real_list.sh binnacle-dns:ci 127.0.53.1 53 127.0.0.1:8080
       # Reuses the amd64 layers from above. Built, never pushed. Most of the time
       # goes into uploading the cache when dependencies change.
       - name: Build for amd64 and arm64
@@ -163,10 +169,12 @@ jobs:
           load: true
           tags: binnacle-dns:ci-arm64
           build-args: REVISION=${{ github.sha }}
-      # Emulated, so it only shows that the binary loads: right architecture,
-      # right C library.
+      # Emulated, so it only shows that the binary loads, with the right C library,
+      # and that the SQLite compiled into it can write and be read.
       - name: Start the arm64 binary
         run: docker run --rm --platform linux/arm64 binnacle-dns:ci-arm64 --version
+      - name: Write a query log on arm64
+        run: ci/container/arm64_log.sh binnacle-dns:ci-arm64 127.0.53.1 53 127.0.0.1:8080
 
   # The check to require before a merge. GitHub counts a skipped job as passed, so
   # the jobs above cannot be required themselves. This one is never skipped.

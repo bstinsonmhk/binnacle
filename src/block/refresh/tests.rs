@@ -62,7 +62,6 @@ impl Lab {
                 policy: refresher.policy,
                 saved: refresher.saved,
                 fetcher: fetcher(),
-                downloads: Semaphore::new(1),
             }),
             known,
         }

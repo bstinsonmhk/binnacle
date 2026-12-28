@@ -381,12 +381,13 @@ mod tests {
         assert_eq!(record.outcome, Outcome::Allowed);
     }
 
-    const LIST: &str = "https://lists.example/ads";
+    const URL: &str = "https://lists.example/ads";
+    const LIST: &str = "https://lists.example#ab4ec394";
 
     /// Blocks example.com with everything under it, except for the allowed names.
     fn blocking(resolver: Arc<dyn Resolver>, allow: &[&str]) -> Pipeline {
         let mut pipeline = pipeline(resolver);
-        let lists = Blocklists::with_content(&[(LIST, "example.com\n")]);
+        let lists = Blocklists::with_content(&[(URL, "example.com\n")]);
         pipeline.blocklist = Box::new(Blocklist::new(Arc::new(lists), BlockedAnswer::default()));
         let rules = allow.iter().map(|rule| rule.parse().unwrap());
         pipeline.allowlist = Box::new(Allowlist::new(rules.collect()));

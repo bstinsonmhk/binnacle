@@ -20,6 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use binnacle_dns::block::Source;
 use common::{Server, dnssec_question, question};
 use hickory_proto::{
     op::{Message, ResponseCode},
@@ -43,6 +44,15 @@ fn list_server() -> String {
                     break;
                 }
                 head.push(byte[0]);
+            }
+            if head.starts_with(b"GET /away") {
+                let to = "Location: /s3cret/moved?s3cret\r\nContent-Length: 0";
+                let _ = write!(stream, "HTTP/1.1 302 Found\r\n{to}\r\n\r\n");
+                continue;
+            }
+            if head.starts_with(b"GET /missing") {
+                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                continue;
             }
             let list = if head.starts_with(b"GET /hosts") {
                 HOSTS
@@ -69,6 +79,10 @@ fn directory(test: &str) -> PathBuf {
 
 /// Starts the binary with a resolver that cannot reach anything.
 fn start(directory: &std::path::Path, args: &[&str]) -> Server {
+    start_with(directory, args, &[])
+}
+
+fn start_with(directory: &std::path::Path, args: &[&str], env: &[(&str, &str)]) -> Server {
     let hints = directory.join("root.hints");
     let anchor = directory.join("root.key");
     fs::write(
@@ -89,7 +103,7 @@ fn start(directory: &std::path::Path, args: &[&str]) -> Server {
         "--upstream-port=1",
         "--allow-nameserver-net=127.0.0.0/8",
     ];
-    Server::start(&[&resolver, args].concat())
+    Server::start_with(&[&resolver, args].concat(), env)
 }
 
 fn wait_for_lists(server: &Server) {
@@ -153,12 +167,75 @@ fn listed_names_are_blocked_and_allowed_ones_are_not() {
         assert_eq!(response.answers.len(), usize::from(blocked), "{name}");
     }
     let metrics = server.metrics();
+    let label = |path: &str| format!("{lists}{path}").parse::<Source>().unwrap().label();
+    let (hosts, domains) = (label("/hosts"), label("/domains"));
     for line in [
-        format!(r#"binnacle_blocked_queries_total{{list="{lists}/hosts"}} 2"#),
-        format!(r#"binnacle_blocked_queries_total{{list="{lists}/domains"}} 2"#),
+        format!(r#"binnacle_blocked_queries_total{{list="{hosts}"}} 2"#),
+        format!(r#"binnacle_blocked_queries_total{{list="{domains}"}} 2"#),
         "binnacle_allowed_queries_total 1".to_owned(),
     ] {
         assert!(metrics.contains(&line), "no {line} in {metrics}");
+    }
+}
+
+/// The address of a list may contain a token. Everything is logged here, also by
+/// the libraries that we use.
+#[test]
+fn a_secret_in_the_address_of_a_list_stays_secret() {
+    let lists = list_server();
+    let directory = directory("secret");
+    let state = directory.join("state");
+    let server = start_with(
+        &directory,
+        &[
+            &format!("--blocklist={lists}/s3cret/list?token=s3cret"),
+            &format!("--blocklist={lists}/away?s3cret"),
+            &format!("--blocklist={lists}/missing/s3cret"),
+            "--blocklist=http://10.0.0.1/s3cret",
+            &format!("--state-dir={}", state.display()),
+            "--query-log",
+            "--query-events",
+            "--allow-http-blocklists",
+            "--allow-blocklist-net=127.0.0.0/8",
+        ],
+        &[("RUST_LOG", "trace")],
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let count = |text: &str| {
+        let log = server.log();
+        log.iter().filter(|line| line.contains(text)).count()
+    };
+    while count("a blocklist was updated") < 2 || count("names are NOT blocked") < 2 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let response = server.query("tracker.example.", RecordType::A);
+    assert_eq!(response.answers.len(), 1);
+    while server.stdout().is_empty() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let metrics = server.metrics();
+    let events = server.stdout().join("\n");
+    // The metrics and events do name the list.
+    let list = format!("{lists}#");
+    assert!(
+        metrics.contains(&list) && events.contains(&list),
+        "{events}"
+    );
+    let log = server.log().join("\n");
+    assert!(log.contains("TRACE") && log.contains(&list));
+    for text in [&metrics, &events, &log] {
+        assert!(!text.contains("s3cret"), "{text}");
+    }
+    assert!(server.terminate().success());
+    for file in fs::read_dir(&state).unwrap() {
+        let path = file.unwrap().path();
+        if path.is_file() {
+            let content = fs::read(&path).unwrap();
+            let found = content.windows(6).any(|bytes| bytes == b"s3cret");
+            assert!(!found, "{}", path.display());
+        }
     }
 }
 

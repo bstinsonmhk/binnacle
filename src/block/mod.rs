@@ -18,7 +18,6 @@ mod testing;
 
 use std::{
     collections::hash_map::RandomState,
-    fmt,
     str::FromStr,
     sync::{
         Arc,
@@ -28,7 +27,9 @@ use std::{
 };
 
 use arc_swap::ArcSwapOption;
+use data_encoding::HEXLOWER;
 use hickory_proto::rr::LowerName;
+use ring::digest::{SHA256, digest};
 use url::Url;
 
 pub use self::{
@@ -43,10 +44,15 @@ use self::{
     parse::Parsed,
 };
 
+/// How many digits of the hash a label has. Enough to tell apart the lists of one
+/// server.
+const LABEL_HASH: usize = 8;
+
 /// Where a list comes from and how its names match.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Source {
-    /// The address of the list. It also names the list in logs and metrics.
+    /// The address of the list. It may contain a secret, so logs and metrics show
+    /// the [label](Self::label) instead.
     pub url: Url,
     /// How its names match.
     pub format: Format,
@@ -82,9 +88,19 @@ impl FromStr for Source {
     }
 }
 
-impl fmt::Display for Source {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.url.fmt(f)
+impl Source {
+    /// What to call the list where others can read it: the server, and a hash of the
+    /// path and query, which may contain a token. It stays the same for as long as
+    /// the URL does.
+    pub fn label(&self) -> String {
+        let mut rest = self.url.path().to_owned();
+        if let Some(query) = self.url.query() {
+            rest.push('?');
+            rest += query;
+        }
+        let mut hash = HEXLOWER.encode(digest(&SHA256, rest.as_bytes()).as_ref());
+        hash.truncate(LABEL_HASH);
+        format!("{}#{hash}", self.url.origin().ascii_serialization())
     }
 }
 
@@ -114,7 +130,7 @@ impl FetchResult {
 /// One list and what is known about it.
 struct List {
     source: Source,
-    /// The URL, shared with every query that the list blocks.
+    /// Its label, shared with every query that the list blocks.
     id: Arc<str>,
     /// What it says. `None` until there is a copy.
     current: ArcSwapOption<Parsed>,
@@ -129,7 +145,7 @@ struct List {
 /// The state of one list, for metrics.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListStatus {
-    /// The list's URL.
+    /// The list's [label](Source::label).
     pub id: Arc<str>,
     /// How many names it has. 0 if there is no copy.
     pub names: usize,
@@ -159,7 +175,7 @@ impl Blocklists {
         let lists = sources
             .into_iter()
             .map(|source| List {
-                id: source.url.as_str().into(),
+                id: source.label().into(),
                 source,
                 current: ArcSwapOption::empty(),
                 confirmed: AtomicU64::new(0),
@@ -173,7 +189,7 @@ impl Blocklists {
         }
     }
 
-    /// The URLs of all lists that match this name, in the order of the
+    /// The labels of all lists that match this name, in the order of the
     /// configuration. Never waits, whatever is being refreshed.
     pub fn matching(&self, name: &LowerName) -> Vec<Arc<str>> {
         if self.lists.is_empty() {
@@ -306,6 +322,23 @@ mod tests {
         }
     }
 
+    /// The hashes are what `printf %s /x?y=z | sha256sum` says, as documented.
+    #[test]
+    fn a_label_names_the_server_but_not_the_rest() {
+        for (url, label) in [
+            ("https://a.example", "https://a.example#8a5edab2"),
+            ("https://a.example:443/#x", "https://a.example#8a5edab2"),
+            ("http://[::1]:81/", "http://[::1]:81#8a5edab2"),
+            ("https://a.example/x?y=z", "https://a.example#ac5b1f14"),
+            (
+                "domains=https://a.example/x?y=y",
+                "https://a.example#0d82d124",
+            ),
+        ] {
+            assert_eq!(url.parse::<Source>().unwrap().label(), label);
+        }
+    }
+
     #[test]
     fn every_list_that_matches_is_named_in_order() {
         let lists = Blocklists::with_content(&[
@@ -319,9 +352,9 @@ mod tests {
         };
         assert_eq!(
             ids("ads.test."),
-            ["https://1.example/", "https://2.example/"]
+            ["https://1.example#8a5edab2", "https://2.example#8a5edab2"]
         );
-        assert_eq!(ids("www.ads.test."), ["https://2.example/"]);
+        assert_eq!(ids("www.ads.test."), ["https://2.example#8a5edab2"]);
         assert!(ids("test.").is_empty());
     }
 

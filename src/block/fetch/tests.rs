@@ -1,4 +1,7 @@
-use std::iter;
+use std::{convert::Infallible, iter};
+
+use http_body::Frame;
+use tokio::time::{Sleep, sleep};
 
 use super::{super::testing::*, *};
 
@@ -47,7 +50,10 @@ async fn a_list_is_downloaded_and_then_only_if_it_changed() {
     .await;
     let url: Url = server.url("/list?a=b").parse().unwrap();
     let fetcher = fetcher(policy(), Names::default());
-    let Fetched::Body { bytes, validators } = fetcher.fetch(&url, None).await.unwrap() else {
+    let Fetched::Body {
+        bytes, validators, ..
+    } = fetcher.fetch(&url, None).await.unwrap()
+    else {
         panic!("not modified")
     };
     assert_eq!(bytes, b"ads.example\n");
@@ -352,4 +358,156 @@ async fn https_checks_who_it_talks_to_and_never_falls_back() {
     let unknown_issuer = Fetcher::new(policy(), names()).unwrap();
     let result = unknown_issuer.fetch(&url("lists.example", "/"), None).await;
     assert!(matches!(result, Err(FetchError::Protocol { .. })));
+}
+
+/// Sends pieces of one size at a steady pace, for ever or up to a number.
+struct Steady {
+    size: usize,
+    every: Duration,
+    left: usize,
+    timer: Pin<Box<Sleep>>,
+}
+
+impl Steady {
+    fn begun(size: usize, every: Duration, pieces: usize) -> Begun<Self> {
+        Begun {
+            host: "slow.example".to_owned(),
+            first: Some(vec![b'a'; size].into()),
+            rest: Self {
+                size,
+                every,
+                left: pieces - 1,
+                timer: Box::pin(sleep(every)),
+            },
+            validators: Validators::default(),
+        }
+    }
+}
+
+impl HttpBody for Steady {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        if self.left == 0 {
+            return Poll::Ready(None);
+        }
+        if self.timer.as_mut().poll(context).is_pending() {
+            return Poll::Pending;
+        }
+        self.left -= 1;
+        self.timer = Box::pin(sleep(self.every));
+        Poll::Ready(Some(Ok(Frame::data(vec![b'a'; self.size].into()))))
+    }
+}
+
+/// A limit on silence would not catch most of these, and the deadline only after
+/// minutes.
+#[tokio::test(start_paused = true)]
+async fn a_list_that_arrives_too_slowly_is_given_up() {
+    let policy = FetchPolicy {
+        max_bytes: 64 << 20,
+        timeout: Duration::from_secs(300),
+        ..policy()
+    };
+    let fetcher = fetcher(policy, Names::default());
+    let forever = usize::MAX;
+    for (size, every, pieces, fine) in [
+        // Says something and falls silent.
+        (1, Duration::from_secs(3600), forever, false),
+        (1, Duration::from_millis(50), forever, false),
+        // Without a pause that a timeout could notice.
+        (1, Duration::from_millis(1), forever, false),
+        (8 << 10, Duration::from_secs(1), forever, false),
+        // Slow, but it gets there.
+        (17 << 10, Duration::from_secs(1), 200, true),
+        // A pause in the middle is not the end of a fast one.
+        (1 << 20, Duration::from_secs(9), 10, true),
+        // Little, but all of it.
+        (1, Duration::from_secs(1), 9, true),
+    ] {
+        let start = tokio::time::Instant::now();
+        let result = fetcher.read(Steady::begun(size, every, pieces)).await;
+        if fine {
+            assert_eq!(result.unwrap().len(), size * pieces);
+        } else {
+            assert!(matches!(result, Err(FetchError::TooSlow(_))), "{size}");
+            assert!(start.elapsed() < PROGRESS_WINDOW * 11 / 10);
+        }
+    }
+}
+
+/// It may be fast for as long as it likes, and is still given up once it stops.
+#[tokio::test(start_paused = true)]
+async fn an_early_start_does_not_excuse_a_slow_end() {
+    let fetcher = fetcher(
+        FetchPolicy {
+            max_bytes: 64 << 20,
+            ..policy()
+        },
+        Names::default(),
+    );
+    let mut begun = Steady::begun(1, Duration::from_secs(1), usize::MAX);
+    begun.first = Some(vec![b'a'; 32 << 20].into());
+    let start = tokio::time::Instant::now();
+    let error = fetcher.read(begun).await.unwrap_err();
+    assert!(matches!(error, FetchError::TooSlow(_)), "{error}");
+    assert!(start.elapsed() < PROGRESS_WINDOW * 3);
+}
+
+const HEAD_ONLY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n";
+
+/// Whether they say nothing at all or stop right before the list.
+#[tokio::test]
+async fn servers_that_send_no_list_take_no_place() {
+    let server = ListServer::http(|head| match head {
+        _ if head.starts_with("get /good") => Scripted::list("ads.example\n"),
+        _ if head.starts_with("get /head") => Scripted {
+            bytes: HEAD_ONLY.to_vec(),
+            hang: true,
+        },
+        _ => Scripted {
+            bytes: Vec::new(),
+            hang: true,
+        },
+    })
+    .await;
+    let fetcher = Arc::new(fetcher(policy(), Names::default()));
+    let mut stuck = tokio::task::JoinSet::new();
+    for path in ["/head", "/silent"].repeat(BODIES) {
+        let (fetcher, url) = (Arc::clone(&fetcher), server.url(path).parse().unwrap());
+        stuck.spawn(async move { fetcher.fetch(&url, None).await });
+    }
+    while server.requests.lock().unwrap().len() < 2 * BODIES {
+        sleep(Duration::from_millis(5)).await;
+    }
+    let url = server.url("/good").parse().unwrap();
+    let result = timeout(Duration::from_secs(5), fetcher.fetch(&url, None)).await;
+    assert_eq!(body(result.unwrap()), b"ads.example\n");
+    assert!(stuck.try_join_next().is_none());
+}
+
+/// Memory is limited until the text of a list is gone, and the wait for a place
+/// does not count as time for the download.
+#[tokio::test]
+async fn only_so_many_lists_are_in_memory() {
+    let server = ListServer::http(|_| Scripted::list("ads.example\n")).await;
+    let policy = FetchPolicy {
+        timeout: Duration::from_secs(1),
+        ..policy()
+    };
+    let fetcher = fetcher(policy, Names::default());
+    let url: Url = server.url("/").parse().unwrap();
+    let mut held = Vec::new();
+    for _ in 0..BODIES {
+        held.push(fetcher.fetch(&url, None).await.unwrap());
+    }
+    let mut next = Box::pin(fetcher.fetch(&url, None));
+    let wait = Duration::from_millis(1500);
+    assert!(timeout(wait, &mut next).await.is_err(), "there was a place");
+    held.pop();
+    assert_eq!(body(next.await), b"ads.example\n");
 }

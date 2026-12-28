@@ -294,6 +294,25 @@ mod tests {
         assert_eq!(list.parsed.rejected, 15);
     }
 
+    /// One line must not block a whole top-level domain, whatever the format and
+    /// however it is written.
+    #[test]
+    fn a_top_level_domain_or_other_single_word_is_rejected() {
+        for format in [Format::Auto, Format::Hosts, Format::Domains] {
+            for entry in ["com", "com.", "COM", "*.com", "xn--p1ai", "nas"] {
+                for line in [entry.to_owned(), format!("0.0.0.0 {entry}")] {
+                    let text = format!("{line}\ngood.example\n0.0.0.0 fine.example\n");
+                    let list = try_read(&text, format).unwrap();
+                    assert_eq!(list.parsed.names.len(), 2, "{line}");
+                    assert_eq!(list.parsed.rejected, 1, "{line}");
+                    for name in ["com.", "example.com.", "xn--p1ai.", "nas."] {
+                        assert!(!list.matches(name), "{line}: {name}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_list_without_names_or_with_too_many_is_an_error() {
         for text in ["", "\n\n", "# nothing\n", "127.0.0.1 localhost\n"] {

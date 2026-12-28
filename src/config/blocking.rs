@@ -72,7 +72,10 @@ impl BlockingConfig {
         value: &mut dyn FnMut() -> Result<String, ConfigError>,
     ) -> Result<bool, ConfigError> {
         match flag {
-            "--blocklist" => self.sources.push(parse(flag, &value()?)?),
+            "--blocklist" => {
+                let number = self.sources.len() + 1;
+                self.sources.push(source(flag, &value()?, number)?);
+            }
             "--allow" => self.allow.push(parse(flag, &value()?)?),
             "--block-response" => {
                 let value = value()?;
@@ -111,8 +114,8 @@ impl BlockingConfig {
         env: impl Fn(&str) -> Result<Option<String>, ConfigError>,
     ) -> Result<(), ConfigError> {
         let lists = env_name("BLOCKLISTS");
-        for text in split(env(&lists)?.as_deref()) {
-            self.sources.push(parse(&lists, text)?);
+        for (number, text) in (1..).zip(split(env(&lists)?.as_deref())) {
+            self.sources.push(source(&lists, text, number)?);
         }
         let allow = env_name("ALLOW");
         for text in split(env(&allow)?.as_deref()) {
@@ -121,8 +124,8 @@ impl BlockingConfig {
         let mut seen = HashSet::new();
         for source in &self.sources {
             if !seen.insert(&source.url) {
-                let url = source.url.as_str();
-                return Err(invalid("--blocklist", url, "it is listed twice"));
+                let label = source.label();
+                return Err(invalid("--blocklist", &label, "it is listed twice"));
             }
         }
         Ok(())
@@ -135,6 +138,14 @@ fn split(value: Option<&str>) -> impl Iterator<Item = &str> {
         .unwrap_or_default()
         .split(|c: char| c.is_whitespace() || c == ',')
         .filter(|entry| !entry.is_empty())
+}
+
+/// Reads a list. The error does not repeat the text, which may contain a password
+/// or token and would end up in a log.
+fn source(name: &str, value: &str, number: usize) -> Result<Source, ConfigError> {
+    value
+        .parse()
+        .map_err(|error| invalid(name, &format!("list number {number}"), error))
 }
 
 fn number<T>(flag: &str, value: &str, min: T, max: T) -> Result<T, ConfigError>
@@ -308,5 +319,28 @@ mod tests {
             let error = try_config(args, env).unwrap_err().to_string();
             assert!(error.contains(source), "{error}");
         }
+    }
+
+    #[test]
+    fn errors_about_lists_do_not_repeat_what_may_be_secret() {
+        let good = "https://a.example/s3cret?s3cret";
+        for (args, env, shown) in [
+            (vec![good, good], "", "https://a.example#"),
+            (vec![good, "https://me:s3cret@a.example/"], "", "number 2"),
+            (
+                vec![],
+                "https://b.example,ftp://a.example/s3cret",
+                "number 2",
+            ),
+        ] {
+            let args: Vec<_> = args.iter().flat_map(|url| ["--blocklist", url]).collect();
+            let env = [("BINNACLE_BLOCKLISTS", env)];
+            let error = try_config(&args, &env).unwrap_err().to_string();
+            assert!(error.contains(shown), "{error}");
+            assert!(!error.contains("s3cret"), "{error}");
+        }
+        // Without a flag in front of it.
+        let error = try_config(&[good], &[]).unwrap_err().to_string();
+        assert!(error.contains("a URL") && !error.contains("s3cret"));
     }
 }

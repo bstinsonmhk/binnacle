@@ -15,6 +15,8 @@
 //! - `BINNACLE_TEST_SUBJECT=unbound` runs the hermetic suite against Unbound
 //!   instead of our binary, to show that the suite itself is right. It needs
 //!   `unbound` in the path and permission to bind port 53.
+//! - `BINNACLE_TEST_BINARY=/path` runs another build of our binary, such as a
+//!   release build or one with a fault planted in it.
 
 // Each test binary compiles its own copy and uses a different part of it.
 #![allow(dead_code)]
@@ -22,8 +24,8 @@
 use std::{
     env,
     io::{BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
-    process::{Child, Command, ExitStatus, Stdio},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    process::{Child, ChildStdout, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
@@ -58,7 +60,7 @@ pub fn skip(reason: &str) {
 
 /// Writes past the test harness, which hides what `eprintln!` prints from tests
 /// that pass.
-fn announce(what: &str, reason: &str) {
+pub fn announce(what: &str, reason: &str) {
     let thread = thread::current();
     let test = thread.name().unwrap_or("a test");
     let _ = writeln!(std::io::stderr(), "{what} {test}: {reason}");
@@ -95,10 +97,48 @@ pub fn not_for_unbound(what: &str) -> bool {
     unbound
 }
 
+/// What happens to the binary's standard output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stdout {
+    /// Read all the time and kept for [`Server::stdout`].
+    #[default]
+    Kept,
+    /// A pipe that nobody reads.
+    Stuck,
+    /// A pipe whose reader has gone away.
+    Closed,
+}
+
+/// How to start the binary.
+#[derive(Clone, Debug, Default)]
+pub struct Launch {
+    /// A program, with arguments, that starts the binary: it gets the binary's
+    /// path and arguments after its own.
+    pub through: Vec<String>,
+    pub args: Vec<String>,
+    /// These win over the usual ones. An empty value removes the variable.
+    pub env: Vec<(String, String)>,
+    pub stdout: Stdout,
+}
+
+impl Launch {
+    pub fn new(args: &[&str], env: &[(&str, &str)]) -> Self {
+        let owned = |(name, value): &(&str, &str)| ((*name).to_owned(), (*value).to_owned());
+        Self {
+            args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            env: env.iter().map(owned).collect(),
+            ..Self::default()
+        }
+    }
+}
+
 /// A running `binnacle-dns` on ephemeral loopback ports. Killed when dropped.
 pub struct Server {
     child: Child,
     log: Arc<Mutex<Vec<String>>>,
+    stdout: Arc<Mutex<Vec<String>>>,
+    /// Keeps an unread pipe open.
+    unread: Option<ChildStdout>,
     /// Serves DNS on UDP and TCP.
     pub dns: SocketAddr,
     /// Serves `/metrics`.
@@ -115,7 +155,13 @@ impl Server {
     /// Like [`start`](Self::start), with environment variables that win over the
     /// usual ones. An empty value removes the variable.
     pub fn start_with(args: &[&str], env: &[(&str, &str)]) -> Self {
-        Self::try_start(args, env).unwrap_or_else(|(status, log)| {
+        Self::launch(&Launch::new(args, env))
+    }
+
+    /// Starts the binary as described and waits until it listens.
+    #[track_caller]
+    pub fn launch(launch: &Launch) -> Self {
+        Self::try_launch(launch).unwrap_or_else(|(status, log)| {
             panic!("the binary did not start ({status}):\n{}", log.join("\n"))
         })
     }
@@ -126,24 +172,46 @@ impl Server {
         args: &[&str],
         env: &[(&str, &str)],
     ) -> Result<Self, (ExitStatus, Vec<String>)> {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_binnacle-dns"));
+        Self::try_launch(&Launch::new(args, env))
+    }
+
+    /// The same for any way of starting it.
+    pub fn try_launch(launch: &Launch) -> Result<Self, (ExitStatus, Vec<String>)> {
+        let binary = env::var("BINNACLE_TEST_BINARY")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_binnacle-dns").to_owned());
+        let mut words = launch.through.iter().chain([&binary]).chain(&launch.args);
+        let mut command = Command::new(words.next().unwrap());
         command
-            .args(args)
+            .args(words)
             .env("BINNACLE_DNS_LISTEN", "127.0.0.1:0")
             .env("BINNACLE_HTTP_LISTEN", "127.0.0.1:0")
             .env("RUST_LOG", "info,binnacle_dns=debug,hickory_server=warn")
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for (name, value) in env {
+        for (name, value) in &launch.env {
             if value.is_empty() {
                 command.env_remove(name);
             } else {
                 command.env(name, value);
             }
         }
-        let child = command.spawn().expect("cannot start the binary");
+        let mut child = command.spawn().expect("cannot start the binary");
+        let pipe = child.stdout.take().unwrap();
         let unknown = SocketAddr::from(([127, 0, 0, 1], 0));
         let (mut server, lines) = Self::follow(child, "binnacle-dns", unknown, unknown);
+        match launch.stdout {
+            Stdout::Kept => {
+                let kept = server.stdout.clone();
+                thread::spawn(move || {
+                    for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                        kept.lock().unwrap().push(line);
+                    }
+                });
+            }
+            Stdout::Stuck => server.unread = Some(pipe),
+            Stdout::Closed => drop(pipe),
+        }
 
         let deadline = Instant::now() + patience();
         let (mut dns, mut http) = (None, None);
@@ -236,6 +304,8 @@ remote-control:
         let server = Self {
             child,
             log: log.clone(),
+            stdout: Arc::default(),
+            unread: None,
             dns,
             http,
         };
@@ -253,6 +323,25 @@ remote-control:
     /// What the process has logged so far.
     pub fn log(&self) -> Vec<String> {
         self.log.lock().unwrap().clone()
+    }
+
+    /// The lines on standard output so far. Always empty unless they are
+    /// [kept](Stdout::Kept).
+    pub fn stdout(&self) -> Vec<String> {
+        self.stdout.lock().unwrap().clone()
+    }
+
+    /// The memory that the process has in RAM: now, and at most so far, in bytes.
+    /// Linux only.
+    pub fn memory(&self) -> (u64, u64) {
+        let path = format!("/proc/{}/status", self.process_id());
+        let status = std::fs::read_to_string(path).unwrap();
+        let read = |name| {
+            let line = status.lines().find_map(|line| line.strip_prefix(name));
+            let number = line.unwrap().split_whitespace().next().unwrap();
+            number.parse::<u64>().unwrap() * 1024
+        };
+        (read("VmRSS:"), read("VmHWM:"))
     }
 
     /// The processor time that the server has used so far. Linux only.
@@ -277,6 +366,11 @@ remote-control:
     /// The process id, to look the process up in `/proc`.
     pub fn process_id(&self) -> u32 {
         self.child.id()
+    }
+
+    /// Whether the process is still there.
+    pub fn is_running(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_none()
     }
 
     /// Asks one question over UDP.
@@ -314,12 +408,21 @@ remote-control:
 
     /// Sends one datagram and returns the first that comes back, if any.
     pub fn exchange(&self, request: &[u8], timeout: Duration) -> Option<Vec<u8>> {
-        let local = if self.dns.is_ipv4() {
-            "127.0.0.1:0"
-        } else {
-            "[::1]:0"
+        let local = match self.dns {
+            SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
         };
-        let socket = UdpSocket::bind(local).unwrap();
+        self.exchange_from(local, request, timeout)
+    }
+
+    /// The same as a client with another address.
+    pub fn exchange_from(
+        &self,
+        client: IpAddr,
+        request: &[u8],
+        timeout: Duration,
+    ) -> Option<Vec<u8>> {
+        let socket = UdpSocket::bind((client, 0)).unwrap();
         socket.set_read_timeout(Some(timeout)).unwrap();
         socket.connect(self.dns).unwrap();
         socket.send(request).unwrap();
@@ -343,6 +446,11 @@ remote-control:
 
     /// Sends SIGTERM and waits for the process to exit.
     pub fn terminate(mut self) -> ExitStatus {
+        self.stop()
+    }
+
+    /// The same, for a server that is part of something else.
+    pub fn stop(&mut self) -> ExitStatus {
         let status = Command::new("kill")
             .args(["-TERM", &self.child.id().to_string()])
             .status()

@@ -236,7 +236,7 @@ pub struct QueryRecord {
     pub source: Source,
     /// What the allowlist and blocklist found.
     pub policy: PolicyMatch,
-    /// The URL of the first blocklist that matched. Also set for an allowed name
+    /// The label of the first blocklist that matched. Also set for an allowed name
     /// that would have been blocked, so look at `outcome` to tell them apart.
     pub list: Option<Arc<str>>,
     /// The allow rule that matched, as in `example.com` or `*.example.com`,
