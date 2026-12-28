@@ -354,15 +354,16 @@ fn h80_prefetch_refreshes_a_name_shortly_before_it_expires() {
     assert_eq!((ask(&with, EARLY), ask(&lab.server, LATE)), (60, 60));
     let asked = |name| lab.net.count(name, A);
     let (early, late) = (asked(EARLY), asked(LATE));
-    let mut before = 60;
-    // Every answer comes from the cache, and one of them starts the refresh.
+    // Every answer comes from the cache, and one of them starts the refresh. The
+    // next may already have the new TTL, so the lowest is the one that counts.
+    let mut lowest = 60;
     while asked(EARLY) == early {
         sleep(Duration::from_millis(250));
-        before = ask(&with, EARLY);
-        assert!(before > 0 && start.elapsed() < Duration::from_secs(59));
+        lowest = lowest.min(ask(&with, EARLY));
+        assert!(start.elapsed() < Duration::from_secs(59), "no refresh");
         ask(&lab.server, LATE);
     }
-    assert!((4..=7).contains(&before), "refreshed at {before} s");
+    assert!((4..=7).contains(&lowest), "refreshed at {lowest} s");
     // Without the option, the same questions at the same times asked nobody.
     assert_eq!(asked(LATE), late);
     assert!(ask(&lab.server, LATE) <= 7);
