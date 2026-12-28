@@ -162,7 +162,7 @@ impl AsyncWrite for LimitedStream {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
 
@@ -185,6 +185,17 @@ mod tests {
         let error = stream.read_u8().await.unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() >= HTTP_IDLE_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_moves_bytes_stays_open() {
+        let (mut client, mut stream) = silent_client().await;
+        tokio::time::pause();
+        for byte in 0..4 {
+            tokio::time::advance(HTTP_IDLE_TIMEOUT * 3 / 4).await;
+            client.write_u8(byte).await.unwrap();
+            assert_eq!(stream.read_u8().await.unwrap(), byte);
+        }
     }
 
     #[tokio::test]

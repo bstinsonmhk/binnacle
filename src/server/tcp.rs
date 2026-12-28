@@ -60,22 +60,23 @@ pub async fn serve(
             }
         };
         tokio::spawn(converse(
+            slot,
             stream,
             peer,
             Arc::clone(&edge),
             stop.clone(),
-            slot,
         ));
     }
 }
 
-/// Serves one connection until either side has had enough.
+/// Serves one connection until either side has had enough. The slot comes first,
+/// so that it is freed after the connection is closed.
 async fn converse(
+    _slot: Slot,
     mut stream: TcpStream,
     peer: SocketAddr,
     edge: Arc<Edge>,
     mut stop: StopSignal,
-    _slot: Slot,
 ) {
     // Responses are written in one piece, so there is nothing to wait for.
     let _ = stream.set_nodelay(true);

@@ -21,8 +21,8 @@ pub use self::{
     allowlist::Allowlist,
     blocklist::Blocklist,
     context::{
-        Origin, Outcome, PolicyMatch, QueryContext, QueryRecord, Rule, Source, Stage, Transport,
-        Verdict,
+        FAILURE_REASONS, Origin, Outcome, PolicyMatch, QueryContext, QueryRecord, Rule, Source,
+        Stage, Transport, Verdict,
     },
     local_zone::LocalZone,
 };

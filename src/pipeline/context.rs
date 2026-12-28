@@ -240,9 +240,27 @@ pub struct QueryRecord {
     pub error: Option<AnswerError>,
 }
 
+/// Everything [`QueryRecord::failure_reason`] can say, so that metrics can show
+/// a reason before it first happens.
+pub const FAILURE_REASONS: [&str; 11] = [
+    "dnssec_bogus",
+    "dnssec_expired",
+    "dnssec_not_yet_valid",
+    "timeout",
+    "unreachable",
+    "upstream_refused",
+    "upstream_failed",
+    "limit_exceeded",
+    "internal",
+    "shed",
+    "deadline",
+];
+
 impl QueryRecord {
     /// Why the query failed, as a label that never changes its meaning: metrics
     /// use it now, the query log and events will. `None` unless it failed.
+    ///
+    /// A new reason has to be added to [`FAILURE_REASONS`] as well.
     ///
     /// Finer than the extended error where an operator would act differently.
     pub fn failure_reason(&self) -> Option<&'static str> {
@@ -348,6 +366,7 @@ mod tests {
             (Deadline, None, "deadline"),
         ] {
             let error: AnswerError = error;
+            assert!(FAILURE_REASONS.contains(&reason));
             assert_eq!(failed(error, extended).failure_reason(), Some(reason));
         }
         let mut answered = failed(ResolveError::Timeout, None);

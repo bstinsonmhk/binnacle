@@ -1,15 +1,18 @@
+use std::sync::Mutex;
+
 use async_trait::async_trait;
 use hickory_proto::{
     op::Query,
     rr::{
         Name,
-        rdata::{A, NULL, TXT},
+        rdata::{A, NULL, SOA, TXT},
     },
 };
 
 use super::*;
 use crate::{
     cache::CachingResolver,
+    pipeline::Filter,
     resolve::{ResolveError, ResolveRequest, Resolver},
 };
 
@@ -27,12 +30,34 @@ impl Resolver for Fixed {
 }
 
 fn edge(result: Result<Reply, ResolveError>) -> Edge {
+    edge_with(result, Notes::default())
+}
+
+fn edge_with(result: Result<Reply, ResolveError>, notes: Notes) -> Edge {
     let answers = CachingResolver::new(Arc::new(Fixed(result)));
+    let mut pipeline = Pipeline::new(answers.clone());
+    pipeline.local_zone = Box::new(notes);
     Edge::new(
         AccessList::new(vec!["192.168.0.0/16".parse().unwrap()]),
-        Arc::new(Pipeline::new(answers.clone())),
+        Arc::new(pipeline),
         Arc::new(Metrics::new(answers)),
     )
+}
+
+/// The first stage of the pipeline: passes every query on, and notes what the
+/// edge made of it.
+#[derive(Clone, Default)]
+struct Notes(Arc<Mutex<Vec<Note>>>);
+
+type Note = (IpAddr, Transport, Question, QueryFlags);
+
+impl Filter for Notes {
+    fn check(&self, context: &mut QueryContext) -> Option<Reply> {
+        let question = context.question.clone();
+        let note = (context.client, context.transport, question, context.flags);
+        self.0.lock().unwrap().push(note);
+        None
+    }
 }
 
 fn name() -> Name {
@@ -75,8 +100,10 @@ fn signed_reply(dnssec: DnssecStatus) -> Reply {
     }
 }
 
+/// Always with the same id: `Message::query` chooses one at random, and then the
+/// seed of the fuzz test would not say which packets it sent.
 fn query(record_type: RecordType) -> Message {
-    let mut request = Message::query();
+    let mut request = Message::new(0x1234, MessageType::Query, OpCode::Query);
     request.metadata.recursion_desired = true;
     request.add_query(Query::query(name(), record_type));
     request
@@ -204,6 +231,21 @@ async fn bogus_data_reaches_only_clients_that_validate() {
     let shown = ask(&edge, &request).await;
     assert_eq!(shown.metadata.response_code, ResponseCode::NoError);
     assert_eq!(shown.answers.len(), 1);
+    // The answer is in the cache now, and still withheld from the others.
+    request.metadata.checking_disabled = false;
+    let bytes = send(&edge, &request, CLIENT, Transport::Tcp).await;
+    let withheld = Message::from_vec(&bytes).unwrap();
+    assert_eq!(withheld.metadata.response_code, ResponseCode::ServFail);
+    assert!(withheld.answers.is_empty() && withheld.authorities.is_empty());
+}
+
+#[tokio::test]
+async fn a_withheld_answer_keeps_its_specific_reason() {
+    let reply = signed_reply(DnssecStatus::Bogus).with_error(ExtendedError::SignatureExpired);
+    let edge = edge(Ok(reply));
+    let response = ask(&edge, &with_edns(query(RecordType::A), |_| {})).await;
+    assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+    assert_eq!(extended_error(&response), Some(vec![0, 7]));
 }
 
 #[tokio::test]
@@ -226,7 +268,7 @@ async fn requests_we_do_not_look_up() {
     let of_type = |code: u16| query(RecordType::from(code));
     let mut notify = plain();
     notify.metadata.op_code = OpCode::Notify;
-    let mut chaos = Message::query();
+    let mut chaos = Message::new(0x1234, MessageType::Query, OpCode::Query);
     chaos.metadata.recursion_desired = true;
     let mut version_bind = Query::query("version.bind.".parse().unwrap(), RecordType::TXT);
     version_bind.set_query_class(DNSClass::CH);
@@ -291,6 +333,9 @@ async fn any_gets_a_minimal_answer() {
         panic!("{response}");
     };
     assert_eq!(answer.name, name());
+    // Long enough that clients do not ask again and again.
+    assert_eq!(answer.ttl, ANY_TTL);
+    const { assert!(ANY_TTL >= 60) };
     assert!(matches!(&answer.data, RData::HINFO(hinfo) if *hinfo.cpu == *b"RFC8482"));
     assert_eq!(rejected(&edge, "any"), 1);
 }
@@ -319,6 +364,118 @@ async fn strangers_are_refused_before_the_pipeline() {
     let malformed = &request.to_vec().unwrap()[..15];
     let peer = STRANGER.parse().unwrap();
     assert_eq!(edge.respond(malformed, peer, Transport::Udp).await, None);
+    let mut two = request.clone();
+    two.add_query(Query::query(name(), RecordType::AAAA));
+    let two = two.to_vec().unwrap();
+    assert_eq!(edge.respond(&two, peer, Transport::Udp).await, None);
+}
+
+/// The last label of a name can be a pointer to somewhere earlier in the message,
+/// and for the first name that is the header. Written out, it is longer.
+#[tokio::test]
+async fn a_refusal_cannot_amplify_a_crafted_name() {
+    let edge = edge(Ok(signed_reply(DnssecStatus::Secure)));
+    let peer = STRANGER.parse().unwrap();
+    let mut longest = 0;
+    for with_edns in [false, true] {
+        for id_length in 1..=9 {
+            for pointer in 0..12 {
+                // An id that reads as a label of `id_length` bytes.
+                let additionals = u8::from(with_edns);
+                let mut request = vec![id_length, 9, 1, 0, 0, 1, 0, 0, 0, 0, 0, additionals];
+                request.extend([1, b'x', 0xc0, pointer, 0, 1, 0, 1]);
+                if with_edns {
+                    request.extend([0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0]);
+                }
+                let Ok(parsed) = Message::from_vec(&request) else {
+                    continue;
+                };
+                longest = longest.max(parsed.queries[0].name().len());
+                let response = edge.respond(&request, peer, Transport::Udp).await.unwrap();
+                assert!(
+                    response.len() <= request.len() + REFUSAL_GROWTH * usize::from(with_edns),
+                    "{} bytes for {request:02x?}",
+                    response.len()
+                );
+                let response = Message::from_vec(&response).unwrap();
+                assert_eq!(response.metadata.response_code, ResponseCode::Refused);
+                assert!(!response.metadata.recursion_available);
+            }
+        }
+    }
+    // As written, the name takes 4 bytes. Otherwise nothing has been tested.
+    assert!(longest > 4 + REFUSAL_GROWTH, "{longest}");
+
+    // The worst case is the shortest question with EDNS: 34 bytes for 28.
+    let mut root = Message::new(0, MessageType::Query, OpCode::Query);
+    root.add_query(Query::query(Name::root(), RecordType::A));
+    let root = with_edns(root, |_| {}).to_vec().unwrap();
+    let response = edge.respond(&root, peer, Transport::Udp).await.unwrap();
+    assert_eq!((response.len(), root.len()), (34, 28));
+}
+
+/// One bit at a time, so that two that are mixed up cannot cancel out.
+#[tokio::test]
+async fn the_pipeline_learns_what_the_request_says() {
+    let notes = Notes::default();
+    let edge = edge_with(Ok(signed_reply(DnssecStatus::Insecure)), notes.clone());
+    for (bit, transport, peer) in [
+        (0, Transport::Udp, CLIENT),
+        (1, Transport::Tcp, "192.168.9.9:1"),
+        (2, Transport::Udp, "[::ffff:192.168.1.7]:40000"),
+        (3, Transport::Udp, CLIENT),
+    ] {
+        let flags = QueryFlags {
+            dnssec_ok: bit == 1,
+            checking_disabled: bit == 2,
+            authentic_data: bit == 3,
+            recursion_desired: true,
+        };
+        let mut request = with_edns(query(RecordType::MX), |edns| {
+            edns.set_dnssec_ok(flags.dnssec_ok);
+        });
+        request.metadata.checking_disabled = flags.checking_disabled;
+        request.metadata.authentic_data = flags.authentic_data;
+        send(&edge, &request, peer, transport).await;
+
+        let question = Question {
+            name: "www.example.com.".parse().unwrap(),
+            record_type: RecordType::MX,
+            class: DNSClass::IN,
+        };
+        let client = peer.parse::<SocketAddr>().unwrap().ip().to_canonical();
+        let noted = notes.0.lock().unwrap().pop();
+        assert_eq!(noted, Some((client, transport, question, flags)));
+    }
+}
+
+#[tokio::test]
+async fn a_negative_answer_keeps_its_soa_in_the_authority_section() {
+    let root = Name::root();
+    let soa = SOA::new(root.clone(), root.clone(), 1, 1, 1, 1, 60);
+    let edge = edge(Ok(Reply {
+        authorities: vec![Record::from_rdata(root, 60, RData::SOA(soa))],
+        ..Reply::empty(ResponseCode::NXDomain)
+    }));
+    let response = ask(&edge, &query(RecordType::A)).await;
+    assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
+    assert!(response.metadata.recursion_available);
+    assert!(!response.metadata.authoritative);
+    assert!(response.answers.is_empty());
+    assert_eq!(types(&response.authorities), [RecordType::SOA]);
+}
+
+#[tokio::test]
+async fn a_response_says_what_we_accept_and_whether_the_data_is_ours() {
+    for authoritative in [false, true] {
+        let edge = edge(Ok(Reply {
+            authoritative,
+            ..signed_reply(DnssecStatus::Insecure)
+        }));
+        let response = ask(&edge, &with_edns(query(RecordType::A), |_| {})).await;
+        assert_eq!(response.metadata.authoritative, authoritative);
+        assert_eq!(response.edns.unwrap().max_payload(), 1232);
+    }
 }
 
 #[tokio::test]
@@ -366,6 +523,8 @@ async fn udp_responses_fit_what_the_client_can_take() {
         assert!(bytes.len() <= limit, "{} > {limit}", bytes.len());
         let response = Message::from_vec(&bytes).unwrap();
         assert!(response.metadata.truncation);
+        // Part of a record set is not authentic data.
+        assert!(!response.metadata.authentic_data);
         // What fits is sent, and EDNS always fits.
         assert!(!response.answers.is_empty());
         assert_eq!(response.edns.is_some(), request.edns.is_some());
@@ -373,6 +532,7 @@ async fn udp_responses_fit_what_the_client_can_take() {
         let bytes = send(&edge, &request, CLIENT, Transport::Tcp).await;
         let response = Message::from_vec(&bytes).unwrap();
         assert!(!response.metadata.truncation);
+        assert_eq!(response.metadata.authentic_data, request.edns.is_some());
         assert_eq!(response.answers.len(), 40);
     }
 }
@@ -525,7 +685,7 @@ async fn no_packet_breaks_the_edge() {
                 assert_eq!(response.metadata.response_code, ResponseCode::Refused);
                 // Hardly larger than the request, or it could be used in attacks.
                 assert!(
-                    bytes.len() <= packet.len() + 6,
+                    bytes.len() <= packet.len() + REFUSAL_GROWTH,
                     "{} bytes for {context}",
                     bytes.len()
                 );

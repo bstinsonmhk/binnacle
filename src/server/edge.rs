@@ -39,8 +39,16 @@ const MAX_UDP_PAYLOAD: u16 = 1232;
 /// (RFC 1035 section 4.2.1), and the least anybody can say (RFC 6891).
 const MIN_UDP_PAYLOAD: u16 = 512;
 
+/// Where the AD bit is in a message (RFC 4035 section 3).
+const AD_BYTE: usize = 3;
+const AD_BIT: u8 = 0b0010_0000;
+
 /// The option code of Extended DNS Errors (RFC 8914).
 const EXTENDED_ERROR_OPTION: u16 = 15;
+
+/// How much larger than a request with EDNS its refusal may be: the size of an
+/// Extended DNS Error. Without EDNS it may not be larger at all.
+const REFUSAL_GROWTH: usize = 6;
 
 /// How long clients may keep our answer to an ANY query, in seconds.
 const ANY_TTL: u32 = 3600;
@@ -97,6 +105,7 @@ impl Edge {
         transport: Transport,
     ) -> Option<Vec<u8>> {
         // Shorter than a header: there is not even an id to reply to.
+        let request_size = request.len();
         let Ok(header) = Header::read(&mut BinDecoder::new(request)) else {
             self.metrics.reject(Rejection::Malformed);
             return None;
@@ -109,15 +118,28 @@ impl Edge {
         let allowed = self.allows(peer.ip());
         let request = match Message::from_vec(request) {
             Ok(request) if allowed => request,
-            // Refusing out loud is safe: a refusal repeats the one question and
-            // adds at most 6 bytes, so it is useless for amplification. Silence
-            // would cost a misconfigured device a timeout per query and leave its
-            // owner without a clue.
+            // Refusing out loud is safe, because a refusal is hardly larger than
+            // the request and so is useless for amplification. Silence would cost
+            // a misconfigured device a timeout per query and leave its owner
+            // without a clue.
             Ok(request) if request.queries.len() == 1 => {
                 self.metrics.reject(Rejection::ClientNotAllowed);
                 let reply =
                     Reply::empty(ResponseCode::Refused).with_error(ExtendedError::Prohibited);
-                return write(&request, &reply, transport, Recursion::Denied);
+                // A name can end in a pointer into the header, and is longer once
+                // it is written out. No real client does that, so it can do
+                // without its question.
+                let growth = if request.edns.is_some() {
+                    REFUSAL_GROWTH
+                } else {
+                    0
+                };
+                return write(&request, &reply, transport, Recursion::Denied)
+                    .filter(|response| response.len() <= request_size + growth)
+                    .or_else(|| {
+                        let denied = Recursion::Denied;
+                        header_only(&header.metadata, ResponseCode::Refused, denied)
+                    });
             }
             Ok(_) => {
                 self.metrics.reject(Rejection::ClientNotAllowed);
@@ -127,7 +149,13 @@ impl Edge {
                 self.metrics.reject(Rejection::Malformed);
                 tracing::debug!(client = %peer, %error, "malformed request");
                 return allowed
-                    .then(|| header_only(&header.metadata, ResponseCode::FormErr))
+                    .then(|| {
+                        header_only(
+                            &header.metadata,
+                            ResponseCode::FormErr,
+                            Recursion::Available,
+                        )
+                    })
                     .flatten();
             }
         };
@@ -289,7 +317,16 @@ fn write(
         &mut encoder,
     );
     match result {
-        Ok(_) => Some(bytes),
+        Ok(header) => {
+            // AD vouches for whole record sets, and what was cut off may leave
+            // part of one. Clients that care ask again over TCP and get it there.
+            if header.metadata.truncation
+                && let Some(flags) = bytes.get_mut(AD_BYTE)
+            {
+                *flags &= !AD_BIT;
+            }
+            Some(bytes)
+        }
         Err(error) => {
             tracing::debug!(%error, "cannot encode a response");
             header_only(
@@ -300,6 +337,7 @@ fn write(
                     }
                     code => code,
                 },
+                recursion,
             )
         }
     }
@@ -314,10 +352,14 @@ fn is_dnssec_type(record_type: RecordType) -> bool {
 }
 
 /// Writes a response with nothing but a header.
-fn header_only(request: &Metadata, response_code: ResponseCode) -> Option<Vec<u8>> {
+fn header_only(
+    request: &Metadata,
+    response_code: ResponseCode,
+    recursion: Recursion,
+) -> Option<Vec<u8>> {
     let mut metadata = Metadata::response_from_request(request);
     metadata.response_code = response_code;
-    metadata.recursion_available = true;
+    metadata.recursion_available = recursion == Recursion::Available;
     let header = Header {
         metadata,
         counts: HeaderCounts::default(),

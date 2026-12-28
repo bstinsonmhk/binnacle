@@ -830,7 +830,43 @@ fn shutdown_finishes_queries_in_progress() {
     let response = read_framed(&mut tcp).unwrap();
     assert_eq!(response.metadata.response_code, ResponseCode::NoError);
     assert_closed(&mut tcp);
+    // Nobody listens any more, on either transport.
     assert!(TcpStream::connect(dns).is_err());
+    UdpSocket::bind(dns).unwrap();
+}
+
+/// Without a UDP query, which would keep the server waiting as well.
+#[test]
+fn shutdown_finishes_a_query_over_tcp() {
+    let InProcess {
+        runtime,
+        server,
+        dns,
+        ..
+    } = InProcess::start();
+    let mut tcp = tcp_client([127, 0, 0, 1], dns);
+    let slow = question("slow.example.", RecordType::A).to_vec().unwrap();
+    tcp.write_all(&framed(&slow)).unwrap();
+    thread::sleep(Duration::from_millis(100));
+
+    assert!(runtime.block_on(server.stop(TIMEOUT)));
+    // What has not been sent by now never will be.
+    runtime.shutdown_background();
+    let response = read_framed(&mut tcp).unwrap();
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+}
+
+#[test]
+fn the_longest_names_can_be_asked_for() {
+    let server = InProcess::start();
+    let label = "x".repeat(61);
+    let name = format!("{label}.{label}.{label}.{label}.");
+    let request = question(&name, RecordType::ANY);
+    assert!(request.to_vec().unwrap().len() > 250);
+    let response = exchange(&udp_client([127, 0, 0, 1], server.dns), &request);
+    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(response.queries, request.queries);
+    server.runtime.shutdown_background();
 }
 
 #[test]
