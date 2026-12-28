@@ -2,12 +2,19 @@
 # Starts the image the way it will be deployed and proves that the restrictions
 # took effect. Every CI job that runs the container uses this script.
 #
-# Usage: run.sh NAME IMAGE DNS_ADDRESS:PORT HTTP_ADDRESS:PORT [docker run option...]
+# Usage: run.sh NAME IMAGE DNS_ADDRESS:PORT HTTP_ADDRESS:PORT \
+#            [docker run option...] [-- argument of binnacle-dns...]
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 
 name=$1 image=$2 dns=$3 http=$4
 shift 4
+options=()
+while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
+    options+=("$1")
+    shift
+done
+[ "$#" = 0 ] || shift
 
 fail() {
     annotate error "Container baseline" "$1"
@@ -22,7 +29,7 @@ docker run --detach --name "$name" \
     --sysctl net.ipv4.ip_unprivileged_port_start=1024 \
     --publish "$dns:1053/udp" --publish "$dns:1053/tcp" \
     --publish "$http:8080/tcp" \
-    "$@" "$image"
+    "${options[@]}" "$image" "$@"
 
 for _ in $(seq 50); do
     [ "$(docker inspect --format '{{.State.Running}}' "$name")" = true ] ||

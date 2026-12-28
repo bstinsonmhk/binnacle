@@ -1,7 +1,8 @@
 //! Recursion against a fake internet in the test process. Needs no network.
 //!
 //! Test names start with their id in the milestone 1 test plan (`h10_...`), or
-//! with the security requirement they cover (`m5_...`).
+//! with the security requirement they cover (`m5_...`). In the modules about
+//! blocking and the query log the ids are those of the milestone 2 plan.
 //!
 //! Neither NS records nor Hickory's root list can carry a port, so the fake
 //! servers share one unprivileged port, given to the binary as `--upstream-port`,
@@ -26,13 +27,20 @@ mod common;
 
 mod ask;
 mod fake;
+mod filtering;
+mod interface;
 
 mod attack2;
 mod attacks;
+mod blocking;
 mod cache;
 mod canary;
 mod dnssec;
+mod events;
+mod hostile_lists;
 mod limits;
 mod listener;
 mod metrics;
+mod query_log;
 mod recursion;
+mod refresh;
