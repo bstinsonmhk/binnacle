@@ -1,0 +1,11 @@
+; An unsigned leaf below an NSEC zone.
+$TTL 300
+@          SOA    ns1 admin 1 3600 600 86400 300
+@          NS     ns1
+ns1        A      127.66.0.12
+www        A      192.0.2.6
+www        TXT    "plain"
+alias      CNAME  www
+tonx       CNAME  missing
+signed     CNAME  www.nsec.test.
+a.b.ent    A      192.0.2.7

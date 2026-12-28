@@ -1,0 +1,5 @@
+; plain.lab. Written by regenerate.py. Do not edit.
+ns1.plain.lab. 300 1 7f42000d ; A 127.66.0.13
+plain.lab. 300 2 036e733105706c61696e036c616200 ; NS ns1.plain.lab.
+plain.lab. 300 6 036e733105706c61696e036c6162000561646d696e05706c61696e036c6162000000000100000e1000000258000151800000012c ; SOA ns1.plain.lab. admin.plain.lab. 1 3600 600 86400 300
+www.plain.lab. 300 1 c0000208 ; A 192.0.2.8

@@ -1,0 +1,9 @@
+; The root. Delegations carry no DS: signing adds it.
+$TTL 300
+@          SOA    a.rootsrv. admin. 1 3600 600 86400 300
+@          NS     a.rootsrv.
+a.rootsrv  A      127.66.0.1
+test       NS     ns1.test.
+ns1.test   A      127.66.0.2
+lab        NS     ns1.lab.
+ns1.lab    A      127.66.0.3

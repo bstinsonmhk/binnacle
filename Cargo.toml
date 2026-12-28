@@ -49,8 +49,9 @@ hickory-server = { version = "=0.26.4", default-features = false }
 proptest = { version = "1", default-features = false, features = ["std"] }
 # Signs the fake zones in src/resolve/fake.rs; Hickory takes its timestamps.
 time = "0.3"
-# test-util lets the cache tests reach a deadline without waiting for it.
-tokio = { version = "1", features = ["test-util"] }
+# test-util lets the cache tests reach a deadline without waiting for it. The fake
+# name servers of the hermetic suite read and write TCP with io-util.
+tokio = { version = "1", features = ["io-util", "test-util"] }
 
 [lints.rust]
 unsafe_code = "forbid"
