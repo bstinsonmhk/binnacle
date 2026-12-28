@@ -25,7 +25,9 @@
 #
 # Left out on purpose: names that Unbound answers from built-in local zones
 # (invalid., test., onion., home.arpa., private reverse zones), and test domains
-# that others report as unreliable (fail01.dnssec.works, servfail.nl).
+# that others report as unreliable (fail01.dnssec.works, servfail.nl). The names
+# below test.dnssec-tools.org are gone: on 2026-12-28 all of them, good and bad,
+# were unsigned and empty, or timed out.
 
 groups:
   positive:
@@ -195,9 +197,11 @@ groups:
         expect:
           rcode: NOERROR
         covers: "CNAME across zones"
+      # github.com returns one address at a time and caches keep it for a minute, so two
+      # correct resolvers can disagree on it for the whole test. Compare the chain only.
       - id: P14
         name: "www.github.com."
-        mode: chain
+        mode: shape
         source: M
         gate: false
         expect:
@@ -224,7 +228,7 @@ groups:
         covers: "long CDN chain, geo-steered"
       - id: P17
         name: "wWw.GiThUb.CoM."
-        mode: chain
+        mode: shape
         source: M
         gate: false
         expect:
@@ -407,15 +411,27 @@ groups:
           rcode: NXDOMAIN
           ad: true
         covers: "signed zone"
+      # Seen on 2026-12-28: github.com answers NOERROR without records for names that do
+      # not exist, not NXDOMAIN.
       - id: N03
         name: "binnacle-qe-nx.github.com."
         mode: exact
         source: M
         gate: false
         expect:
+          rcode: NOERROR
+          ad: false
+          answer: none
+        covers: "unsigned zone without NXDOMAIN"
+      - id: N03-nx
+        name: "binnacle-qe-nx.google.com."
+        mode: exact
+        source: M
+        gate: false
+        expect:
           rcode: NXDOMAIN
           ad: false
-        covers: "unsigned zone"
+        covers: "NXDOMAIN, unsigned zone"
       - id: N04
         name: "foo.nsec3-iter-0.extended-dns-errors.com."
         mode: exact
@@ -648,21 +664,3 @@ groups:
         cd: loose
         expect:
           rcode: SERVFAIL
-      - id: B14
-        names: [badsign-a, nosig-a, pastdate-a, futuredate-a, baddata-a]
-        under: test.dnssec-tools.org.
-        mode: exact
-        source: R
-        gate: false
-        cd: loose
-        expect:
-          rcode: SERVFAIL
-        covers: "may no longer exist"
-      - id: B14-good
-        name: "good-a.test.dnssec-tools.org."
-        mode: exact
-        source: R
-        gate: false
-        expect:
-          rcode: NOERROR
-          ad: true
