@@ -46,8 +46,9 @@ pub trait Resolver: Send + Sync + 'static {
     ///   [`DnssecStatus::Bogus`](crate::dns::DnssecStatus::Bogus), whatever CD
     ///   says. The pipeline alone decides who may see it. When validation fails
     ///   and there is no data to show, return [`ResolveError::Bogus`].
-    /// - The call returns within a few seconds. Clients give up after about
-    ///   five, and nothing above this trait imposes a deadline.
+    /// - The call returns within a few seconds. The cache drops it after
+    ///   [`RESOLVE_DEADLINE`](crate::cache::RESOLVE_DEADLINE), and with it
+    ///   whatever was learned about the cause of the delay.
     /// - It never panics, whatever the network sends.
     async fn resolve(&self, request: &ResolveRequest) -> Result<Reply, ResolveError>;
 }
