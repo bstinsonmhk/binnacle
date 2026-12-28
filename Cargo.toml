@@ -26,6 +26,8 @@ hickory-proto = { version = "=0.26.4", default-features = false, features = ["st
 hickory-resolver = { version = "=0.26.4", default-features = false, features = ["tokio", "recursor", "dnssec-ring"] }
 hickory-server = { version = "=0.26.4", default-features = false }
 ipnet = "2.11"
+# The answer cache. hickory-resolver already builds it with the same feature.
+moka = { version = "0.12", default-features = false, features = ["sync"] }
 # Not used directly. Hickory asks for once_cell's critical-section backend and
 # leaves it to somebody else to turn on "std"; without it the binary does not link.
 once_cell = { version = "1.20", default-features = false, features = ["std"] }
@@ -34,6 +36,10 @@ thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+
+[dev-dependencies]
+# test-util lets the cache tests reach a deadline without waiting for it.
+tokio = { version = "1", features = ["test-util"] }
 
 [lints.rust]
 unsafe_code = "forbid"
