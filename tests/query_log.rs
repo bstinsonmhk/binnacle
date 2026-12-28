@@ -205,7 +205,12 @@ fn a_query_is_in_the_log_and_on_stdout_with_the_same_id() {
     let state_flag = format!("--state-dir={}", state.display());
     let mut server = Server::start(
         &directory,
-        &[&state_flag, "--query-events", "--instance-name=node-1"],
+        &[
+            &state_flag,
+            "--query-log",
+            "--query-events",
+            "--instance-name=node-1",
+        ],
     );
     server.ask("private-name.example.");
     server.ask("other.example.");
@@ -282,6 +287,7 @@ fn the_log_says_which_list_blocked_a_name() {
         &directory,
         &[
             &format!("--state-dir={}", state.display()),
+            "--query-log",
             &format!("--blocklist=domains={list}"),
             "--allow=fine.example.com",
             "--allow-http-blocklists",
@@ -316,7 +322,7 @@ fn the_log_says_which_list_blocked_a_name() {
 fn a_query_still_waiting_for_its_batch_is_stored_at_shutdown() {
     let directory = directory("shutdown");
     let state = format!("--state-dir={}", directory.display());
-    let mut server = Server::start(&directory, &[&state, "--anonymise-clients"]);
+    let mut server = Server::start(&directory, &[&state, "--query-log", "--anonymise-clients"]);
     server.wait_for("binnacle_query_log_up", 1.0);
     server.ask("last.example.");
     let took = server.terminate();
@@ -331,8 +337,12 @@ fn a_query_still_waiting_for_its_batch_is_stored_at_shutdown() {
 #[test]
 fn nothing_is_stored_or_printed_unless_asked_for() {
     let directory = directory("off");
-    let mut server = Server::start(&directory, &[]);
-    server.logs(&|line| line.contains("query log is off") && line.contains("--state-dir"));
+    let state = directory.join("state");
+    fs::create_dir(&state).unwrap();
+    // The directory alone is for blocklists.
+    let flag = format!("--state-dir={}", state.display());
+    let mut server = Server::start(&directory, &[&flag]);
+    server.logs(&|line| line.contains("query log is off"));
     server.ask("private-name.example.");
     assert_eq!(server.metric("binnacle_query_log_up"), None);
     let mut stdout = server.stdout();
@@ -340,6 +350,19 @@ fn nothing_is_stored_or_printed_unless_asked_for() {
     let mut text = String::new();
     stdout.read_to_string(&mut text).unwrap();
     assert_eq!(text, "");
+    assert!(!state.join(FILE_NAME).exists());
+}
+
+#[test]
+fn a_query_log_without_a_directory_is_refused_at_startup() {
+    let output = Command::new(env!("CARGO_BIN_EXE_binnacle-dns"))
+        .env("BINNACLE_QUERY_LOG", "true")
+        .env_remove("BINNACLE_STATE_DIR")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("--state-dir"), "{error}");
 }
 
 #[test]
@@ -348,7 +371,7 @@ fn dns_works_without_a_usable_state_directory() {
     let state = directory.join("state");
     fs::write(&state, "a file, not a directory").unwrap();
     let flag = format!("--state-dir={}", state.display());
-    let mut server = Server::start(&directory, &[&flag]);
+    let mut server = Server::start(&directory, &[&flag, "--query-log"]);
     server.logs(&|line| line.contains("ERROR") && line.contains("cannot use the query log"));
     server.ask("one.example.");
     assert_eq!(server.metric("binnacle_query_log_up"), Some(0.0));

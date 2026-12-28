@@ -30,7 +30,7 @@ Even once Binnacle is finished, these remain the better choice if one server is 
 
 ## Quick start
 
-You need a current stable Rust and a C compiler. Binnacle must be able to reach the internet on port 53, over UDP and TCP.
+You need Rust 1.89 or later and a C compiler. Binnacle must be able to reach the internet on port 53, over UDP and TCP.
 
 ```sh
 cargo build --release
@@ -50,7 +50,7 @@ curl http://127.0.0.1:8080/metrics
 
 ### Block ads
 
-Name a list, and a directory to keep a copy of it. The directory also gets a [log of all queries](#logs-and-privacy), unless you add `--no-query-log`:
+Name a list, and a directory to keep a copy of it:
 
 ```sh
 mkdir -p state
@@ -82,7 +82,7 @@ docker run -d --name binnacle \
 
 Replace `192.168.1.10` with the address of your machine. Inside the container Binnacle listens on port 1053, runs as a normal user and needs no capabilities. Flags go after the image name. There is no Helm chart yet.
 
-To keep copies of blocklists and a [log of all queries](#logs-and-privacy), mount a directory that user 65532 can write to:
+To keep copies of blocklists, or a [query log](#logs-and-privacy), mount a directory that user 65532 can write to:
 
 ```sh
 mkdir -p state && sudo chown 65532 state
@@ -98,7 +98,8 @@ mkdir -p state && sudo chown 65532 state
 | `BINNACLE_HTTP_LISTEN` | `ip:port` for metrics and health | `127.0.0.1:8080`; the image sets `0.0.0.0:8080` |
 | `BINNACLE_BLOCKLISTS` | Blocklists, separated by spaces or commas; added to those from `--blocklist` | none |
 | `BINNACLE_ALLOW` | Names never to block, likewise; added to those from `--allow` | none |
-| `BINNACLE_STATE_DIR` | Directory for the query log and copies of blocklists; `--state-dir` wins | none: nothing is stored |
+| `BINNACLE_STATE_DIR` | Directory for copies of blocklists, and for the query log if it is on; `--state-dir` wins | none: nothing is stored |
+| `BINNACLE_QUERY_LOG` | `true` keeps a log of all queries, like `--query-log`. Needs a state directory. | `false` |
 | `BINNACLE_INSTANCE_NAME` | Name of this instance in the query log; `--instance-name` wins | the host name |
 | `RUST_LOG` | What to log, to stderr | `info` |
 
@@ -161,15 +162,15 @@ This listener has no authentication, and the client list does not apply to it. I
 
 By default, Binnacle does not record who asks or what they ask for. Two options do:
 
-- **`--state-dir DIR` turns on the query log**, an SQLite file with every query and the address of the client. It keeps 30 days and at most 1 GiB; `--query-log-days` and `--query-log-max-mib` change that. Only the user that runs Binnacle can read the file. `--no-query-log` keeps it off.
+- **`--query-log` keeps a query log**, an SQLite file with every query and the address of the client. It needs `--state-dir` for a place to put it. It keeps 30 days and at most 1 GiB; `--query-log-days` and `--query-log-max-mib` change that. Only the user that runs Binnacle can read the file.
 - **`--query-events` prints every query as JSON** on stdout, where container platforms collect it.
 
 `--anonymise-clients` shortens the addresses in both to their network. If the log cannot be written, DNS goes on without it. [docs/reference.md](docs/reference.md#query-log) has the columns and what happens when the disk is full.
 
-In a container, a named volume saves you the `chown`. The image declares one at `/state`, but stores nothing until you name the directory:
+In a container, a named volume saves you the `chown`. The image declares one at `/state`, but stores nothing until you ask for it:
 
 ```sh
-docker run ... -v binnacle-state:/state -e BINNACLE_STATE_DIR=/state binnacle-dns
+docker run ... -v binnacle-state:/state binnacle-dns --state-dir /state --query-log
 ```
 
 Debug logging does both: `RUST_LOG=debug` and `RUST_LOG=info,binnacle_dns=debug` write names that are looked up and some client addresses. So can naming a Hickory library, as in `hickory_resolver=warn`, but a general level such as `debug` leaves those libraries silent.

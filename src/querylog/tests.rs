@@ -6,7 +6,10 @@ use super::{
 };
 
 fn config() -> QueryLogConfig {
-    QueryLogConfig::default()
+    QueryLogConfig {
+        enabled: true,
+        ..QueryLogConfig::default()
+    }
 }
 
 #[tokio::test]
@@ -22,12 +25,9 @@ async fn without_a_state_directory_nothing_is_stored_or_counted() {
 }
 
 #[tokio::test]
-async fn the_log_can_be_turned_off_although_there_is_a_directory() {
+async fn a_state_directory_alone_does_not_start_the_log() {
     let directory = Directory::new();
-    let config = QueryLogConfig {
-        enabled: false,
-        ..config()
-    };
+    let config = QueryLogConfig::default();
     let logs = start(
         None,
         Some(directory.path()),

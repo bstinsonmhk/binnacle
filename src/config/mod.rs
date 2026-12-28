@@ -45,6 +45,7 @@ Environment:
                          commas. Added to those of the flags.
   BINNACLE_ALLOW         Allowed names, as for --allow, likewise
   BINNACLE_STATE_DIR     The same as --state-dir, which wins
+  BINNACLE_QUERY_LOG     true does the same as --query-log [default: false]
   RUST_LOG               Log filter, for example info,binnacle_dns=debug. Libraries
                          that log query names are silent unless named, for
                          example with hickory_resolver=warn.
@@ -56,17 +57,19 @@ Options:
                          global IPv6 addresses need this; name your private
                          networks too, because the default no longer applies.
 
-  --state-dir DIR        Keep the query log here, and the last good copy of each
-                         blocklist, so that a restart without a network still
-                         blocks. [default: none, which also means no query log]
+  --state-dir DIR        Keep the last good copy of each blocklist here, so that a
+                         restart without a network still blocks. The query log
+                         goes here too, if it is on. [default: none]
   --instance-name NAME   What to call this instance in the query log and in events
                          [default: the host name]
-  --no-query-log         Do not keep a query log, even with a state directory
+  --query-log            Keep a log of all queries in the state directory, with
+                         the addresses of the clients. Needs --state-dir. Off by
+                         default, because it shows who looks up what.
   --query-log-days N     Delete queries from the log after N days [default: 30]
   --query-log-max-mib N  Delete the oldest queries once the log takes N MiB; at
                          least 16 [default: 1024]
-  --query-events         Print one JSON object per query on stdout. Off by default,
-                         because it shows who looks up what.
+  --query-events         Print one JSON object per query on stdout. Off by default
+                         for the same reason.
   --anonymise-clients    Shorten client addresses in the query log and in events to
                          their network: /24 for IPv4, /48 for IPv6
 
@@ -135,7 +138,7 @@ pub struct Config {
 /// which do not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueryLogConfig {
-    /// Whether to keep a query log if there is a state directory.
+    /// Whether to keep a query log. If so, there is a state directory.
     pub enabled: bool,
     /// How long to keep queries.
     pub retention: Duration,
@@ -151,7 +154,7 @@ pub struct QueryLogConfig {
 impl Default for QueryLogConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             retention: 30 * DAY,
             max_bytes: 1024 * MIB,
             anonymise: false,
@@ -219,6 +222,12 @@ pub enum ConfigError {
     /// A flag that would weaken recursion on the real internet.
     #[error("{0} is for testing and needs both --root-hints and --trust-anchor")]
     NeedsPrivateRoot(&'static str),
+    /// The query log has nowhere to go.
+    #[error(
+        "the query log needs a directory: set --state-dir or {}",
+        env_name("STATE_DIR")
+    )]
+    NeedsStateDir,
 }
 
 impl RecursionConfig {
@@ -306,13 +315,13 @@ where
                 let value = value()?;
                 instance = Some(parse_instance(&flag, &value)?);
             }
-            "--no-query-log" | "--query-events" | "--anonymise-clients" => {
+            "--query-log" | "--query-events" | "--anonymise-clients" => {
                 // `--query-events=false` must not turn it on.
                 if let Some(value) = &inline {
                     return Err(invalid(&flag, value, "it takes no value"));
                 }
                 match flag.as_str() {
-                    "--no-query-log" => query_log.enabled = false,
+                    "--query-log" => query_log.enabled = true,
                     "--query-events" => query_log.events = true,
                     _ => query_log.anonymise = true,
                 }
@@ -321,7 +330,7 @@ where
                 let value = value()?;
                 let days: u16 = parse(&flag, &value)?;
                 if days == 0 {
-                    let advice = "to keep no log, use --no-query-log";
+                    let advice = "to keep no log, leave out --query-log";
                     return Err(invalid(&flag, &value, advice));
                 }
                 query_log.retention = u32::from(days) * DAY;
@@ -366,6 +375,15 @@ where
         state_dir = env(&env_name("STATE_DIR"))?
             .filter(|path| !path.is_empty())
             .map(PathBuf::from);
+    }
+    let log_var = env_name("QUERY_LOG");
+    match env(&log_var)?.as_deref() {
+        None | Some("" | "false") => {}
+        Some("true") => query_log.enabled = true,
+        Some(value) => return Err(invalid(&log_var, value, "it has to be true or false")),
+    }
+    if query_log.enabled && state_dir.is_none() {
+        return Err(ConfigError::NeedsStateDir);
     }
 
     let dns_var = env_name("DNS_LISTEN");
@@ -536,12 +554,13 @@ mod tests {
     #[test]
     fn the_query_log_is_private_and_bounded_unless_told_otherwise() {
         let log = config(&[], &[]).query_log;
-        assert!(log.enabled && !log.events && !log.anonymise);
+        assert!(!log.enabled && !log.events && !log.anonymise);
         assert_eq!(log.retention, Duration::from_secs(2_592_000));
         assert_eq!(log.max_bytes, 1_073_741_824);
 
         let args = [
-            "--no-query-log",
+            "--state-dir=/state",
+            "--query-log",
             "--query-events",
             "--anonymise-clients",
             "--query-log-days=7",
@@ -549,7 +568,7 @@ mod tests {
             "16",
         ];
         let expected = QueryLogConfig {
-            enabled: false,
+            enabled: true,
             retention: Duration::from_secs(604_800),
             max_bytes: 16_777_216,
             anonymise: true,
@@ -559,13 +578,47 @@ mod tests {
 
         for (arg, reason) in [
             ("--query-events=false", "takes no value"),
-            ("--query-log-days=0", "--no-query-log"),
+            ("--query-log=false", "takes no value"),
+            ("--query-log-days=0", "leave out --query-log"),
             ("--query-log-days=65536", "--query-log-days"),
             ("--query-log-max-mib=15", "at least 16"),
         ] {
             let error = load_with(&[arg], &[]).unwrap_err().to_string();
             assert!(error.contains(reason), "{error}");
         }
+    }
+
+    #[test]
+    fn the_query_log_has_a_switch_of_its_own_and_needs_a_directory() {
+        const STATE: (&str, &str) = ("BINNACLE_STATE_DIR", "/state");
+        const LOG: &str = "BINNACLE_QUERY_LOG";
+        // A directory alone is for the blocklists.
+        for value in ["", "false"] {
+            assert!(!config(&[], &[STATE, (LOG, value)]).query_log.enabled);
+        }
+        assert!(!config(&["--state-dir=/state"], &[]).query_log.enabled);
+        assert!(config(&["--query-log"], &[STATE]).query_log.enabled);
+        assert!(config(&[], &[STATE, (LOG, "true")]).query_log.enabled);
+        // The flag wins.
+        let both = config(&["--query-log"], &[STATE, (LOG, "false")]);
+        assert!(both.query_log.enabled);
+
+        let empty = ("BINNACLE_STATE_DIR", "");
+        for (args, env) in [
+            (&["--query-log"][..], &[][..]),
+            (&["--query-log"], &[empty]),
+            (&[], &[(LOG, "true")]),
+        ] {
+            let error = load_with(args, env).unwrap_err();
+            assert_eq!(error, ConfigError::NeedsStateDir);
+            let error = error.to_string();
+            assert!(
+                error.contains("--state-dir or BINNACLE_STATE_DIR"),
+                "{error}"
+            );
+        }
+        let error = load_with(&[], &[STATE, (LOG, "yes")]).unwrap_err();
+        assert!(error.to_string().contains("true or false"), "{error}");
     }
 
     #[test]
@@ -691,5 +744,6 @@ mod tests {
         assert!(USAGE.contains(&env_name("ALLOW")));
         assert!(USAGE.contains(&env_name("STATE_DIR")));
         assert!(USAGE.contains(&env_name("INSTANCE_NAME")));
+        assert!(USAGE.contains(&env_name("QUERY_LOG")));
     }
 }
