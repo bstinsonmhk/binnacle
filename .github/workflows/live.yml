@@ -6,9 +6,11 @@
 # network's). See ci/live/compare.py for the verdicts.
 name: Live DNS
 
+# Never for pull requests: strangers could make it query other people's servers as
+# often as they like.
 on:
   workflow_dispatch:
-  # Runs on the default branch only.
+  # Runs on the default branch only, so this is the accepted code.
   schedule:
     - cron: "17 4 * * *"
   push:
@@ -24,9 +26,10 @@ on:
 permissions:
   contents: read
 
-# Sign-off needs several runs on one commit, so only a push replaces a push.
+# Only a push to the development branch replaces an earlier one. A release waits for
+# the run on main, and runs started by hand are wanted.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'push' && 'push' || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'push' && github.ref != 'refs/heads/main' && 'push' || github.run_id }}
   cancel-in-progress: true
 
 env:

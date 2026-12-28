@@ -4,7 +4,9 @@ name: Supply chain
 
 on:
   push:
-    branches: ["**"]
+    branches: [main, claude/eloquent-goodall-l1un1i]
+  # Also for the milestone pull request, although the push has run it: it takes less
+  # than a minute, and a required check must not be skipped.
   pull_request:
   # Runs on the default branch only.
   schedule:
@@ -15,12 +17,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  # On main a release may be waiting for the run.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha }}
   cancel-in-progress: true
 
 jobs:
   cargo-deny:
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
