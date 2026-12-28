@@ -444,6 +444,7 @@ fn failure(error: &RecursorError, usage: &Usage) -> ResolveError {
         RecursorError::MaxRecordLimitExceeded { .. } => {
             ResolveError::LimitExceeded("CNAME chain".into())
         }
+        RecursorError::Net(NetError::Truncated) => from_text("truncated", usage),
         RecursorError::ForwardNS(_) => ResolveError::Unreachable("unexpected referral".into()),
         RecursorError::Net(NetError::Dns(DnsError::DnssecBogus)) => ResolveError::Bogus,
         RecursorError::Net(NetError::Dns(DnsError::ResponseCode(code))) => {
@@ -480,6 +481,9 @@ fn from_text(text: &str, usage: &Usage) -> ResolveError {
         if text.contains(phrase) {
             return ResolveError::LimitExceeded(limit.into());
         }
+    }
+    if text.contains("truncated") {
+        return ResolveError::Unreachable("truncated over UDP, and no TCP".into());
     }
     // Hickory gives up on a whole message for one record of another class.
     if text.contains("foreign class record") {

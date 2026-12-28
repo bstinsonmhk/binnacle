@@ -46,9 +46,10 @@ const NAME_SERVER_DEPTH: u8 = 48;
 const ALIAS_DEPTH: u8 = 48;
 
 /// Seconds that Hickory keeps records that only answer questions. Our own cache
-/// holds the answers. A second copy costs memory, and would keep a broken record
-/// after its zone was fixed.
-const LEAF_TTL: u32 = 30;
+/// holds the answers. A second copy costs memory, and would keep a record that looks
+/// bogus after its zone was fixed or its keys could be fetched again. It has to
+/// last for one question.
+const LEAF_TTL: u32 = 5;
 
 /// NSEC3 iterations up to which a denial can be secure. Above, it is insecure.
 ///

@@ -73,6 +73,16 @@ pub(super) enum Mood {
 
 type Tamper = Arc<dyn Fn(&Query, &Zone, &mut Message) + Send + Sync>;
 
+type Limit = Arc<dyn Fn(&Query, bool) -> Fate + Send + Sync>;
+
+/// What becomes of a reply.
+pub(super) enum Fate {
+    Sent,
+    Lost,
+    /// Only the header arrives, with the bit set that asks for TCP.
+    Truncated,
+}
+
 pub(super) struct Zone {
     pub(super) origin: Name,
     /// `None` for an unsigned zone.
@@ -80,6 +90,8 @@ pub(super) struct Zone {
     records: BTreeMap<Name, Vec<Record>>,
     servers: Vec<Mood>,
     tamper: Option<Tamper>,
+    limit: Option<Limit>,
+    refuses_tcp: bool,
 }
 
 impl Zone {
@@ -104,6 +116,8 @@ impl Zone {
             records: BTreeMap::new(),
             servers: vec![Mood::Healthy],
             tamper: None,
+            limit: None,
+            refuses_tcp: false,
         };
         zone.add(Record::from_rdata(name(origin), TTL, RData::SOA(soa)));
         zone
@@ -126,6 +140,21 @@ impl Zone {
         tamper: impl Fn(&Query, &Zone, &mut Message) + Send + Sync + 'static,
     ) -> Self {
         self.tamper = Some(Arc::new(tamper));
+        self
+    }
+
+    /// Decides what becomes of each reply. The second argument says whether the
+    /// question came over UDP.
+    pub(super) fn limit(
+        mut self,
+        limit: impl Fn(&Query, bool) -> Fate + Send + Sync + 'static,
+    ) -> Self {
+        self.limit = Some(Arc::new(limit));
+        self
+    }
+
+    pub(super) fn without_tcp(mut self) -> Self {
+        self.refuses_tcp = true;
         self
     }
 
@@ -424,7 +453,7 @@ struct Server {
 }
 
 impl Server {
-    fn reply(&self, request: &[u8]) -> Option<Message> {
+    fn reply(&self, request: &[u8], over_udp: bool) -> Option<Message> {
         let request = Message::from_vec(request).unwrap();
         let query = request.queries[0].clone();
         self.log.lock().unwrap().push(Seen {
@@ -432,9 +461,18 @@ impl Server {
             name: query.name().to_lowercase(),
             kind: query.query_type(),
         });
+        let fate = (self.zone.limit.as_ref()).map_or(Fate::Sent, |fate| fate(&query, over_udp));
         let has_edns = request.edns.is_some();
         let mut reply = request.into_response();
         reply.queries[0].set_name(query.name().to_lowercase());
+        match fate {
+            Fate::Sent => {}
+            Fate::Lost => return None,
+            Fate::Truncated => {
+                reply.metadata.truncation = true;
+                return Some(reply);
+            }
+        }
         match &self.mood {
             Mood::Closed => return None,
             Mood::Old if has_edns => {
@@ -479,7 +517,7 @@ impl Server {
         let mut buffer = [0; 4096];
         loop {
             let (length, client) = socket.recv_from(&mut buffer).await.unwrap();
-            let Some(mut reply) = self.reply(&buffer[..length]) else {
+            let Some(mut reply) = self.reply(&buffer[..length], true) else {
                 continue;
             };
             let mut bytes = Self::encode(&buffer[..length], &reply);
@@ -495,6 +533,9 @@ impl Server {
     }
 
     async fn serve_tcp(self, listener: TcpListener) {
+        if self.zone.refuses_tcp {
+            return;
+        }
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
             let server = self.clone();
@@ -502,7 +543,7 @@ impl Server {
                 while let Ok(length) = stream.read_u16().await {
                     let mut request = vec![0; length.into()];
                     stream.read_exact(&mut request).await.unwrap();
-                    if let Some(reply) = server.reply(&request) {
+                    if let Some(reply) = server.reply(&request, false) {
                         let bytes = Self::encode(&request, &reply);
                         let length = u16::try_from(bytes.len()).unwrap();
                         stream.write_u16(length).await.unwrap();

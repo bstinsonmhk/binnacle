@@ -21,7 +21,7 @@ use tokio::time::timeout;
 
 use super::{
     ResolveError, ResolveRequest, Resolver,
-    fake::{Internet, Mood, TTL, Zone, a, cname, name},
+    fake::{Fate, Internet, Mood, TTL, Zone, a, cname, name},
     guard::{MAX_UPSTREAM_QUERIES, Usage},
     recursor::HickoryResolver,
 };
@@ -494,6 +494,10 @@ enum Habit {
     Empty,
     NxDomain,
     BareNxDomain,
+    /// Predates DNSSEC, and refers to the child as for any other type.
+    Refers,
+    /// Has one answer to everything.
+    Parrot,
 }
 
 impl Habit {
@@ -513,16 +517,33 @@ impl Habit {
         if matches!(self, Self::ChildSide | Self::NxDomain) {
             reply.authorities = Zone::unsigned(child).soa();
         }
+        if matches!(self, Self::Refers) {
+            reply.metadata.authoritative = false;
+            let server = RData::NS(rdata::NS(name(&format!("ns0.{child}"))));
+            reply.authorities = vec![Record::from_rdata(name(child), TTL, server)];
+        }
+        if matches!(self, Self::Parrot) {
+            reply.answers = vec![a(&reply.queries[0].name().to_string(), 9)];
+        }
     }
 }
 
 /// `a.b.sub.plain.test.`, where the server of `plain.test.` also has `sub`.
 #[tokio::test]
 async fn nested_unsigned_zones_are_insecure_whatever_their_servers_say() {
-    use Habit::{BareNxDomain, ChildSide, Correct, Empty, NxDomain, Refuses};
+    use Habit::{BareNxDomain, ChildSide, Correct, Empty, NxDomain, Parrot, Refers, Refuses};
     let mut failed = Vec::new();
-    for ds in [Correct, ChildSide, Refuses, Empty, NxDomain, BareNxDomain] {
-        for ns in [Correct, Refuses, Empty, NxDomain, BareNxDomain] {
+    for ds in [
+        Correct,
+        ChildSide,
+        Refuses,
+        Empty,
+        NxDomain,
+        BareNxDomain,
+        Refers,
+        Parrot,
+    ] {
+        for ns in [Correct, Refuses, Empty, NxDomain, BareNxDomain, Parrot] {
             let zone = Zone::unsigned("plain.test.").tamper(move |query, _, reply| {
                 if query.query_type() == RecordType::DS && *query.name() == name("sub.plain.test.")
                 {
@@ -812,6 +833,44 @@ fn zones_may_be_nested_but_not_without_end() {
     });
 }
 
+/// Signed zones on different servers, below a label that is not a zone. The parent
+/// of the innermost loses replies about its DS record, some or all over UDP.
+#[test]
+fn a_long_chain_survives_a_lossy_link() {
+    on_a_small_stack(|| async {
+        for (lost, has_tcp) in [(0, true), (1, true), (1, false), (u32::MAX, true)] {
+            let innermost = "bind.power.knot.chain.wb.lab.test.";
+            let mut zones = vec![Zone::signed("."), Zone::signed("test.")];
+            for origin in ["lab.test.", "wb.lab.test.", "knot.chain.wb.lab.test."] {
+                zones.push(Zone::signed(origin));
+            }
+            let seen = AtomicU32::new(0);
+            let lossy = Zone::signed("power.knot.chain.wb.lab.test.").limit(move |query, udp| {
+                let is_ds = query.query_type() == RecordType::DS;
+                if udp && is_ds && seen.fetch_add(1, Relaxed) < lost {
+                    Fate::Lost
+                } else {
+                    Fate::Sent
+                }
+            });
+            zones.push(if has_tcp { lossy } else { lossy.without_tcp() });
+            zones.push(Zone::signed(innermost).with(a(innermost, 1)));
+            let lab = Lab::with_zones(zones).await;
+            let start = Instant::now();
+            let verdict = lab.verdict(innermost, A).await;
+            let (took, sent) = (start.elapsed(), lab.internet.take_log().len());
+            assert_eq!(
+                verdict, "Secure NoError 1",
+                "{lost} {has_tcp} {took:?} {sent}"
+            );
+            assert!(
+                took < Duration::from_millis(2_500),
+                "{lost} {has_tcp} {took:?}"
+            );
+        }
+    });
+}
+
 /// The name server of each zone is in the next zone, which is no better.
 #[test]
 fn name_servers_in_ever_other_zones_are_given_up_on() {
@@ -886,6 +945,117 @@ async fn a_server_that_was_silent_is_asked_if_there_is_no_other() {
     let start = Instant::now();
     assert_eq!(lab.verdict("www.signed.test.", A).await, "Secure NoError 1");
     assert!(start.elapsed() < Duration::from_millis(500));
+}
+
+/// A server that limits its rate drops some replies, and truncates others although
+/// it does not accept TCP. Whatever it does it to, the name resolves.
+#[tokio::test]
+async fn servers_that_limit_their_rate_are_asked_again() {
+    for kind in [RecordType::DS, RecordType::DNSKEY, RecordType::NS, A] {
+        for truncated in [0, 1, 2] {
+            let limit = move || {
+                let seen = AtomicU32::new(0);
+                move |query: &Query, over_udp: bool| {
+                    let is_affected = over_udp && query.query_type() == kind;
+                    if is_affected && seen.fetch_add(1, Relaxed) < truncated {
+                        Fate::Truncated
+                    } else {
+                        Fate::Sent
+                    }
+                }
+            };
+            let test = Zone::signed("test.").limit(limit()).without_tcp();
+            let zone = leaf(Zone::signed("signed.test."));
+            let zone = zone.limit(limit()).without_tcp();
+            let lab = Lab::with_zones(vec![Zone::signed("."), test, zone]).await;
+            let start = Instant::now();
+            let verdict = lab.verdict("www.signed.test.", A).await;
+            assert_eq!(verdict, "Secure NoError 1", "{kind} {truncated}");
+            let took = start.elapsed();
+            assert!(took < Duration::from_millis(1_800), "{kind}: {took:?}");
+        }
+    }
+}
+
+/// Such as large ones, if the network drops fragments.
+#[tokio::test]
+async fn replies_that_only_get_through_over_tcp_are_fetched_over_tcp() {
+    for kind in [RecordType::DNSKEY, A] {
+        let zone = leaf(Zone::signed("signed.test."));
+        let zone = zone.limit(move |query, over_udp| {
+            if over_udp && query.query_type() == kind {
+                Fate::Lost
+            } else {
+                Fate::Sent
+            }
+        });
+        let lab = Lab::new([zone]).await;
+        let start = Instant::now();
+        let verdict = lab.verdict("www.signed.test.", A).await;
+        assert_eq!(verdict, "Secure NoError 1", "{kind}");
+        assert!(start.elapsed() < Duration::from_millis(1_500), "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_is_back_is_asked_for_keys_at_once() {
+    let out = Arc::new(AtomicBool::new(true));
+    let is_out = out.clone();
+    let zone = leaf(Zone::signed("signed.test.")).without_tcp();
+    let zone = zone.limit(move |_, _| {
+        if is_out.load(Relaxed) {
+            Fate::Lost
+        } else {
+            Fate::Sent
+        }
+    });
+    let lab = Lab::new([zone]).await;
+    assert_eq!(lab.verdict("www.signed.test.", A).await, "Timeout");
+    out.store(false, Relaxed);
+    assert_eq!(lab.verdict("www.signed.test.", A).await, "Secure NoError 1");
+}
+
+/// Without its keys, a zone looks bogus. That must not outlast the outage by much.
+#[tokio::test]
+async fn an_outage_of_keys_is_soon_forgotten() {
+    let out = Arc::new(AtomicBool::new(true));
+    let is_out = out.clone();
+    let zone = leaf(Zone::signed("signed.test.")).without_tcp();
+    let zone = zone.limit(move |query, _| {
+        if query.query_type() == RecordType::DNSKEY && is_out.load(Relaxed) {
+            Fate::Lost
+        } else {
+            Fate::Sent
+        }
+    });
+    let lab = Lab::new([zone]).await;
+    let verdict = lab.verdict("www.signed.test.", A).await;
+    assert_eq!(verdict, "Bogus NoError 1");
+    out.store(false, Relaxed);
+    tokio::time::sleep(Duration::from_millis(6_100)).await;
+    assert_eq!(lab.verdict("www.signed.test.", A).await, "Secure NoError 1");
+}
+
+/// RFC 2308 section 2.2 allows a denial to list the zone's own name servers.
+#[tokio::test]
+async fn denials_that_list_name_servers_are_not_referrals() {
+    for has_soa in [true, false] {
+        let zone = leaf(Zone::unsigned("plain.test.")).tamper(move |query, _, reply| {
+            if reply.answers.is_empty() && query.query_type() != RecordType::NS {
+                let server = RData::NS(rdata::NS(name("ns0.plain.test.")));
+                let server = Record::from_rdata(name("plain.test."), TTL, server);
+                if !has_soa {
+                    reply.authorities.clear();
+                }
+                reply.authorities.push(server);
+            }
+        });
+        let lab = Lab::new([zone]).await;
+        let verdict = lab.verdict("www.plain.test.", AAAA).await;
+        assert_eq!(verdict, "Insecure NoError 0", "{has_soa}");
+        let verdict = lab.verdict("nope.plain.test.", A).await;
+        assert_eq!(verdict, "Insecure NXDomain 0", "{has_soa}");
+    }
 }
 
 #[tokio::test]
