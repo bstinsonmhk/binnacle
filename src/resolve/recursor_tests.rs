@@ -1492,3 +1492,22 @@ async fn cost_of_following_aliases_ourselves() {
         assert!(sent < MAX_UPSTREAM_QUERIES as usize);
     }
 }
+
+/// Small on the wire, but not in memory.
+#[tokio::test]
+async fn a_reply_that_takes_too_much_memory_is_refused() {
+    let txt = |strings: usize| {
+        let strings = rdata::TXT::try_new((0..strings).map(|_| *b"x")).unwrap();
+        Record::from_rdata(name("www.big.test."), TTL, RData::TXT(strings))
+    };
+    for (strings, fits) in [(4_000, true), (28_000, false)] {
+        let lab = Lab::new([Zone::unsigned("big.test.").with(txt(strings))]).await;
+        let reply = lab.ask("www.big.test.", RecordType::TXT).await;
+        if fits {
+            assert_eq!(reply.unwrap().answers.len(), 1);
+        } else {
+            let limit = ResolveError::LimitExceeded("bytes per reply".into());
+            assert_eq!(reply.unwrap_err(), limit);
+        }
+    }
+}

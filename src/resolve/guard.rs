@@ -61,6 +61,7 @@ use super::{
     denial::signature,
     walk::{Settled, Walk},
 };
+use crate::cache::weigh_records;
 
 /// Requests to name servers that one client query may cause.
 ///
@@ -71,6 +72,12 @@ pub(super) const MAX_UPSTREAM_QUERIES: u32 = 128;
 /// Records in one upstream reply, over all sections. Validation work grows with
 /// this number and is not interruptible, so a deadline alone does not bound it.
 pub(super) const MAX_REPLY_RECORDS: usize = 500;
+
+/// Bytes that one upstream reply may take in memory, by estimate. The largest that
+/// make sense, a full message of long strings or 500 addresses, take about 100,000.
+/// But small parts can take 24 times the memory that they have on the wire, and
+/// several copies exist while a reply is looked at.
+pub(super) const MAX_REPLY_BYTES: usize = 256 * 1024;
 
 /// How long one server may take to accept a connection, and again to answer.
 pub(super) const SERVER_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -108,6 +115,9 @@ const MAX_REMEMBERED: usize = 1_024;
 /// Records in a referral worth remembering.
 const MAX_REFERRAL_RECORDS: usize = 40;
 
+/// Bytes that such a referral may take. A real one takes about 10,000.
+const MAX_REFERRAL_BYTES: usize = 32 * 1024;
+
 /// What we learned about name servers, over all questions.
 #[derive(Debug, Default)]
 struct Memory {
@@ -117,6 +127,8 @@ struct Memory {
     tcp: Mutex<HashMap<IpAddr, (Instant, bool)>>,
     /// What the parent said about a zone's name servers, and when.
     referrals: Mutex<HashMap<Name, (Instant, DnsResponse)>>,
+    /// Bytes of replies that went to Hickory, by estimate, since this was last reset.
+    passed_on: AtomicU64,
 }
 
 impl Memory {
@@ -160,6 +172,7 @@ impl Memory {
     fn learn(&self, zone: &Name, response: &DnsResponse) {
         let is_referral = !response.authoritative
             && count(response) <= MAX_REFERRAL_RECORDS
+            && size(response) <= MAX_REFERRAL_BYTES
             && (response.authorities.iter()).any(|record| is_ns_of(record, zone));
         if !is_referral {
             return;
@@ -211,6 +224,14 @@ fn remaining_ttl(since: Instant, referral: &DnsResponse) -> u32 {
     let ttl = servers.map(|record| record.ttl).min().unwrap_or(0);
     let age = u32::try_from(since.elapsed().as_secs()).unwrap_or(u32::MAX);
     ttl.saturating_sub(age)
+}
+
+/// Bytes that a reply takes in memory, by estimate, including the entry in a cache.
+fn size(response: &DnsResponse) -> usize {
+    const PER_REPLY: usize = 1_024;
+    weigh_records(response.all_sections())
+        .saturating_add(response.as_buffer().len())
+        .saturating_add(PER_REPLY)
 }
 
 /// A reply that says nothing.
@@ -439,6 +460,12 @@ impl Usage {
         if count(&response) > MAX_REPLY_RECORDS {
             return Err(self.exceed("records per reply").await);
         }
+        let size = size(&response);
+        if size > MAX_REPLY_BYTES {
+            return Err(self.exceed("bytes per reply").await);
+        }
+        // Not less for what is removed below: that was in memory as well.
+        (memory.passed_on).fetch_add(u64::try_from(size).unwrap_or(u64::MAX), Relaxed);
         if let Some(objection) = self.objection(question, &response) {
             if let Some(referral) = memory.referral(question) {
                 return Ok(referral);
@@ -630,6 +657,13 @@ impl<P> Guard<P> {
             provider,
             memory: Arc::default(),
         }
+    }
+
+    /// Whether `budget` bytes of replies went to Hickory since this last said so.
+    pub(super) fn is_spent(&self, budget: u64) -> bool {
+        let passed_on = &self.memory.passed_on;
+        // The second look is for others who do the same right now.
+        passed_on.load(Relaxed) >= budget && passed_on.swap(0, Relaxed) >= budget
     }
 }
 
