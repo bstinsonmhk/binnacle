@@ -41,7 +41,7 @@ mod weight;
 
 use std::time::Duration;
 
-pub use self::resolver::{Answer, CachingResolver};
+pub use self::resolver::{Answer, AnswerError, CachingResolver};
 
 /// Memory for stored replies.
 pub const MAX_BYTES: u64 = 32 * 1024 * 1024;

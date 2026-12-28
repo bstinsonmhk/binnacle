@@ -101,32 +101,24 @@ impl Pipeline {
             question: context.question.clone(),
             flags: context.flags,
         };
-        let asked = Instant::now();
-        match self.answers.answer(&request, asked).await {
-            Ok(answer) => {
-                context.cache = answer.cache;
-                context.upstream = answer.upstream;
-                let stage = match answer.cache {
-                    CacheLookup::Hit | CacheLookup::Stale => Stage::Cache,
-                    CacheLookup::Miss | CacheLookup::NotConsulted => Stage::Resolver,
-                };
-                (stage, answer.reply)
-            }
-            Err(error) => {
-                // Includes failures the cache remembered or shed, which took no
-                // upstream time worth the name; the error does not say which.
-                context.cache = CacheLookup::Miss;
-                context.upstream = Some(asked.elapsed());
-                tracing::debug!(
-                    name = %context.question.name,
-                    record_type = %context.question.record_type,
-                    %error,
-                    "resolution failed"
-                );
-                context.error = Some(error);
-                (Stage::Resolver, Reply::empty(ResponseCode::ServFail))
-            }
-        }
+        let answer = self.answers.answer(&request, Instant::now()).await;
+        context.cache = answer.cache;
+        context.upstream = answer.upstream;
+        let stage = match answer.cache {
+            CacheLookup::Hit | CacheLookup::Stale | CacheLookup::RememberedFailure => Stage::Cache,
+            CacheLookup::Miss | CacheLookup::NotConsulted => Stage::Resolver,
+        };
+        let reply = answer.reply.unwrap_or_else(|error| {
+            tracing::debug!(
+                name = %context.question.name,
+                record_type = %context.question.record_type,
+                %error,
+                "resolution failed"
+            );
+            context.error = Some(error);
+            Reply::empty(ResponseCode::ServFail)
+        });
+        (stage, reply)
     }
 }
 
@@ -136,7 +128,7 @@ impl Pipeline {
 /// This runs on cached and fresh replies alike and is the only such check.
 fn withhold_bogus(context: &mut QueryContext, reply: Reply) -> Reply {
     if reply.dnssec == DnssecStatus::Bogus && !context.flags.checking_disabled {
-        context.error = Some(ResolveError::Bogus);
+        context.error = Some(ResolveError::Bogus.into());
         return Reply {
             dnssec: DnssecStatus::Bogus,
             extended_error: reply.extended_error,
@@ -161,6 +153,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        cache::{AnswerError, MAX_RESOLUTIONS, RESOLVE_DEADLINE},
         dns::{ExtendedError, QueryFlags, Question},
         resolve::Resolver,
     };
@@ -251,7 +244,10 @@ mod tests {
         assert_eq!(record.stage, Stage::Resolver);
         assert_eq!(record.cache, CacheLookup::Miss);
         assert!(record.upstream.is_some_and(|time| time <= record.total));
-        assert!(matches!(record.error, Some(ResolveError::Internal(_))));
+        assert!(matches!(
+            record.error,
+            Some(AnswerError::Resolve(ResolveError::Internal(_)))
+        ));
     }
 
     #[tokio::test]
@@ -278,6 +274,64 @@ mod tests {
         assert_eq!(record.cache, CacheLookup::Hit);
         assert_eq!(record.upstream, None);
         assert_eq!(record.dnssec, DnssecStatus::Insecure);
+    }
+
+    /// Never finishes, so that every question it gets stays in progress.
+    struct Stuck;
+
+    #[async_trait]
+    impl Resolver for Stuck {
+        async fn resolve(&self, _request: &ResolveRequest) -> Result<Reply, ResolveError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_remembered_failure_says_so_and_has_no_upstream_time() {
+        let pipeline = pipeline(Arc::new(crate::resolve::Unimplemented));
+        let (first, fresh) = pipeline.run(context(false)).await;
+        assert_eq!(fresh.cache, CacheLookup::Miss);
+        assert!(fresh.upstream.is_some());
+
+        let (second, remembered) = pipeline.run(context(false)).await;
+        assert_eq!(second.response_code, ResponseCode::ServFail);
+        assert_eq!(remembered.outcome, Outcome::Failed);
+        assert_eq!(remembered.stage, Stage::Cache);
+        assert_eq!(remembered.source, Source::Cache);
+        assert_eq!(remembered.cache, CacheLookup::RememberedFailure);
+        assert_eq!(remembered.upstream, None);
+        // The cause is the same, whoever asks and whenever.
+        assert_eq!(remembered.error, fresh.error);
+        assert_eq!(remembered.failure_reason(), fresh.failure_reason());
+        assert_eq!(second.extended_error, first.extended_error);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shed_queries_and_missed_deadlines_are_told_apart() {
+        let pipeline = Arc::new(pipeline(Arc::new(Stuck)));
+        let ask = |index: usize| {
+            let mut context = context(false);
+            context.question.name = format!("x{index}.test.").parse().unwrap();
+            let pipeline = Arc::clone(&pipeline);
+            tokio::spawn(async move { pipeline.run(context).await })
+        };
+        let running: Vec<_> = (0..MAX_RESOLUTIONS).map(ask).collect();
+        tokio::time::sleep(RESOLVE_DEADLINE / 100).await;
+
+        let (reply, shed) = ask(MAX_RESOLUTIONS).await.unwrap();
+        assert_eq!(shed.error, Some(AnswerError::Shed));
+        assert_eq!(shed.failure_reason(), Some("shed"));
+        assert_eq!((shed.cache, shed.upstream), (CacheLookup::Miss, None));
+        assert_eq!(reply.extended_error, Some(ExtendedError::Other));
+
+        for query in running {
+            let (reply, late) = query.await.unwrap();
+            assert_eq!(late.error, Some(AnswerError::Deadline));
+            assert_eq!(late.failure_reason(), Some("deadline"));
+            assert!(late.upstream.is_some_and(|time| time >= RESOLVE_DEADLINE));
+            let code = Some(ExtendedError::NoReachableAuthority);
+            assert_eq!(reply.extended_error, code);
+        }
     }
 
     #[tokio::test]
@@ -328,7 +382,7 @@ mod tests {
                     assert_eq!(reply.response_code, ResponseCode::ServFail);
                     assert!(reply.answers.is_empty() && reply.authorities.is_empty());
                     assert_eq!(record.outcome, Outcome::Failed);
-                    assert_eq!(record.error, Some(ResolveError::Bogus));
+                    assert_eq!(record.error, Some(ResolveError::Bogus.into()));
                     assert_eq!(reply.extended_error, Some(ExtendedError::DnssecBogus));
                 }
             }

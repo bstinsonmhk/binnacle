@@ -9,6 +9,7 @@ use std::{
 use hickory_proto::op::ResponseCode;
 
 use crate::{
+    cache::AnswerError::{self, Deadline, Resolve, Shed},
     dns::{DnssecStatus, ExtendedError, QueryFlags, Question, Reply},
     resolve::ResolveError,
 };
@@ -126,6 +127,9 @@ pub enum CacheLookup {
     Stale,
     /// The cache did not have the reply.
     Miss,
+    /// The cache remembered that the question failed moments ago. Not a hit, or
+    /// the hit rate would look excellent during an outage.
+    RememberedFailure,
 }
 
 /// A query on its way through the pipeline.
@@ -150,7 +154,7 @@ pub struct QueryContext {
     pub policy: PolicyMatch,
     pub(super) cache: CacheLookup,
     pub(super) upstream: Option<Duration>,
-    pub(super) error: Option<ResolveError>,
+    pub(super) error: Option<AnswerError>,
     started: Instant,
 }
 
@@ -246,7 +250,7 @@ pub struct QueryRecord {
     /// The part of `total` spent in the resolver, or `None` if it was not asked.
     pub upstream: Option<Duration>,
     /// Why the query failed, if resolving is what failed.
-    pub error: Option<ResolveError>,
+    pub error: Option<AnswerError>,
 }
 
 impl QueryRecord {
@@ -261,27 +265,36 @@ impl QueryRecord {
         Some(match (&self.error, self.extended_error) {
             (_, Some(ExtendedError::SignatureExpired)) => "dnssec_expired",
             (_, Some(ExtendedError::SignatureNotYetValid)) => "dnssec_not_yet_valid",
-            (Some(ResolveError::Bogus), _) => "dnssec_bogus",
-            (Some(ResolveError::Timeout), _) => "timeout",
-            (Some(ResolveError::Unreachable(_)), _) => "unreachable",
-            (Some(ResolveError::Upstream(ResponseCode::Refused)), _) => "upstream_refused",
-            (Some(ResolveError::Upstream(_)), _) => "upstream_failed",
-            (Some(ResolveError::LimitExceeded(_)), _) => "limit_exceeded",
-            (Some(ResolveError::Internal(_)), _) => "internal",
+            (Some(Resolve(ResolveError::Bogus)), _) => "dnssec_bogus",
+            (Some(Resolve(ResolveError::Timeout)), _) => "timeout",
+            (Some(Resolve(ResolveError::Unreachable(_))), _) => "unreachable",
+            (Some(Resolve(ResolveError::Upstream(ResponseCode::Refused))), _) => "upstream_refused",
+            (Some(Resolve(ResolveError::Upstream(_))), _) => "upstream_failed",
+            (Some(Resolve(ResolveError::LimitExceeded(_))), _) => "limit_exceeded",
+            (Some(Resolve(ResolveError::Internal(_))), _) => "internal",
+            (Some(Shed), _) => "shed",
+            (Some(Deadline), _) => "deadline",
             // The resolver passed on a failure as if it were an answer.
             (None, _) => "upstream_failed",
         })
     }
 }
 
-impl From<&ResolveError> for ExtendedError {
+impl From<&AnswerError> for ExtendedError {
     // No catch-all, so that whoever adds a cause has to choose its code.
-    fn from(error: &ResolveError) -> Self {
+    fn from(error: &AnswerError) -> Self {
         match error {
-            ResolveError::Bogus => Self::DnssecBogus,
-            ResolveError::Timeout | ResolveError::Unreachable(_) => Self::NoReachableAuthority,
-            ResolveError::Upstream(_) => Self::NetworkError,
-            ResolveError::LimitExceeded(_) | ResolveError::Internal(_) => Self::Other,
+            Resolve(ResolveError::Bogus) => Self::DnssecBogus,
+            // What usually uses up the deadline is servers that do not answer.
+            Resolve(ResolveError::Timeout | ResolveError::Unreachable(_)) | Deadline => {
+                Self::NoReachableAuthority
+            }
+            Resolve(ResolveError::Upstream(_)) => Self::NetworkError,
+            // RFC 8914 has no code for an overloaded server. NotReady (14) is for
+            // one that is still starting.
+            Resolve(ResolveError::LimitExceeded(_) | ResolveError::Internal(_)) | Shed => {
+                Self::Other
+            }
         }
     }
 }
@@ -294,7 +307,7 @@ mod tests {
 
     use super::*;
 
-    fn failed(error: ResolveError, extended_error: Option<ExtendedError>) -> QueryRecord {
+    fn failed(error: impl Into<AnswerError>, extended_error: Option<ExtendedError>) -> QueryRecord {
         let mut context = QueryContext::new(
             IpAddr::V6(Ipv4Addr::new(192, 168, 1, 7).to_ipv6_mapped()),
             Transport::Tcp,
@@ -305,7 +318,7 @@ mod tests {
             },
             QueryFlags::default(),
         );
-        context.error = Some(error);
+        context.error = Some(error.into());
         let reply = Reply {
             extended_error,
             ..Reply::empty(ResponseCode::ServFail)
@@ -327,24 +340,27 @@ mod tests {
     #[test]
     fn failures_have_stable_reasons() {
         for (error, extended, reason) in [
-            (ResolveError::Timeout, None, "timeout"),
+            (ResolveError::Timeout.into(), None, "timeout"),
             (
-                ResolveError::Upstream(ResponseCode::Refused),
+                ResolveError::Upstream(ResponseCode::Refused).into(),
                 Some(ExtendedError::NetworkError),
                 "upstream_refused",
             ),
-            (ResolveError::Bogus, None, "dnssec_bogus"),
+            (ResolveError::Bogus.into(), None, "dnssec_bogus"),
             (
-                ResolveError::Bogus,
+                ResolveError::Bogus.into(),
                 Some(ExtendedError::SignatureExpired),
                 "dnssec_expired",
             ),
             (
-                ResolveError::LimitExceeded("loop".to_owned()),
+                ResolveError::LimitExceeded("loop".to_owned()).into(),
                 None,
                 "limit_exceeded",
             ),
+            (Shed, None, "shed"),
+            (Deadline, None, "deadline"),
         ] {
+            let error: AnswerError = error;
             assert_eq!(failed(error, extended).failure_reason(), Some(reason));
         }
         let mut answered = failed(ResolveError::Timeout, None);

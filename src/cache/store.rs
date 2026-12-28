@@ -17,7 +17,7 @@ use hickory_proto::{
 };
 use moka::{Expiry, notification::RemovalCause, sync::Cache};
 
-use super::{CachePolicy, weight::weigh};
+use super::{AnswerError, CachePolicy, weight::weigh};
 use crate::{
     dns::{DnssecStatus, Question, Reply},
     resolve::ResolveError,
@@ -103,7 +103,7 @@ impl Expiry<Question, Arc<Entry>> for Retention {
 
 #[derive(Clone, Debug)]
 struct Failure {
-    error: ResolveError,
+    error: AnswerError,
     retry_at: Instant,
     delay: Duration,
 }
@@ -270,8 +270,10 @@ impl Store {
     /// Remembers that a question could not be resolved. `now` is when that
     /// became known, not when the attempt began: an attempt that used its whole
     /// deadline would otherwise be forgotten as soon as it ended.
-    pub(super) fn insert_failure(&self, question: &Question, error: ResolveError, now: Instant) {
-        if error == ResolveError::Bogus && !self.has_good_answer(question, now) {
+    pub(super) fn insert_failure(&self, question: &Question, error: AnswerError, now: Instant) {
+        if error == AnswerError::Resolve(ResolveError::Bogus)
+            && !self.has_good_answer(question, now)
+        {
             // The old reply must not come back as a stale answer later.
             self.entries.invalidate(question);
         }
@@ -288,7 +290,7 @@ impl Store {
     }
 
     /// The last failure, while it is too early to try again.
-    pub(super) fn failure(&self, question: &Question, now: Instant) -> Option<ResolveError> {
+    pub(super) fn failure(&self, question: &Question, now: Instant) -> Option<AnswerError> {
         self.failures
             .get(question)
             .filter(|failure| now < failure.retry_at)
@@ -317,10 +319,16 @@ impl Store {
 
 fn weigh_failure(question: &Question, failure: &Failure) -> u32 {
     let message = match &failure.error {
-        ResolveError::Unreachable(text)
-        | ResolveError::LimitExceeded(text)
-        | ResolveError::Internal(text) => text.len(),
-        ResolveError::Timeout | ResolveError::Upstream(_) | ResolveError::Bogus => 0,
+        AnswerError::Resolve(
+            ResolveError::Unreachable(text)
+            | ResolveError::LimitExceeded(text)
+            | ResolveError::Internal(text),
+        ) => text.len(),
+        AnswerError::Resolve(
+            ResolveError::Timeout | ResolveError::Upstream(_) | ResolveError::Bogus,
+        )
+        | AnswerError::Shed
+        | AnswerError::Deadline => 0,
     };
     u32::try_from(FAILURE_OVERHEAD + 2 * question.name.len() + message).unwrap_or(u32::MAX)
 }
@@ -509,11 +517,11 @@ mod tests {
         let (store, q, t) = (stale_store(), question("a.test."), Instant::now());
         put(&store, &q, positive(300), t);
         put(&store, &q, bogus(300), t + 280 * S);
-        store.insert_failure(&q, ResolveError::Bogus, t + 280 * S);
+        store.insert_failure(&q, ResolveError::Bogus.into(), t + 280 * S);
         let found = fresh(&store, &q, t + 280 * S).unwrap();
         assert_eq!(found.dnssec, DnssecStatus::Secure);
         // Once it has expired, failed validation removes it for good.
-        store.insert_failure(&q, ResolveError::Bogus, t + 300 * S);
+        store.insert_failure(&q, ResolveError::Bogus.into(), t + 300 * S);
         assert!(matches!(store.lookup(&q, t + 300 * S), Lookup::Miss));
     }
 
@@ -521,14 +529,14 @@ mod tests {
     fn failures_back_off_and_are_forgotten_on_success() {
         let (store, q, mut t) = (store(), question("a.test."), Instant::now());
         for delay in [5, 10, 20, 30, 30] {
-            store.insert_failure(&q, ResolveError::Timeout, t);
+            store.insert_failure(&q, ResolveError::Timeout.into(), t);
             assert!(store.failure(&q, t + delay * S - NS).is_some());
             t += delay * S;
             assert!(store.failure(&q, t).is_none());
         }
         assert!(store.failure(&question("b.test."), t).is_none());
         put(&store, &q, positive(1), t);
-        store.insert_failure(&q, ResolveError::Timeout, t);
+        store.insert_failure(&q, ResolveError::Timeout.into(), t);
         assert!(store.failure(&q, t + 5 * S).is_none());
     }
 
@@ -537,7 +545,7 @@ mod tests {
         let (store, t) = (store(), Instant::now());
         for i in 0..5_000 {
             let error = ResolveError::Internal("x".repeat(2_000));
-            store.insert_failure(&question(&format!("x{i}.test.")), error, t);
+            store.insert_failure(&question(&format!("x{i}.test.")), error.into(), t);
         }
         store.failures.run_pending_tasks();
         assert!(store.failures.weighted_size() <= FAILURE_BYTES);

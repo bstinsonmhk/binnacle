@@ -8,7 +8,7 @@
 //! | `binnacle_tcp_connections_rejected_total` | counter | `reason` |
 //! | `binnacle_query_duration_seconds` | histogram | `outcome` |
 //! | `binnacle_upstream_duration_seconds` | histogram | |
-//! | `binnacle_cache_lookups_total` | counter | `result` (`hit`, `stale`, `miss`) |
+//! | `binnacle_cache_lookups_total` | counter | `result` (`hit`, `stale`, `miss`, `remembered_failure`) |
 //! | `binnacle_cache_entries` | gauge | |
 //!
 //! Every DNS request that arrives is counted once, in `queries_total` if it went
@@ -273,6 +273,7 @@ impl Metrics {
             CacheLookup::Hit => "hit",
             CacheLookup::Stale => "stale",
             CacheLookup::Miss => "miss",
+            CacheLookup::RememberedFailure => "remembered_failure",
             CacheLookup::NotConsulted => return,
         };
         self.cache_lookups
@@ -416,7 +417,7 @@ mod tests {
             cache: CacheLookup::Miss,
             total: Duration::from_millis(3),
             upstream: Some(Duration::from_millis(2)),
-            error: Some(ResolveError::Timeout),
+            error: Some(ResolveError::Timeout.into()),
         }
     }
 
@@ -435,6 +436,25 @@ mod tests {
         ] {
             assert!(text.lines().any(|l| l == line), "no {line:?} in:\n{text}");
         }
+    }
+
+    #[test]
+    fn a_remembered_failure_does_not_count_as_a_hit_or_as_upstream_time() {
+        let metrics = Metrics::new(empty_cache());
+        metrics.observe(&QueryRecord {
+            cache: CacheLookup::RememberedFailure,
+            upstream: None,
+            ..record(RecordType::A)
+        });
+        let text = metrics.render().unwrap();
+        for line in [
+            r#"binnacle_query_failures_total{reason="timeout"} 1"#,
+            r#"binnacle_cache_lookups_total{result="remembered_failure"} 1"#,
+            "binnacle_upstream_duration_seconds_count 0",
+        ] {
+            assert!(text.lines().any(|l| l == line), "no {line:?} in:\n{text}");
+        }
+        assert!(!text.contains(r#"result="hit""#), "{text}");
     }
 
     #[test]

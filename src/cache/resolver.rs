@@ -30,16 +30,34 @@ const STALE_CLIENT_TIMEOUT: Duration = Duration::from_millis(1800);
 /// Resolutions in progress before early refreshes are skipped.
 const MAX_RESOLUTIONS_FOR_PREFETCH: usize = 64;
 
-/// A reply and where it came from.
+/// A reply, or why there is none, and where that came from.
 #[derive(Clone, Debug)]
 pub struct Answer {
     /// The reply. It may be bogus: whoever shows it to a client must check
     /// [`Reply::dnssec`], whatever `cache` says.
-    pub reply: Reply,
+    pub reply: Result<Reply, AnswerError>,
     /// What the cache did. Never [`CacheLookup::NotConsulted`].
     pub cache: CacheLookup,
-    /// How long this question waited for the resolver, or `None` if it did not.
+    /// How long this question waited for the resolver, or `None` if the resolver
+    /// was not asked.
     pub upstream: Option<Duration>,
+}
+
+/// Why a question has no answer.
+///
+/// Separate from [`ResolveError`] so that no [`Resolver`] can claim a cause that
+/// only this stage can know.
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
+pub enum AnswerError {
+    /// [`MAX_RESOLUTIONS`] were in progress, so this one was not started.
+    #[error("too many resolutions in progress")]
+    Shed,
+    /// The resolver was still busy after [`RESOLVE_DEADLINE`].
+    #[error("the resolution took too long")]
+    Deadline,
+    /// The resolver failed.
+    #[error(transparent)]
+    Resolve(#[from] ResolveError),
 }
 
 /// The cache in front of a [`Resolver`]. Clones share everything.
@@ -58,8 +76,16 @@ struct Shared {
 }
 
 /// Where to wait for the result of a resolution in progress.
-type Flight = watch::Receiver<Option<FlightResult>>;
-type FlightResult = Result<Arc<Reply>, ResolveError>;
+type Flight = watch::Receiver<Option<Landed>>;
+
+/// The result of a flight.
+#[derive(Clone)]
+struct Landed {
+    reply: Result<Arc<Reply>, AnswerError>,
+    /// [`CacheLookup::Miss`] if the resolver was asked. Otherwise an earlier
+    /// flight had just left its result in the store.
+    cache: CacheLookup,
+}
 
 #[derive(Default)]
 struct Counters {
@@ -99,11 +125,7 @@ impl CachingResolver {
     /// Waits for at most [`RESOLVE_DEADLINE`]. Dropping the returned future is
     /// safe: the resolution goes on for the other clients that wait for it, and
     /// its result is cached either way.
-    pub async fn answer(
-        &self,
-        request: &ResolveRequest,
-        now: std::time::Instant,
-    ) -> Result<Answer, ResolveError> {
+    pub async fn answer(&self, request: &ResolveRequest, now: std::time::Instant) -> Answer {
         let question = &request.question;
         let Shared {
             store, counters, ..
@@ -115,49 +137,46 @@ impl CachingResolver {
                     self.prefetch(request, now);
                 }
                 count(&counters.hits);
-                return Ok(Answer {
-                    reply,
+                return Answer {
+                    reply: Ok(reply),
                     cache: CacheLookup::Hit,
                     upstream: None,
-                });
+                };
             }
             Lookup::Stale(reply) => Some(reply),
             Lookup::Miss => None,
         };
 
-        let (result, upstream) = if let Some(error) = store.failure(question, now) {
-            count(&counters.remembered_failures);
-            (Err(error), None)
+        let mut answer = if let Some(error) = store.failure(question, now) {
+            Answer {
+                reply: Err(error),
+                cache: CacheLookup::RememberedFailure,
+                upstream: None,
+            }
         } else {
             let patience = match stale {
                 Some(_) => STALE_CLIENT_TIMEOUT,
                 None => RESOLVE_DEADLINE,
             };
-            let asked = Instant::now();
-            let result = self.resolve(request, now, patience).await;
-            (result, Some(asked.elapsed()))
+            self.resolve(request, now, patience).await
         };
+        if answer.cache == CacheLookup::RememberedFailure {
+            count(&counters.remembered_failures);
+        }
 
-        let (reply, cache) = match (result, stale) {
-            (Ok(reply), _) => (reply, CacheLookup::Miss),
+        if let (Err(error), Some(reply)) = (&answer.reply, stale)
             // Failed validation is an answer. Hiding it would be a hole.
-            (Err(error), Some(reply)) if error != ResolveError::Bogus => {
-                (reply, CacheLookup::Stale)
-            }
-            (Err(error), _) => {
-                count(&counters.misses);
-                return Err(error);
-            }
-        };
-        count(match cache {
+            && *error != AnswerError::Resolve(ResolveError::Bogus)
+        {
+            answer.reply = Ok(reply);
+            answer.cache = CacheLookup::Stale;
+        }
+        count(match answer.cache {
+            CacheLookup::Hit => &counters.hits,
             CacheLookup::Stale => &counters.stale,
             _ => &counters.misses,
         });
-        Ok(Answer {
-            reply,
-            cache,
-            upstream,
-        })
+        answer
     }
 
     /// Counters and sizes, for metrics.
@@ -190,22 +209,28 @@ impl CachingResolver {
         request: &ResolveRequest,
         now: std::time::Instant,
         patience: Duration,
-    ) -> Result<Reply, ResolveError> {
+    ) -> Answer {
+        let asked = Instant::now();
         let Some(mut flight) = self.join(request, now, MAX_RESOLUTIONS) else {
             // Not remembered as a failure: it says nothing about this question.
             count(&self.shared.counters.shed);
-            return Err(ResolveError::LimitExceeded(
-                "too many resolutions in progress".to_owned(),
-            ));
+            return Answer {
+                reply: Err(AnswerError::Shed),
+                cache: CacheLookup::Miss,
+                upstream: None,
+            };
         };
         let landed = match timeout(patience, flight.wait_for(Option::is_some)).await {
-            Ok(Ok(result)) => result.clone(),
+            Ok(Ok(landed)) => landed.clone(),
             Ok(Err(_)) => None,
-            Err(_) => Some(Err(ResolveError::Timeout)),
+            Err(_) => Some(Landed::failed(AnswerError::Deadline)),
         };
-        landed
-            .unwrap_or_else(|| Err(ended_early()))
-            .map(Arc::unwrap_or_clone)
+        let Landed { reply, cache } = landed.unwrap_or_else(Landed::ended_early);
+        Answer {
+            reply: reply.map(Arc::unwrap_or_clone),
+            cache,
+            upstream: (cache == CacheLookup::Miss).then(|| asked.elapsed()),
+        }
     }
 
     /// Resolves in the background, unless the server has better things to do.
@@ -249,12 +274,12 @@ impl CachingResolver {
             shared: Arc::clone(&self.shared),
             question: request.question.clone(),
             sender,
-            result: None,
+            landed: None,
         };
         let request = request.clone();
         tokio::spawn(async move {
-            let result = landing.shared.fly(&request, now).await;
-            landing.land(result);
+            let landed = landing.shared.fly(&request, now).await;
+            landing.land(landed);
         });
         Some(receiver)
     }
@@ -266,7 +291,7 @@ impl Shared {
     }
 
     /// Resolves one question and stores the outcome.
-    async fn fly(&self, request: &ResolveRequest, now: std::time::Instant) -> FlightResult {
+    async fn fly(&self, request: &ResolveRequest, now: std::time::Instant) -> Landed {
         let question = &request.question;
         // An earlier flight may have landed between our client's lookup and the
         // start of this one. Its result is good enough.
@@ -275,18 +300,24 @@ impl Shared {
             refresh: false,
         } = self.store.lookup(question, now)
         {
-            return Ok(Arc::new(reply));
+            return Landed {
+                reply: Ok(Arc::new(reply)),
+                cache: CacheLookup::Hit,
+            };
         }
         if let Some(error) = self.store.failure(question, now) {
-            return Err(error);
+            return Landed {
+                reply: Err(error),
+                cache: CacheLookup::RememberedFailure,
+            };
         }
 
         let started = Instant::now();
         let result = match timeout(RESOLVE_DEADLINE, self.resolver.resolve(request)).await {
-            Ok(result) => result.and_then(usable),
+            Ok(result) => result.and_then(usable).map_err(AnswerError::from),
             Err(_) => {
                 count(&self.counters.deadline_timeouts);
-                Err(ResolveError::Timeout)
+                Err(AnswerError::Deadline)
             }
         };
         match result {
@@ -294,15 +325,33 @@ impl Shared {
                 let lifetime = self.store.apply_policy(&mut reply, question);
                 // Cloning also sheds the spare capacity of the lists.
                 self.store.insert(question, reply.clone(), lifetime, now);
-                Ok(Arc::new(reply))
+                Landed {
+                    reply: Ok(Arc::new(reply)),
+                    cache: CacheLookup::Miss,
+                }
             }
             Err(error) => {
                 let failed_at = now + started.elapsed();
                 self.store
                     .insert_failure(question, error.clone(), failed_at);
-                Err(error)
+                Landed::failed(error)
             }
         }
+    }
+}
+
+impl Landed {
+    /// The resolver was asked, and this is what came of it.
+    fn failed(error: AnswerError) -> Self {
+        Self {
+            reply: Err(error),
+            cache: CacheLookup::Miss,
+        }
+    }
+
+    fn ended_early() -> Self {
+        let error = ResolveError::Internal("the resolution ended without a result".to_owned());
+        Self::failed(error.into())
     }
 }
 
@@ -312,21 +361,21 @@ impl Shared {
 struct Landing {
     shared: Arc<Shared>,
     question: Question,
-    sender: watch::Sender<Option<FlightResult>>,
-    result: Option<FlightResult>,
+    sender: watch::Sender<Option<Landed>>,
+    landed: Option<Landed>,
 }
 
 impl Landing {
-    fn land(mut self, result: FlightResult) {
-        self.result.replace(result);
+    fn land(mut self, landed: Landed) {
+        self.landed.replace(landed);
     }
 }
 
 impl Drop for Landing {
     fn drop(&mut self) {
         self.shared.flights().remove(&self.question);
-        let result = self.result.take().unwrap_or_else(|| Err(ended_early()));
-        self.sender.send_replace(Some(result));
+        let landed = self.landed.take().unwrap_or_else(Landed::ended_early);
+        self.sender.send_replace(Some(landed));
     }
 }
 
@@ -338,10 +387,6 @@ fn usable(reply: Reply) -> Result<Reply, ResolveError> {
         _ if reply.dnssec == DnssecStatus::Bogus => Err(ResolveError::Bogus),
         code => Err(ResolveError::Upstream(code)),
     }
-}
-
-fn ended_early() -> ResolveError {
-    ResolveError::Internal("the resolution ended without a result".to_owned())
 }
 
 fn count(counter: &AtomicU64) {
@@ -433,7 +478,7 @@ mod tests {
         resolver: &CachingResolver,
         request: ResolveRequest,
         now: std::time::Instant,
-    ) -> tokio::task::JoinHandle<Result<Answer, ResolveError>> {
+    ) -> tokio::task::JoinHandle<Answer> {
         let resolver = resolver.clone();
         tokio::spawn(async move { resolver.answer(&request, now).await })
     }
@@ -443,7 +488,7 @@ mod tests {
         resolver: &CachingResolver,
         count: usize,
         now: std::time::Instant,
-    ) -> Vec<tokio::task::JoinHandle<Result<Answer, ResolveError>>> {
+    ) -> Vec<tokio::task::JoinHandle<Answer>> {
         let clients = (0..count)
             .map(|i| ask(resolver, request_for(&format!("x{i}.test.")), now))
             .collect();
@@ -458,7 +503,8 @@ mod tests {
         let t = now();
         let clients: Vec<_> = (0..100).map(|_| ask(&resolver, request(), t)).collect();
         for client in clients {
-            let answer = client.await.unwrap().unwrap();
+            let answer = client.await.unwrap();
+            assert!(answer.reply.is_ok());
             assert_eq!(answer.cache, CacheLookup::Miss);
             assert_eq!(answer.upstream, Some(S / 5));
         }
@@ -490,12 +536,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_client_that_looked_too_early_gets_the_landed_result() {
         for outcome in [Ok(positive(300)), Err(ResolveError::Timeout)] {
-            let expected = outcome.is_ok();
+            let landed = match outcome {
+                Ok(_) => CacheLookup::Hit,
+                Err(_) => CacheLookup::RememberedFailure,
+            };
             let (resolver, fake) = rig(Duration::ZERO, move |_| outcome.clone());
             let t = now();
-            for _ in 0..2 {
-                let result = resolver.resolve(&request(), t, S).await;
-                assert_eq!(result.is_ok(), expected);
+            for (cache, asked) in [(CacheLookup::Miss, true), (landed, false)] {
+                let answer = resolver.resolve(&request(), t, S).await;
+                assert_eq!(answer.reply.is_ok(), landed == CacheLookup::Hit);
+                assert_eq!((answer.cache, answer.upstream.is_some()), (cache, asked));
             }
             assert_eq!(fake.calls(), 1);
         }
@@ -513,7 +563,7 @@ mod tests {
         tokio::time::sleep(S / 10).await;
         first.abort();
         assert!(first.await.unwrap_err().is_cancelled());
-        assert!(second.await.unwrap().is_ok());
+        assert!(second.await.unwrap().reply.is_ok());
 
         // And with nobody left at all, the result is still cached.
         let alone = request_for("b.test.");
@@ -521,7 +571,7 @@ mod tests {
             .await
             .unwrap_err();
         tokio::time::sleep(S).await;
-        let answer = resolver.answer(&alone, t).await.unwrap();
+        let answer = resolver.answer(&alone, t).await;
         assert_eq!(answer.cache, CacheLookup::Hit);
         assert_eq!(answer.upstream, None);
         assert_eq!(fake.calls(), 2);
@@ -534,10 +584,13 @@ mod tests {
             Ok(positive(300))
         });
         let t = now();
-        let error = resolver.answer(&request(), t).await.unwrap_err();
-        assert!(matches!(error, ResolveError::Internal(_)));
+        let error = resolver.answer(&request(), t).await.reply.unwrap_err();
+        assert!(matches!(
+            error,
+            AnswerError::Resolve(ResolveError::Internal(_))
+        ));
         assert_eq!(resolver.stats().in_flight, 0);
-        assert!(resolver.answer(&request(), t).await.is_ok());
+        assert!(resolver.answer(&request(), t).await.reply.is_ok());
     }
 
     #[tokio::test(start_paused = true)]
@@ -548,9 +601,11 @@ mod tests {
         let first = ask(&resolver, request(), t);
         tokio::time::sleep(3 * S).await;
         let second = ask(&resolver, request(), t + 3 * S);
-        for client in [first, second] {
-            let error = client.await.unwrap().unwrap_err();
-            assert_eq!(error, ResolveError::Timeout);
+        for (client, waited) in [(first, 5), (second, 2)] {
+            let answer = client.await.unwrap();
+            assert_eq!(answer.reply.unwrap_err(), AnswerError::Deadline);
+            assert_eq!(answer.cache, CacheLookup::Miss);
+            assert_eq!(answer.upstream.unwrap().as_secs(), waited);
         }
         assert_eq!(begin.elapsed().as_secs(), 5);
         tokio::task::yield_now().await;
@@ -558,7 +613,10 @@ mod tests {
         assert_eq!((stats.deadline_timeouts, stats.in_flight), (1, 0));
 
         // The delay before the next try counts from the end of this one.
-        resolver.answer(&request(), t + 9 * S).await.unwrap_err();
+        let answer = resolver.answer(&request(), t + 9 * S).await;
+        assert_eq!(answer.reply.unwrap_err(), AnswerError::Deadline);
+        assert_eq!(answer.cache, CacheLookup::RememberedFailure);
+        assert_eq!(answer.upstream, None);
         assert_eq!(fake.calls(), 1);
         assert_eq!(resolver.stats().remembered_failures, 1);
         // Another name is tried at once, and this one again when its time is up.
@@ -572,28 +630,30 @@ mod tests {
     async fn too_many_resolutions_are_shed_at_once_and_not_remembered() {
         let (resolver, fake) = rig(S, |_| Ok(positive(300)));
         let t = now();
-        resolver.answer(&request_for("hot.test."), t).await.unwrap();
+        let hot = resolver.answer(&request_for("hot.test."), t).await;
+        assert!(hot.reply.is_ok());
 
         let running = fill(&resolver, MAX_RESOLUTIONS, t).await;
         assert_eq!(resolver.stats().in_flight, 256);
 
         let begin = Instant::now();
-        let error = resolver.answer(&request(), t).await.unwrap_err();
-        assert!(matches!(error, ResolveError::LimitExceeded(_)));
+        let answer = resolver.answer(&request(), t).await;
+        assert_eq!(answer.reply.unwrap_err(), AnswerError::Shed);
+        assert_eq!((answer.cache, answer.upstream), (CacheLookup::Miss, None));
         assert_eq!(begin.elapsed(), Duration::ZERO);
         assert_eq!(resolver.stats().shed, 1);
         // Full or not, a cached answer is served and a client may join.
         let hot = resolver.answer(&request_for("hot.test."), t).await;
-        assert_eq!(hot.unwrap().cache, CacheLookup::Hit);
+        assert_eq!(hot.cache, CacheLookup::Hit);
         let joined = ask(&resolver, request_for("x0.test."), t);
 
         for client in running {
-            assert!(client.await.unwrap().is_ok());
+            assert!(client.await.unwrap().reply.is_ok());
         }
-        assert!(joined.await.unwrap().is_ok());
+        assert!(joined.await.unwrap().reply.is_ok());
         assert_eq!(fake.calls(), 1 + 256);
         // The question that was shed is fine as soon as there is room.
-        assert!(resolver.answer(&request(), t).await.is_ok());
+        assert!(resolver.answer(&request(), t).await.reply.is_ok());
         assert_eq!(resolver.stats().shed, 1);
     }
 
@@ -603,9 +663,15 @@ mod tests {
         let t = now();
         let clients: Vec<_> = (0..1000).map(|_| ask(&resolver, request(), t)).collect();
         tokio::time::sleep(S / 10).await;
-        assert!(resolver.answer(&request_for("b.test."), t).await.is_ok());
+        assert!(
+            resolver
+                .answer(&request_for("b.test."), t)
+                .await
+                .reply
+                .is_ok()
+        );
         for client in clients {
-            assert!(client.await.unwrap().is_ok());
+            assert!(client.await.unwrap().reply.is_ok());
         }
         assert_eq!((fake.calls(), resolver.stats().shed), (2, 0));
     }
@@ -638,14 +704,15 @@ mod tests {
                 (0, CacheLookup::Hit),
                 (9, CacheLookup::Hit),
             ] {
-                let answer = resolver.answer(&request(), t + at * S).await.unwrap();
+                let answer = resolver.answer(&request(), t + at * S).await;
                 assert_eq!(answer.cache, cache);
-                assert_eq!(answer.reply.dnssec, DnssecStatus::Bogus);
+                assert_eq!(answer.reply.unwrap().dnssec, DnssecStatus::Bogus);
             }
             assert_eq!(fake.calls(), 1);
             // Expired: asked again, and not kept as a stale answer.
-            let error = resolver.answer(&request(), t + 10 * S).await.unwrap_err();
-            assert_eq!((error, fake.calls()), (ResolveError::Timeout, 2));
+            let answer = resolver.answer(&request(), t + 10 * S).await;
+            assert_eq!(answer.reply.unwrap_err(), ResolveError::Timeout.into());
+            assert_eq!(fake.calls(), 2);
         }
     }
 
@@ -662,8 +729,8 @@ mod tests {
             })
             .collect();
         for client in clients {
-            let answer = client.await.unwrap().unwrap();
-            assert_eq!(answer.reply.dnssec, DnssecStatus::Bogus);
+            let answer = client.await.unwrap();
+            assert_eq!(answer.reply.unwrap().dnssec, DnssecStatus::Bogus);
         }
     }
 
@@ -674,8 +741,9 @@ mod tests {
         });
         let t = now();
         for at in [0, 4] {
-            let error = resolver.answer(&request(), t + at * S).await.unwrap_err();
-            assert_eq!(error, ResolveError::Upstream(ResponseCode::Refused));
+            let answer = resolver.answer(&request(), t + at * S).await;
+            let error = ResolveError::Upstream(ResponseCode::Refused);
+            assert_eq!(answer.reply.unwrap_err(), error.into());
         }
         assert_eq!(fake.calls(), 1);
     }
@@ -687,10 +755,14 @@ mod tests {
             _ => Err(ResolveError::Timeout),
         });
         let t = now();
-        resolver.answer(&request(), t).await.unwrap();
-        for at in [300, 304] {
-            let error = resolver.answer(&request(), t + at * S).await.unwrap_err();
-            assert_eq!(error, ResolveError::Timeout);
+        assert!(resolver.answer(&request(), t).await.reply.is_ok());
+        for (at, cache, asked) in [
+            (300, CacheLookup::Miss, true),
+            (304, CacheLookup::RememberedFailure, false),
+        ] {
+            let answer = resolver.answer(&request(), t + at * S).await;
+            assert_eq!(answer.reply.unwrap_err(), ResolveError::Timeout.into());
+            assert_eq!((answer.cache, answer.upstream.is_some()), (cache, asked));
         }
         assert_eq!(fake.calls(), 2);
         // No early refresh either.
@@ -705,13 +777,13 @@ mod tests {
             _ => Err(ResolveError::Timeout),
         });
         let t = now();
-        resolver.answer(&request(), t).await.unwrap();
+        assert!(resolver.answer(&request(), t).await.reply.is_ok());
         // Expired, and the attempt fails: stale. No new attempt for 5 s.
         for (at, waited) in [(300, true), (304, false)] {
-            let answer = resolver.answer(&request(), t + at * S).await.unwrap();
+            let answer = resolver.answer(&request(), t + at * S).await;
             assert_eq!(answer.cache, CacheLookup::Stale);
             assert_eq!(answer.upstream.is_some(), waited);
-            assert_eq!(ttl(&answer.reply), Some(30));
+            assert_eq!(ttl(&answer.reply.unwrap()), Some(30));
         }
         assert_eq!(fake.calls(), 2);
         // Failed validation is never papered over, now or by later failures.
@@ -720,8 +792,9 @@ mod tests {
             (307, ResolveError::Bogus, 3),
             (330, ResolveError::Timeout, 4),
         ] {
-            let got = resolver.answer(&request(), t + at * S).await.unwrap_err();
-            assert_eq!((got, fake.calls()), (error, calls), "at {at}");
+            let answer = resolver.answer(&request(), t + at * S).await;
+            assert_eq!(answer.reply.unwrap_err(), error.into(), "at {at}");
+            assert_eq!(fake.calls(), calls, "at {at}");
         }
         let stats = resolver.stats();
         assert_eq!((stats.hits, stats.stale, stats.misses), (0, 2, 4));
@@ -731,14 +804,14 @@ mod tests {
     async fn a_slow_refresh_yields_stale_after_the_client_timeout() {
         let (resolver, _) = rig_with(stale_on(), 4 * S, |_| Ok(positive(300)));
         let t = now();
-        resolver.answer(&request(), t).await.unwrap();
-        let answer = resolver.answer(&request(), t + 300 * S).await.unwrap();
+        assert!(resolver.answer(&request(), t).await.reply.is_ok());
+        let answer = resolver.answer(&request(), t + 300 * S).await;
         assert_eq!(answer.cache, CacheLookup::Stale);
         // Tokio's timers count whole milliseconds.
         let waited = answer.upstream.unwrap();
         assert!(waited >= STALE_CLIENT_TIMEOUT && waited < STALE_CLIENT_TIMEOUT + S / 100);
         tokio::time::sleep(4 * S).await;
-        let answer = resolver.answer(&request(), t + 301 * S).await.unwrap();
+        let answer = resolver.answer(&request(), t + 301 * S).await;
         assert_eq!(answer.cache, CacheLookup::Hit);
     }
 
@@ -751,7 +824,7 @@ mod tests {
         let (resolver, fake) = rig_with(policy, Duration::ZERO, |_| Ok(positive(300)));
         let t = now();
         for (at, calls) in [(0, 1), (269, 1), (270, 2), (271, 2), (539, 2), (540, 3)] {
-            resolver.answer(&request(), t + at * S).await.unwrap();
+            assert!(resolver.answer(&request(), t + at * S).await.reply.is_ok());
             tokio::time::sleep(S).await;
             assert_eq!(fake.calls(), calls, "at {at}");
         }
