@@ -22,7 +22,7 @@ BINNACLE_TEST_SUBJECT=unbound cargo test --test hermetic
 | `supply-chain.yml` | `cargo deny`: known vulnerabilities, licences, banned crates, sources | as above, and daily on `main` |
 | `live.yml` | Compares the container with Unbound on real names | relevant pushes to `main` and the development branch, daily on `main`, and by hand. Never for pull requests |
 | `runner-dns.yml` | Measures how many DNS queries a hosted runner can send | by hand |
-| `release.yml` | Publishes a tag, release notes and the image | when a merge into `main` brings a new version. For a pull request to `main` it only says what would happen, and how to merge it. It warns if a milestone was squashed or rebased, but still releases it |
+| `release.yml` | Publishes a tag, release notes and the image | when a merge into `main` brings a new version. For a pull request to `main` it only says what would happen, and how to merge it. It warns if a milestone was squashed or rebased, but still releases it. If a release was stopped, the next merge with the same version finishes it, with the notes of the pull request that brought that version |
 
 The arm64 image is tested less. It runs in an emulator, which only shows that it starts and can write a query log.
 
@@ -40,6 +40,8 @@ A run ends in one of these ways:
 | RED | Binnacle gave a wrong answer |
 | INCONCLUSIVE | The network kept us from judging. The job fails, because this is not a pass. |
 | NOT JUDGED, NOT ACCEPTED | Another part of the run failed, so there is no verdict |
+
+Each run also compares two Unbounds with each other. If they are too slow to agree, the run is INCONCLUSIVE, although Binnacle was not involved. **A release may go on after that, with a warning,** but only if all three comparisons of Binnacle succeeded, and the comparison was shown to notice a resolver that does not validate. The job "Good enough for a release" decides this.
 
 You can compare any two resolvers at home. It needs Python with `dnspython` and `PyYAML`:
 

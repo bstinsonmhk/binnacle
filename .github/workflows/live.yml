@@ -44,6 +44,7 @@ jobs:
     timeout-minutes: 45
     outputs:
       code: ${{ steps.twin.outputs.code }}
+      can-go-red: ${{ steps.red.outcome }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -62,6 +63,7 @@ jobs:
           ci/live/unbound-up.sh validating 5301 out/reference.log
           ci/live/unbound-up.sh not-validating 5303 out/not-validating.log
       - name: It goes red for a resolver that does not validate
+        id: red
         run: ci/live/prove-red.sh 127.0.0.1:5303 127.0.0.1:5301 out
       # Also shows whether names.yaml still describes the internet. Two fresh
       # Unbounds, because the one above has already met these names: Unbound often
@@ -243,3 +245,29 @@ jobs:
             ${{ needs.compare.outputs.negative-and-algorithms || 'none' }}
             ${{ needs.compare.outputs.bogus || 'none' }}
         run: ci/live/verdict.sh
+
+  # Not a verdict: a run can pass this and still be INCONCLUSIVE, and then the job
+  # above fails. release.yml finds this job by its name.
+  release-gate:
+    name: Good enough for a release
+    needs: [comparator, build, compare]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Judge
+        env:
+          READY: ${{ needs.build.outputs.ready }}
+          COMPARATOR: ${{ needs.comparator.result }}
+          BUILD: ${{ needs.build.result }}
+          COMPARE: ${{ needs.compare.result }}
+          SELF_CHECK: ${{ needs.comparator.outputs.code }}
+          CAN_GO_RED: ${{ needs.comparator.outputs.can-go-red }}
+          CODES: >-
+            ${{ needs.compare.outputs.positive || 'none' }}
+            ${{ needs.compare.outputs.negative-and-algorithms || 'none' }}
+            ${{ needs.compare.outputs.bogus || 'none' }}
+        run: ci/live/release-gate.sh
