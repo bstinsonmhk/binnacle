@@ -71,6 +71,8 @@ pub(super) enum Mood {
     Lost,
     /// Does not have the zone, but its parent, and so refers to the zone.
     Lame,
+    /// The same, but only for questions about this type.
+    LameAbout(RecordType),
 }
 
 type Tamper = Arc<dyn Fn(&Query, &Zone, &mut Message) + Send + Sync>;
@@ -495,24 +497,28 @@ impl Server {
             Mood::Lost => {
                 reply.add_authority(ns(&Name::root(), &name("ns0.")));
             }
-            Mood::Lame => {
+            Mood::LameAbout(kind) if *kind != query.query_type() => self.answer(&query, &mut reply),
+            Mood::Lame | Mood::LameAbout(_) => {
                 reply.add_authorities(self.zone.get(&self.zone.origin, RecordType::NS));
             }
-            Mood::Healthy | Mood::Old | Mood::Moody(_) => {
-                let mut lower = query.clone();
-                lower.set_name(query.name().to_lowercase());
-                self.zone.respond(&lower, &mut reply);
-                if matches!(self.mood, Mood::Old) {
-                    let unsigned = |record: &Record| !record.record_type().is_dnssec();
-                    reply.answers.retain(unsigned);
-                    reply.authorities.retain(unsigned);
-                }
-                if let Some(tamper) = &self.zone.tamper {
-                    tamper(&lower, &self.zone, &mut reply);
-                }
-            }
+            Mood::Healthy | Mood::Old | Mood::Moody(_) => self.answer(&query, &mut reply),
         }
         Some(reply)
+    }
+
+    /// Answers from the zone.
+    fn answer(&self, query: &Query, reply: &mut Message) {
+        let mut lower = query.clone();
+        lower.set_name(query.name().to_lowercase());
+        self.zone.respond(&lower, reply);
+        if matches!(self.mood, Mood::Old) {
+            let unsigned = |record: &Record| !record.record_type().is_dnssec();
+            reply.answers.retain(unsigned);
+            reply.authorities.retain(unsigned);
+        }
+        if let Some(tamper) = &self.zone.tamper {
+            tamper(&lower, &self.zone, reply);
+        }
     }
 
     /// Encodes a reply the way BIND does: names are compressed to pointers into the
