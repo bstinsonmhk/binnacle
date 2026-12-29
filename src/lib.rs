@@ -24,8 +24,11 @@ pub mod dns;
 pub mod metrics;
 pub mod pipeline;
 pub mod querylog;
+pub mod reload;
 pub mod resolve;
+pub mod seed;
 pub mod server;
+pub mod zone;
 
 // Only for its "std" feature: see Cargo.toml.
 use once_cell as _;

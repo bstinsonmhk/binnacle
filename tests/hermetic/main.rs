@@ -44,3 +44,4 @@ mod metrics;
 mod query_log;
 mod recursion;
 mod refresh;
+mod seed;

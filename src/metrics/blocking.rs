@@ -15,7 +15,10 @@
 //! `list` is the [label](crate::block::Source::label) of a list, so there are as many values as the operator
 //! configured. Nothing that a list or a client says becomes a label.
 
-use std::sync::{Arc, atomic::Ordering::Relaxed};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex, PoisonError, atomic::Ordering::Relaxed},
+};
 
 use prometheus_client::{
     encoding::EncodeLabelSet,
@@ -24,7 +27,7 @@ use prometheus_client::{
 };
 
 use crate::{
-    block::{Blocklists, FetchResult},
+    block::{Blocklists, FetchResult, ListStatus},
     pipeline::{Outcome, QueryRecord, Verdict},
 };
 
@@ -44,7 +47,9 @@ type PerList = Family<ListLabel, Gauge>;
 /// The metrics, and the lists that most of them describe.
 #[derive(Default)]
 pub(super) struct BlockingMetrics {
-    lists: Option<Arc<Blocklists>>,
+    lists: Mutex<Option<Arc<Blocklists>>>,
+    /// The labels that the gauges have now.
+    shown: Mutex<HashSet<Arc<str>>>,
     blocked: Family<ListLabel, Counter>,
     allowed: Counter,
     names: PerList,
@@ -116,12 +121,12 @@ impl BlockingMetrics {
     }
 
     /// Reports on these lists from now on.
-    pub(super) fn watch(&mut self, lists: Arc<Blocklists>) {
+    pub(super) fn watch(&self, lists: Arc<Blocklists>) {
         for status in lists.status() {
             // From zero: Prometheus cannot see a counter's first step otherwise.
             drop(self.blocked.get_or_create(&ListLabel { list: status.id }));
         }
-        self.lists = Some(lists);
+        *self.lists.lock().unwrap_or_else(PoisonError::into_inner) = Some(lists);
     }
 
     /// Counts one finished query.
@@ -137,10 +142,37 @@ impl BlockingMetrics {
         }
     }
 
+    /// Removes the gauges of lists that are no longer in use. The counters stay, because
+    /// what they counted did happen.
+    fn forget_all_but(&self, status: &[ListStatus]) {
+        let now = status.iter().map(|status| Arc::clone(&status.id)).collect();
+        let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+        for list in shown.difference(&now) {
+            let label = ListLabel {
+                list: Arc::clone(list),
+            };
+            for gauge in [
+                &self.names,
+                &self.bytes,
+                &self.rejected,
+                &self.age,
+                &self.last_success,
+            ] {
+                gauge.remove(&label);
+            }
+        }
+        *shown = now;
+    }
+
     /// Reads the state of the lists, before the metrics are shown.
     pub(super) fn update(&self) {
-        let Some(lists) = &self.lists else { return };
-        for status in lists.status() {
+        let lists = self.lists.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(status) = lists.as_ref().map(|lists| lists.status()) else {
+            return;
+        };
+        drop(lists);
+        self.forget_all_but(&status);
+        for status in status {
             let label = ListLabel {
                 list: Arc::clone(&status.id),
             };
@@ -192,7 +224,9 @@ mod tests {
     use crate::{
         cache::CachingResolver,
         metrics::Metrics,
-        pipeline::{Allowlist, BlockedAnswer, Blocklist, Pipeline, QueryContext, Transport},
+        pipeline::{
+            Allowlist, BlockedAnswer, Blocklist, Pipeline, QueryContext, Stages, Transport,
+        },
     };
 
     const URL: &str = "https://lists.example/ads?token=s3cret";
@@ -214,11 +248,13 @@ mod tests {
         let last = "binnacle_blocklist_last_fetch_success{";
         assert!(!metrics.render().unwrap().contains(last));
 
-        let mut pipeline = Pipeline::new(answers);
-        pipeline.allowlist = Box::new(Allowlist::new(
-            ["ok.ads.test".parse().unwrap()].into_iter().collect(),
-        ));
-        pipeline.blocklist = Box::new(Blocklist::new(Arc::clone(&lists), BlockedAnswer::default()));
+        let rules = ["ok.ads.test".parse().unwrap()].into_iter().collect();
+        let stages = Stages {
+            allowlist: Box::new(Allowlist::new(rules)),
+            blocklist: Box::new(Blocklist::new(Arc::clone(&lists), BlockedAnswer::default())),
+            ..Stages::default()
+        };
+        let pipeline = Pipeline::with_stages(answers, stages);
         for name in ["ads.test.", "www.ads.test.", "ok.ads.test.", "other.test."] {
             let context = QueryContext::new(
                 [127, 0, 0, 1].into(),

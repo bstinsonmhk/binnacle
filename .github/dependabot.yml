@@ -26,9 +26,12 @@ updates:
       # Hickory's crates share a version and are pinned exactly.
       hickory:
         patterns: ["hickory-*"]
+      # Reads the seed file. Its source changes are read at each update (issue 65).
+      seed-parser:
+        patterns: ["granit-parser"]
       other:
         patterns: ["*"]
-        exclude-patterns: ["hickory-*"]
+        exclude-patterns: ["hickory-*", "granit-parser"]
         update-types: [minor, patch]
   - package-ecosystem: github-actions
     directory: /

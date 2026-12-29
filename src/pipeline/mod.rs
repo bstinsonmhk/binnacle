@@ -5,6 +5,10 @@
 //! for a step that needs the resolved reply, such as checking CNAME targets
 //! against the blocklist.
 //!
+//! The local zone can have one part of an answer and leave the other to public DNS: an
+//! alias that leads out of the zone, or a name of which only some types are local. The
+//! two are put together here, above the cache, so that the cache never holds local data.
+//!
 //! The local zone and the blocklist are [`Filter`]s, which can answer a query. The
 //! allowlist is an [`Exempt`], which cannot: an allowed name still has to be
 //! resolved. All three are synchronous because they work from memory; a stage that
@@ -15,8 +19,9 @@ mod blocklist;
 mod context;
 mod local_zone;
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
+use arc_swap::ArcSwap;
 use hickory_proto::op::ResponseCode;
 
 pub use self::{
@@ -50,14 +55,31 @@ pub trait Exempt: Send + Sync + 'static {
     fn allows(&self, question: &Question) -> Option<Rule>;
 }
 
-/// The five stages.
-pub struct Pipeline {
+/// The stages that come from the configuration. They are replaced together, so that
+/// no query is answered by a mix of an old and a new configuration.
+pub struct Stages {
     /// Answers names this server is authoritative for.
     pub local_zone: Box<dyn Filter>,
     /// Exempts names from the blocklist.
     pub allowlist: Box<dyn Exempt>,
     /// Answers blocked names.
     pub blocklist: Box<dyn Filter>,
+}
+
+impl Default for Stages {
+    /// Stages that pass everything through.
+    fn default() -> Self {
+        Self {
+            local_zone: Box::new(LocalZone::default()),
+            allowlist: Box::new(Allowlist::default()),
+            blocklist: Box::new(Blocklist::default()),
+        }
+    }
+}
+
+/// The five stages.
+pub struct Pipeline {
+    stages: ArcSwap<Stages>,
     /// The last two stages: answers from earlier replies, or else resolves.
     pub answers: CachingResolver,
 }
@@ -65,39 +87,64 @@ pub struct Pipeline {
 impl Pipeline {
     /// A pipeline whose first three stages pass everything through.
     pub fn new(answers: CachingResolver) -> Self {
+        Self::with_stages(answers, Stages::default())
+    }
+
+    /// A pipeline that begins with these stages.
+    pub fn with_stages(answers: CachingResolver, stages: Stages) -> Self {
         Self {
-            local_zone: Box::new(LocalZone),
-            allowlist: Box::new(Allowlist::default()),
-            blocklist: Box::new(Blocklist::default()),
+            stages: ArcSwap::from_pointee(stages),
             answers,
         }
+    }
+
+    /// Uses other stages from the next query on. Queries in progress keep theirs.
+    pub fn replace(&self, stages: Stages) {
+        self.stages.store(Arc::new(stages));
+    }
+
+    /// Answers a query from the local zone alone, without looking anything up.
+    /// `None` if the zone has nothing to say.
+    pub fn run_local(&self, mut context: QueryContext) -> Option<(Reply, QueryRecord)> {
+        let reply = match self.stages.load().local_zone.check(&mut context) {
+            Some(reply) => reply,
+            None => context.local_part.take()?.without_public()?,
+        };
+        Some(finish(context, Stage::LocalZone, reply))
     }
 
     /// Answers one query and reports how. There is always a reply; a query that
     /// cannot be answered gets SERVFAIL.
     pub async fn run(&self, mut context: QueryContext) -> (Reply, QueryRecord) {
         let (stage, reply) = self.decide(&mut context).await;
-        let mut reply = withhold_bogus(&mut context, reply);
-        if reply.extended_error.is_none() {
-            reply.extended_error = context.error.as_ref().map(Into::into);
-        }
-        let allowed = context.policy.verdict == Verdict::Allowed;
-        let outcome = match (stage, reply.response_code) {
-            (Stage::Blocklist, _) => Outcome::Blocked,
-            (_, ResponseCode::NoError | ResponseCode::NXDomain) if allowed => Outcome::Allowed,
-            (Stage::Cache, ResponseCode::NoError | ResponseCode::NXDomain) => Outcome::Cached,
-            (_, ResponseCode::NoError | ResponseCode::NXDomain) => Outcome::Answered,
-            _ => Outcome::Failed,
-        };
-        let record = context.finish(stage, outcome, &reply);
-        (reply, record)
+        finish(context, stage, reply)
     }
 
     async fn decide(&self, context: &mut QueryContext) -> (Stage, Reply) {
-        if let Some(reply) = self.local_zone.check(context) {
+        let stages = self.stages.load_full();
+        if let Some(reply) = stages.local_zone.check(context) {
             return (Stage::LocalZone, reply);
         }
-        let rule = self.allowlist.allows(&context.question);
+        let Some(part) = context.local_part.take() else {
+            return self.decide_public(&stages, context).await;
+        };
+        let (stage, reply) = match part.alias_target().cloned() {
+            // Whoever wrote the alias wants what it leads to, so no list is asked.
+            Some(name) => {
+                let question = Question {
+                    name,
+                    ..context.question.clone()
+                };
+                self.answer(context, &question).await
+            }
+            None => self.decide_public(&stages, context).await,
+        };
+        (stage, part.complete(reply))
+    }
+
+    /// Answers a question that the local zone leaves to public DNS.
+    async fn decide_public(&self, stages: &Stages, context: &mut QueryContext) -> (Stage, Reply) {
+        let rule = stages.allowlist.allows(&context.question);
         let allowed = rule.is_some();
         if allowed {
             context.policy.verdict = Verdict::Allowed;
@@ -105,19 +152,20 @@ impl Pipeline {
         }
         // Asked about allowed names too, for the query log. What it replies then is
         // dropped here, so that no blocklist can override an allow.
-        if let Some(reply) = self.blocklist.check(context)
+        if let Some(reply) = stages.blocklist.check(context)
             && !allowed
         {
             return (Stage::Blocklist, reply);
         }
 
-        self.answer(context).await
+        let question = context.question.clone();
+        self.answer(context, &question).await
     }
 
-    async fn answer(&self, context: &mut QueryContext) -> (Stage, Reply) {
+    async fn answer(&self, context: &mut QueryContext, question: &Question) -> (Stage, Reply) {
         let answer = self
             .answers
-            .answer(&context.question, context.client.into(), Instant::now())
+            .answer(question, context.client.into(), Instant::now())
             .await;
         context.cache = Some(answer.cache);
         context.upstream = answer.upstream;
@@ -127,8 +175,8 @@ impl Pipeline {
         };
         let reply = answer.reply.unwrap_or_else(|error| {
             tracing::debug!(
-                name = %context.question.name,
-                record_type = %context.question.record_type,
+                name = %question.name,
+                record_type = %question.record_type,
                 %error,
                 "resolution failed"
             );
@@ -137,6 +185,24 @@ impl Pipeline {
         });
         (stage, reply)
     }
+}
+
+/// Completes the reply and sums up the query.
+fn finish(mut context: QueryContext, stage: Stage, reply: Reply) -> (Reply, QueryRecord) {
+    let mut reply = withhold_bogus(&mut context, reply);
+    if reply.extended_error.is_none() {
+        reply.extended_error = context.error.as_ref().map(Into::into);
+    }
+    let allowed = context.policy.verdict == Verdict::Allowed;
+    let outcome = match (stage, reply.response_code) {
+        (Stage::Blocklist, _) => Outcome::Blocked,
+        (_, ResponseCode::NoError | ResponseCode::NXDomain) if allowed => Outcome::Allowed,
+        (Stage::Cache, ResponseCode::NoError | ResponseCode::NXDomain) => Outcome::Cached,
+        (_, ResponseCode::NoError | ResponseCode::NXDomain) => Outcome::Answered,
+        _ => Outcome::Failed,
+    };
+    let record = context.finish(stage, outcome, &reply);
+    (reply, record)
 }
 
 /// Replaces data that failed validation with SERVFAIL, unless the client set CD
@@ -159,10 +225,8 @@ fn withhold_bogus(context: &mut QueryContext, reply: Reply) -> Reply {
 mod tests {
     use std::{
         net::{IpAddr, Ipv4Addr},
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering::Relaxed},
-        },
+        path::Path,
+        sync::atomic::{AtomicUsize, Ordering::Relaxed},
     };
 
     use async_trait::async_trait;
@@ -174,6 +238,8 @@ mod tests {
         cache::{AnswerError, MAX_RESOLUTIONS, RESOLVE_DEADLINE},
         dns::{ExtendedError, QueryFlags},
         resolve::{ResolveStats, Resolver},
+        seed::Seed,
+        zone::Zones,
     };
 
     /// Answers every query with the given reply.
@@ -370,13 +436,18 @@ mod tests {
 
     #[tokio::test]
     async fn an_allowed_name_is_never_blocked() {
-        let mut pipeline = pipeline(Arc::new(Always(reply(DnssecStatus::Insecure))));
-        pipeline.blocklist = Box::new(Always(reply(DnssecStatus::Unchecked)));
+        let blocks = |allowlist: Box<dyn Exempt>| Stages {
+            allowlist,
+            blocklist: Box::new(Always(reply(DnssecStatus::Unchecked))),
+            ..Stages::default()
+        };
+        let pipeline = pipeline(Arc::new(Always(reply(DnssecStatus::Insecure))));
+        pipeline.replace(blocks(Box::<Allowlist>::default()));
         let (_, record) = pipeline.run(context(false)).await;
         assert_eq!(record.outcome, Outcome::Blocked);
         assert_eq!(record.cache, None);
 
-        pipeline.allowlist = Box::new(AllowEverything);
+        pipeline.replace(blocks(Box::new(AllowEverything)));
         let (_, record) = pipeline.run(context(false)).await;
         assert_eq!(record.outcome, Outcome::Allowed);
     }
@@ -386,11 +457,14 @@ mod tests {
 
     /// Blocks example.com with everything under it, except for the allowed names.
     fn blocking(resolver: Arc<dyn Resolver>, allow: &[&str]) -> Pipeline {
-        let mut pipeline = pipeline(resolver);
+        let pipeline = pipeline(resolver);
         let lists = Blocklists::with_content(&[(URL, "example.com\n")]);
-        pipeline.blocklist = Box::new(Blocklist::new(Arc::new(lists), BlockedAnswer::default()));
         let rules = allow.iter().map(|rule| rule.parse().unwrap());
-        pipeline.allowlist = Box::new(Allowlist::new(rules.collect()));
+        pipeline.replace(Stages {
+            allowlist: Box::new(Allowlist::new(rules.collect())),
+            blocklist: Box::new(Blocklist::new(Arc::new(lists), BlockedAnswer::default())),
+            ..Stages::default()
+        });
         pipeline
     }
 
@@ -462,12 +536,50 @@ mod tests {
 
     #[tokio::test]
     async fn the_local_zone_comes_before_the_blocklist() {
-        let mut pipeline = pipeline(Arc::new(crate::resolve::Unimplemented));
-        pipeline.local_zone = Box::new(Always(reply(DnssecStatus::Unchecked)));
-        pipeline.blocklist = Box::new(Always(reply(DnssecStatus::Unchecked)));
+        let pipeline = pipeline(Arc::new(crate::resolve::Unimplemented));
+        pipeline.replace(Stages {
+            local_zone: Box::new(Always(reply(DnssecStatus::Unchecked))),
+            blocklist: Box::new(Always(reply(DnssecStatus::Unchecked))),
+            ..Stages::default()
+        });
         let (_, record) = pipeline.run(context(false)).await;
         assert_eq!(record.stage, Stage::LocalZone);
         assert_eq!(record.outcome, Outcome::Answered);
+    }
+
+    /// A name with a local address stays usable if a blocklist has it: the types that
+    /// are public are blocked, but nothing says that the name does not exist.
+    #[tokio::test]
+    async fn a_blocklist_applies_to_the_public_types_of_a_local_name() {
+        let seed = "version: 1\nzones: [{name: example.com, records: [{name: example.com, \
+                    type: AAAA, value: '::9'}]}]";
+        let seed = Seed::parse(seed.as_bytes(), Path::new("x")).unwrap();
+        let lists = Blocklists::with_content(&[(URL, "example.com\n")]);
+        let answer = BlockedAnswer {
+            form: BlockedForm::NxDomain,
+            ttl: 2,
+        };
+        let pipeline = pipeline(Arc::new(crate::resolve::Unimplemented));
+        pipeline.replace(Stages {
+            local_zone: Box::new(LocalZone::new(Arc::new(Zones::new(&seed)))),
+            blocklist: Box::new(Blocklist::new(Arc::new(lists), answer)),
+            ..Stages::default()
+        });
+        let (reply, record) = pipeline.run(context(false)).await;
+        assert_eq!(record.outcome, Outcome::Blocked);
+        assert_eq!(reply.response_code, ResponseCode::NoError);
+        assert_eq!(reply.extended_error, Some(ExtendedError::Blocked));
+        assert_eq!((reply.answers.len(), reply.authorities.len()), (0, 1));
+
+        let mut local = context(false);
+        local.question.record_type = RecordType::AAAA;
+        let (reply, record) = pipeline.run(local).await;
+        assert_eq!(
+            (record.stage, record.source),
+            (Stage::LocalZone, Source::Local)
+        );
+        assert_eq!((record.list, record.cache), (None, None));
+        assert!(reply.authoritative && reply.answers.len() == 1);
     }
 
     /// Whoever asks first, and whether the reply is fresh or cached, only a

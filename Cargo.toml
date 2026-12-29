@@ -21,6 +21,10 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 data-encoding = { version = "2", default-features = false, features = ["alloc"] }
 # Wraps the streams and futures of Hickory's connection traits.
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# Reads the seed file: events with line numbers, from which src/seed builds a strict
+# tree. No unsafe code, and only one dependency, which is in the tree anyway. An exact
+# pin, because an update can change which files are accepted.
+granit-parser = { version = "=3.1.1", default-features = false, features = ["error_messages", "std"] }
 # Exact pins: the recursor is labelled experimental upstream, so moving to a new
 # release is a decision to test, not something `cargo update` should do.
 #
