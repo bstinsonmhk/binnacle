@@ -164,6 +164,28 @@ pub fn listed(edition: u64) -> Vec<String> {
     (0..LISTED).map(name).collect()
 }
 
+/// The size of the largest list that is accepted by default.
+const LARGEST_LIST: usize = 64 << 20;
+
+/// As many distinct names as fit, 40 bytes for each: 1.7 million.
+pub fn largest_list() -> String {
+    let mut text = String::with_capacity(LARGEST_LIST);
+    for n in 0..LARGEST_LIST / 40 {
+        text.push_str(&format!("some-longer-{n:07}.tracker-example.net\n"));
+    }
+    assert!(text.len() <= LARGEST_LIST);
+    text
+}
+
+/// Names that take long to convert and are all refused, because they are too long.
+pub fn slowest_list() -> String {
+    let mut line: String = (0..250_u32)
+        .map(|n| char::from_u32(0x4e00 + (n * 7919) % 20_000).unwrap())
+        .collect();
+    line.push_str(".example\n");
+    line.repeat(LARGEST_LIST / line.len())
+}
+
 /// Questions about every hundredth listed name, half of them for a name below it.
 pub fn blocked(listed: &[String]) -> Arc<Vec<Question>> {
     let ask = |(n, name): (usize, &String)| {
