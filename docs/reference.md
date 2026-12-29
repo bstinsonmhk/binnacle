@@ -132,7 +132,7 @@ Answers are kept for as long as their TTL says, within these limits. Times are i
 | Setting | Default | Range | Why this default |
 | --- | --- | --- | --- |
 | `--cache-max-mib` | 32 MiB | 1 to 65,536 | Room for about 20,000 ordinary answers. In a simulation of a home with 100,000 queries a day, more room gained nothing. A quarter of it lost 2 points of hit rate. |
-| `--cache-min-ttl` | 0 | 0 to 3600 | Does what the owner of a name asked for. Short TTLs often mean that an address is about to move. Unbound has the same default. |
+| `--cache-min-ttl` | 0 | 0 to 300 | Does what the owner of a name asked for. Short TTLs often mean that an address is about to move, so more than five minutes is refused. Unbound has the same default. |
 | `--cache-max-ttl` | 86400, one day | 1 to 604,800 | A wrong answer that its owner has corrected is gone after a day. Unbound and PowerDNS have the same default, BIND a week. |
 | `--cache-max-negative-ttl` | 900, 15 minutes | 0 to 86,400 | For "does not exist". A home notices the wait more than the extra lookups. See [Names that do not exist](#names-that-do-not-exist). Unbound and PowerDNS allow an hour, BIND three. |
 | `--cache-max-failure-ttl` | 30 | 1 to 300 | Longest pause before a name that keeps failing is tried again. The first is 5 seconds (or this, if it is less), and each is twice the one before. |

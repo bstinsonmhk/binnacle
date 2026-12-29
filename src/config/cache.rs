@@ -118,7 +118,8 @@ impl CacheConfig {
         let seconds = |min, max| number(name, value, min, max).map(Duration::from_secs);
         match setting {
             "cache-max-mib" => self.max_bytes = number(name, value, 1, 65_536)? * MIB,
-            "cache-min-ttl" => self.min_ttl = seconds(0, 3_600)?,
+            // More would keep names that move on purpose at a dead address.
+            "cache-min-ttl" => self.min_ttl = seconds(0, 300)?,
             "cache-max-ttl" => self.max_ttl = seconds(1, 604_800)?,
             "cache-max-negative-ttl" => self.max_negative_ttl = seconds(0, 86_400)?,
             // RFC 9520 asks for at least one second and at most five minutes.
@@ -208,9 +209,16 @@ mod tests {
 
     #[test]
     fn values_out_of_range_are_refused() {
+        let most = try_cache(&["--cache-min-ttl=300"], &[]).unwrap();
+        assert_eq!(most.min_ttl.as_secs(), 300);
         for (args, env, reason) in [
             (&["--cache-max-mib=0"][..], &[][..], "between 1 and 65536"),
-            (&["--cache-min-ttl=3601"], &[], "between 0 and 3600"),
+            (&["--cache-min-ttl=301"], &[], "between 0 and 300"),
+            (
+                &[],
+                &[("BINNACLE_CACHE_MIN_TTL", "301")],
+                "between 0 and 300",
+            ),
             (&["--cache-max-ttl=0"], &[], "between 1 and 604800"),
             (&["--cache-max-negative-ttl=86401"], &[], "86400"),
             (&["--cache-max-failure-ttl=301"], &[], "between 1 and 300"),
