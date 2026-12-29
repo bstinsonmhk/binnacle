@@ -141,6 +141,8 @@ fn x5_slow_lookups_of_several_clients_do_not_keep_old_caches() {
     const FAST: usize = 20;
     const SLOW: usize = 40;
     const CLIENTS: u8 = 4;
+    /// How long the servers of somebody else take to answer.
+    const DISTANCE: Duration = Duration::from_millis(200);
     if common::not_for_unbound("our bound on memory") {
         return;
     }
@@ -150,7 +152,7 @@ fn x5_slow_lookups_of_several_clients_do_not_keep_old_caches() {
     }) else {
         return;
     };
-    lab.net.behave(ip(21), slow(Duration::from_millis(200)));
+    lab.net.behave(ip(21), slow(DISTANCE));
     let behaviour = Arc::new(|seen: &Seen, mut reply: Message| {
         if seen.name.contains("slow") {
             return vec![Act::Wait(Duration::from_millis(1_100)), Act::Send(reply)];
@@ -173,6 +175,7 @@ fn x5_slow_lookups_of_several_clients_do_not_keep_old_caches() {
     };
     let (next, busy) = (AtomicUsize::new(0), AtomicBool::new(true));
     let mut failed = 0;
+    let mut refused = 0;
     let mut longest = Duration::ZERO;
     thread::scope(|scope| {
         for client in 0..CLIENTS {
@@ -190,8 +193,16 @@ fn x5_slow_lookups_of_several_clients_do_not_keep_old_caches() {
             }
         }
         for n in 0..60 {
-            let start = Instant::now();
-            let reply = ask(2, &format!("n{n}.mine.test."));
+            let mut start = Instant::now();
+            let mut reply = ask(2, &format!("n{n}.mine.test."));
+            // For moments, all 256 lookups are in use. Then it is refused at once,
+            // before there can be a word from the server.
+            while start.elapsed() < DISTANCE && refused < 200 {
+                refused += 1;
+                thread::sleep(Duration::from_millis(50));
+                start = Instant::now();
+                reply = ask(2, &format!("n{n}.mine.test."));
+            }
             failed += usize::from(reply.is_none_or(|reply| reply.answers.is_empty()));
             longest = longest.max(start.elapsed());
         }
@@ -200,6 +211,7 @@ fn x5_slow_lookups_of_several_clients_do_not_keep_old_caches() {
     let (now, most) = lab.server.memory();
     let line = format!(
         "{} names, {} upstream queries, now {} MiB, most {} MiB; {failed} of 60 failed, \
+         {refused} times refused, \
          the longest took {longest:?}",
         next.load(Relaxed),
         lab.net.total(),
@@ -208,8 +220,7 @@ fn x5_slow_lookups_of_several_clients_do_not_keep_old_caches() {
     );
     eprintln!("{line}");
     assert!(most / MIB < LIMIT, "{line}");
-    // It is refused at the moments when all 256 lookups are in use.
-    assert!(failed <= 6, "{line}");
+    assert!(failed == 0, "{line}");
 }
 
 /// A lookup can take many replies.
