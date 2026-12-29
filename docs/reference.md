@@ -122,6 +122,23 @@ Most devices do not validate and trust the resolver, so they accept all of these
 
 DS and DNSKEY queries for names in a local zone get the public answer, except in lockdown. A DS query for the zone's own name always does, because that record belongs to the zone above.
 
+### Names that are never looked up
+
+Public DNS knows nothing about these names. A question would only tell strangers what is in use at home, so Binnacle answers it itself, also without a seed file:
+
+| Name, and everything under it | Answer |
+| --- | --- |
+| `localhost` | `127.0.0.1` and `::1` |
+| `home.arpa`, `internal`, `local`, `onion` | No such name |
+| Reverse lookups for private addresses: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7` | No such name |
+| Reverse lookups for loopback, link-local and other special addresses: `0.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `255.255.255.255`, `::`, `::1`, `fe80::/10` | `localhost` for `127.0.0.1` and `::1`, otherwise no such name |
+
+- **Your own names win.** A zone or record in the seed file is used first, for example `nas.home.arpa`. What is not in the file does not exist.
+- **Blocklists are not asked** about these names.
+- **One question still goes out:** DS for exactly one of these zones, such as `home.arpa` itself. A client that validates needs the answer of the zone above, and it contains no name from your home.
+- `lan`, `home`, `corp` and other domains that are common at home, but not in this list, are looked up publicly. To stop that, make them a zone with `lockdown: true` in the seed file.
+- If a public name is an alias for one of these names, the resolver still looks for the target publicly. Whoever wrote the alias knows that name already.
+
 ## Limits
 
 They are constants in the code. None of these can be configured yet. "One client" means one IPv4 address, or one IPv6 `/64` network.

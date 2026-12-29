@@ -189,18 +189,18 @@ fn an_alias_can_lead_to_a_public_name_but_is_never_validated() {
 fn names_that_exist_only_at_home_are_not_looked_up() {
     for (more, asked) in [("", false), ("whole_names: false, ", true)] {
         let files = Files::new();
-        let record = "{name: nas.home.arpa, type: A, value: 10.0.0.1}";
-        let zone = format!("{{name: home.arpa, {more}records: [{record}]}}");
+        let record = "{name: nas.lan, type: A, value: 10.0.0.1}";
+        let zone = format!("{{name: lan, {more}records: [{record}]}}");
         let path = files.write("seed.yaml", &format!("version: 1\nzones: [{zone}]\n"));
         let Some(lab) = start(Settings::new().arg(format!("--seed={path}")).launch()) else {
             return;
         };
         let server = &lab.server;
-        check(server, "nas.home.arpa.", A, "NoError aa 10.0.0.1");
+        check(server, "nas.lan.", A, "NoError aa 10.0.0.1");
         // The same for the client, but it depends on public DNS for it.
-        check(server, "nas.home.arpa.", AAAA, "NoError aa soa=home.arpa.");
+        check(server, "nas.lan.", AAAA, "NoError aa soa=lan.");
         let seen = lab.net.log().to_string();
-        assert_eq!(seen.contains("arpa"), asked, "{more}:\n{seen}");
+        assert_eq!(seen.contains("lan"), asked, "{more}:\n{seen}");
         let rule = if asked {
             "because of"
         } else {
@@ -208,8 +208,85 @@ fn names_that_exist_only_at_home_are_not_looked_up() {
         };
         assert_eq!(logged(server, rule), 1);
         // Without lockdown, a name that is not listed is looked up all the same.
-        check(server, "x.home.arpa.", A, "NXDomain ad soa=.");
-        assert!(lab.net.log().to_string().contains("arpa"));
+        check(server, "x.lan.", A, "NXDomain ad soa=.");
+        assert!(lab.net.log().to_string().contains("lan"));
+    }
+}
+
+/// Without a seed file, and with one that has a zone in such a domain, whatever that
+/// zone says about names that are not in it.
+#[test]
+fn reserved_names_never_leave_the_server() {
+    let files = Files::new();
+    let zone = "{name: home.arpa, lockdown: false, whole_names: false, records: [\
+                {name: nas.home.arpa, type: A, value: 10.0.0.1}]}";
+    let path = files.write("seed.yaml", &format!("version: 1\nzones: [{zone}]\n"));
+    let seed = Settings::new().arg(format!("--seed={path}"));
+    for (settings, nas, other) in [
+        (
+            Settings::new(),
+            "NXDomain aa soa=home.arpa.",
+            "NXDomain aa soa=home.arpa.",
+        ),
+        (seed, "NoError aa 10.0.0.1", "NoError aa soa=home.arpa."),
+    ] {
+        let Some(lab) = start(settings.launch()) else {
+            return;
+        };
+        let server = &lab.server;
+        // The server looks up the root when it starts.
+        check(server, "www.plain.test.", A, "NoError 192.0.2.6");
+        let before = lab.net.total();
+        check(server, "nas.home.arpa.", A, nas);
+        check(server, "nas.home.arpa.", AAAA, other);
+        for (name, kind, expected) in [
+            ("x.home.arpa.", A, "NXDomain aa soa=home.arpa."),
+            ("localhost.", A, "NoError aa 127.0.0.1"),
+            ("db.localhost.", AAAA, "NoError aa ::1"),
+            ("printer.local.", A, "NXDomain aa soa=local."),
+            ("abcdef.onion.", A, "NXDomain aa soa=onion."),
+            (
+                "nas.internal.",
+                RecordType::HTTPS,
+                "NXDomain aa soa=internal.",
+            ),
+            (
+                "7.1.168.192.in-addr.arpa.",
+                RecordType::PTR,
+                "NXDomain aa soa=168.192.in-addr.arpa.",
+            ),
+            (
+                "7.0.16.172.in-addr.arpa.",
+                RecordType::PTR,
+                "NXDomain aa soa=16.172.in-addr.arpa.",
+            ),
+            (
+                "7.0.0.10.in-addr.arpa.",
+                RecordType::PTR,
+                "NXDomain aa soa=10.in-addr.arpa.",
+            ),
+            (
+                "7.0.254.169.in-addr.arpa.",
+                RecordType::PTR,
+                "NXDomain aa soa=254.169.in-addr.arpa.",
+            ),
+            (
+                "1.0.0.127.in-addr.arpa.",
+                RecordType::PTR,
+                "NoError aa localhost.",
+            ),
+            (
+                "a.0.d.f.ip6.arpa.",
+                RecordType::PTR,
+                "NXDomain aa soa=d.f.ip6.arpa.",
+            ),
+        ] {
+            check(server, name, kind, expected);
+        }
+        assert_eq!(lab.net.total(), before, "{}", lab.net.log());
+        // The count would have noticed: this domain is not reserved.
+        check(server, "nas.lan.", A, "NXDomain ad soa=.");
+        assert!(lab.net.total() > before);
     }
 }
 

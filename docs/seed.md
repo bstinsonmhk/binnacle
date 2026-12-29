@@ -63,7 +63,7 @@ Only `version` is required. Every entry of a list can have a `note` of up to 1,0
 | Key of a zone | Meaning |
 | --- | --- |
 | `name` | The zone. At least two parts, unless it [exists only at home](#zones-that-exist-only-at-home), such as `lan`. |
-| `lockdown` | `true`: names that are not listed do not exist. Default: `false` |
+| `lockdown` | `true`: names that are not listed do not exist. Default: `false`. Has no effect in domains that are [never looked up](reference.md#names-that-are-never-looked-up), such as `home.arpa`: there it is always on. |
 | `whole_names` | `true`: a listed name is local for every type. `false`: only for the types in the file. Default: `true` for zones that [exist only at home](#zones-that-exist-only-at-home), otherwise `false`. Lockdown includes `true`. |
 | `ttl` | Seconds, for records without their own and for "does not exist". Default: 60 |
 | `records` | The records |
@@ -99,6 +99,8 @@ A name that is in no zone is looked up publicly, as always. For a name in a zone
 | Name is in the file, but not with this type | **looked up publicly** | no such record | no such record |
 | Name is not in the file | looked up publicly | looked up publicly | no such name |
 
+**Zones in `home.arpa`, `internal`, `local` and `localhost` always behave as in the last column,** whatever the file says, because names there are [never looked up](reference.md#names-that-are-never-looked-up).
+
 If public DNS says that a name does not exist, but it is in the file with another type, the answer is "no such record".
 
 **In a zone that also exists publicly, IPv6 can bypass a local address.** Example: `cloud.example.com` has a public A and a public AAAA record. The file has only an A record for it, with an address in your network. A device then gets your A record and the public AAAA record. If it prefers IPv6, it does not use your local address. A local AAAA record avoids that.
@@ -128,16 +130,17 @@ In these domains, and everything under them, nobody has a public name. So `whole
 | `local` | Belongs to multicast DNS (RFC 6762). Most devices ask for such names by multicast and never ask Binnacle. If one does, it gets what is in the file. Better use another domain. |
 | `test` | Reserved for tests (RFC 6761) |
 
-Example: the zone `home.arpa` has only an A record for `nas.home.arpa`, and a device asks for AAAA. Binnacle answers "no such record" itself. With `whole_names: false` it would ask public name servers first. They would learn the name, and without the internet the lookup would take seconds and fail.
+Example: the zone `lan` has only an A record for `nas.lan`, and a device asks for AAAA. Binnacle answers "no such record" itself. With `whole_names: false` it would ask public name servers first. They would learn the name, and without the internet the lookup would take seconds and fail.
 
-- **Only names in the file are covered.** Others, such as a mistyped `nsa.home.arpa`, are still looked up publicly. `lockdown: true` stops that too, and is the best choice for these zones.
+- **In `home.arpa`, `internal` and `local`, nothing is ever looked up publicly,** so neither `whole_names` nor `lockdown` changes anything there. In the other domains, names that are not in the file, such as a mistyped `nsa.lan`, still are. `lockdown: true` stops that, and is the best choice for these zones.
 - **`whole_names: false` in the file is respected.** `--check-seed` and the log warn about it.
 - The reverse zones of private networks also exist only at home. They are always in lockdown, see [Reverse lookups](#reverse-lookups). A reverse zone of a public network that you list under `zones` is treated like any public zone.
 - A domain of your own that you never registered, such as `myhouse.example`, is not recognised. Set `whole_names` or `lockdown` yourself.
 - `--check-seed` and the log say for each zone which rule applies, and why:
 
   ```text
-  home.arpa: listed names are local for every type, the default for zones that exist only at home
+  home.arpa: names that are not listed do not exist, because nothing in this domain is ever looked up publicly
+  lan: listed names are local for every type, the default for zones that exist only at home
   example.com: only the listed types of a name are local, the default for zones that can also exist publicly
   ```
 
@@ -149,7 +152,7 @@ Example: the zone `home.arpa` has only an A record for `nas.home.arpa`, and a de
 
 ### Reverse lookups
 
-As soon as there is a seed file, Binnacle answers reverse lookups for `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` and `fc00::/7` itself, and for the networks under `reverse`. An address in them that is not in the file has no name. Such questions are never sent out.
+Binnacle answers reverse lookups for private networks itself: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`, and those under `reverse`. An address in them that is not in the file has no name. Such questions are never sent out. (Nor are those for [some other networks](reference.md#names-that-are-never-looked-up). To get names for one of them, such as `100.64.0.0/10`, which Tailscale uses, add it to `reverse`.)
 
 - Every A and AAAA record in these networks gives its address a name. If several names have the same address, a lookup returns all of them. Leave one out with `ptr: false`. More than 100 names for one address are an error, unless you write a PTR record for it by hand.
 - To write a name by hand, add a PTR record. It replaces the generated ones for that address:

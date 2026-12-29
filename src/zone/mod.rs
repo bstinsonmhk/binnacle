@@ -10,13 +10,19 @@
 //!   publicly, or do not exist if the zone has whole names.
 //! - A name that is not in the file is looked up publicly, or does not exist if the
 //!   zone is in lockdown.
+//! - Names that public DNS knows nothing about, such as those in `home.arpa`, are never
+//!   looked up. Their zones exist without a seed file and are always in lockdown.
 //! - DS and DNSKEY are part of the chain of trust and are passed on, except in a zone
 //!   in lockdown. DS for the zone's own name always is: the parent holds it.
 //! - Nothing is signed, and no answer claims to be validated.
 
+mod reserved;
 pub mod reverse;
 
-use std::{collections::HashMap, net::IpAddr};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
 
 use hickory_proto::{
     op::ResponseCode,
@@ -26,6 +32,7 @@ use hickory_proto::{
     },
 };
 
+pub use self::reserved::is_reserved;
 use crate::{
     block::WireName,
     dns::{DnssecStatus, Question, Reply},
@@ -165,14 +172,20 @@ impl Zones {
         Self::build(seed.zones(), seed.reverse(), seed.serial())
     }
 
+    /// The zones that exist without a seed: only names that are never looked up.
+    pub fn without_seed() -> Self {
+        Self::build(&[], &[], 0)
+    }
+
     pub(crate) fn build(zones: &[seed::Zone], reverse: &[seed::Reverse], serial: u32) -> Self {
-        let mut all = Self::default();
+        let mut all = Self::reserved(serial);
+        // Each replaces a reserved one of the same name.
         for zone in zones {
             all.zones.insert(
                 key(&zone.name),
                 Zone::new(
                     &zone.name,
-                    zone.lockdown,
+                    zone.lockdown || is_reserved(&zone.name),
                     zone.whole_names,
                     zone.ttl,
                     serial,
@@ -186,6 +199,8 @@ impl Zones {
                 .entry(key(&name))
                 .or_insert_with(|| Zone::new(&name, true, true, seed::DEFAULT_TTL, serial));
         }
+
+        all.connect();
 
         // Addresses, and the names and TTLs that lead to them.
         let mut generated: HashMap<IpAddr, Vec<(&Name, u32)>> = HashMap::new();
@@ -224,6 +239,50 @@ impl Zones {
             }
         }
         all
+    }
+
+    fn reserved(serial: u32) -> Self {
+        let mut all = Self::default();
+        for name in reserved::zones() {
+            let zone = Zone::new(&name, true, true, seed::DEFAULT_TTL, serial);
+            all.zones.insert(key(&name), zone);
+        }
+        let (v4, v6) = (Ipv4Addr::LOCALHOST, Ipv6Addr::LOCALHOST);
+        let names = [reserved::LOCALHOST, "*.localhost."].map(Name::from_ascii);
+        let [Ok(localhost), Ok(below)] = names else {
+            return all;
+        };
+        for name in [&localhost, &below] {
+            all.insert(name, seed::DEFAULT_TTL, RData::A(v4.into()));
+            all.insert(name, seed::DEFAULT_TTL, RData::AAAA(v6.into()));
+        }
+        for address in [v4.into(), v6.into()] {
+            let name = reverse::address_name(address);
+            let data = RData::PTR(PTR(localhost.clone()));
+            all.insert(&name, seed::DEFAULT_TTL, data);
+        }
+        all
+    }
+
+    /// Adds the names between each zone and the one above it. They exist, because they
+    /// have something below them.
+    fn connect(&mut self) {
+        let names: Vec<_> = self
+            .zones
+            .values()
+            .map(|zone| zone.soa.name.clone())
+            .collect();
+        for name in names {
+            let wire = WireName::from(&LowerName::new(&name));
+            let Some(depth) = self.depth(&wire, 1) else {
+                continue;
+            };
+            if let Some(above) = self.zones.get_mut(wire.parent(depth)) {
+                for skip in 1..depth {
+                    above.names.entry(wire.parent(skip).into()).or_default();
+                }
+            }
+        }
     }
 
     /// Adds a record to the zone it belongs to, and the names between the two.

@@ -360,6 +360,112 @@ fn a_handwritten_ptr_record_wins_over_a_generated_one() {
     }
 }
 
+/// Answers with this seed, or without one.
+fn answers(seed: Option<&str>, questions: &[(&str, RecordType, &str)]) {
+    let zones = seed.map_or_else(Zones::without_seed, |text| {
+        Zones::new(&Seed::parse(text.as_bytes(), Path::new("x")).unwrap())
+    });
+    for (name, record_type, expected) in questions {
+        let found = summary(zones.answer(&Question {
+            name: name.parse().unwrap(),
+            record_type: *record_type,
+            class: DNSClass::IN,
+        }));
+        assert_eq!(found, *expected, "{name} {record_type}");
+    }
+}
+
+#[test]
+fn reserved_names_are_answered_without_a_seed() {
+    let none = |zone: &str| format!("Non-Existent Domain SOA {zone} 60");
+    answers(
+        None,
+        &[
+            ("localhost.", T::A, "No Error localhost. 60 127.0.0.1"),
+            ("localhost.", T::AAAA, "No Error localhost. 60 ::1"),
+            (
+                "a.b.LocalHost.",
+                T::A,
+                "No Error a.b.localhost. 60 127.0.0.1",
+            ),
+            ("localhost.", T::MX, "No Error SOA localhost. 60"),
+            (
+                "1.0.0.127.in-addr.arpa.",
+                T::PTR,
+                "No Error 1.0.0.127.in-addr.arpa. 60 localhost.",
+            ),
+            ("nas.home.arpa.", T::A, &none("home.arpa.")),
+            ("home.arpa.", T::A, "No Error SOA home.arpa. 60"),
+            ("x.internal.", T::AAAA, &none("internal.")),
+            ("printer.local.", T::A, &none("local.")),
+            ("abc.onion.", T::A, &none("onion.")),
+            (
+                "2.1.168.192.in-addr.arpa.",
+                T::PTR,
+                &none("168.192.in-addr.arpa."),
+            ),
+            (
+                "1.0.64.100.in-addr.arpa.",
+                T::PTR,
+                &none("64.100.in-addr.arpa."),
+            ),
+            // The zone above can say that it is not signed.
+            ("home.arpa.", T::DS, "pass"),
+            ("x.home.arpa.", T::DS, &none("home.arpa.")),
+            ("nas.lan.", T::A, "pass"),
+            ("www.example.com.", T::A, "pass"),
+            ("arpa.", T::A, "pass"),
+        ],
+    );
+}
+
+/// Such a zone is in lockdown whatever it says, but what it lists counts.
+#[test]
+fn a_zone_in_the_seed_wins_over_a_reserved_one() {
+    let seed = "version: 1\nzones:\n\
+                - {name: home.arpa, whole_names: false, ttl: 9, records: [\
+                  {name: nas.home.arpa, type: A, value: 10.0.0.1}]}\n\
+                - {name: a.b.internal, records: [\
+                  {name: x.a.b.internal, type: A, value: 10.0.0.2}]}\n\
+                - {name: my.localhost, records: [\
+                  {name: my.localhost, type: A, value: 10.0.0.3}]}\n\
+                - {name: example.com, records: [\
+                  {name: www.example.com, type: CNAME, value: x.local}]}\n";
+    answers(
+        Some(seed),
+        &[
+            ("nas.home.arpa.", T::A, "No Error nas.home.arpa. 9 10.0.0.1"),
+            ("nas.home.arpa.", T::AAAA, "No Error SOA home.arpa. 9"),
+            ("x.home.arpa.", T::A, "Non-Existent Domain SOA home.arpa. 9"),
+            (
+                "x.a.b.internal.",
+                T::A,
+                "No Error x.a.b.internal. 60 10.0.0.2",
+            ),
+            (
+                "y.a.b.internal.",
+                T::A,
+                "Non-Existent Domain SOA a.b.internal. 60",
+            ),
+            // It exists, because something below it does (RFC 8020).
+            ("b.internal.", T::A, "No Error SOA internal. 60"),
+            ("c.internal.", T::A, "Non-Existent Domain SOA internal. 60"),
+            ("my.localhost.", T::A, "No Error my.localhost. 60 10.0.0.3"),
+            ("my.localhost.", T::AAAA, "No Error SOA my.localhost. 60"),
+            (
+                "your.localhost.",
+                T::AAAA,
+                "No Error your.localhost. 60 ::1",
+            ),
+            (
+                "www.example.com.",
+                T::A,
+                "Non-Existent Domain www.example.com. 60 x.local. SOA local. 60",
+            ),
+        ],
+    );
+}
+
 #[test]
 fn an_empty_configuration_passes_everything() {
     let question = |name: &str| Question {

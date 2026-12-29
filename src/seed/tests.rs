@@ -538,8 +538,9 @@ fn warnings_name_what_is_probably_not_wanted() {
     assert!(warnings("example.com").contains("for type A"));
     assert!(warnings("example.com, whole_names: true").contains("_acme-challenge"));
     assert_eq!(warnings("example.com, lockdown: true"), "");
-    assert!(warnings("home.arpa, whole_names: false").contains("fails without the"));
-    assert_eq!(warnings("home.arpa"), "");
+    assert!(warnings("lan, whole_names: false").contains("fails without the"));
+    assert_eq!(warnings("lan"), "");
+    assert_eq!(warnings("home.arpa, whole_names: false"), "");
 }
 
 #[test]
@@ -555,6 +556,7 @@ fn whole_names_are_the_default_only_where_nothing_is_public() {
             seed.rules().join("\n"),
         )
     };
+    let seed_name = |name: &str| Name::from_ascii(format!("{name}.")).unwrap();
     let documentation = include_str!("../../docs/seed.md");
     let (_, list) = documentation
         .split_once("### Zones that exist only at home")
@@ -565,13 +567,21 @@ fn whole_names_are_the_default_only_where_nothing_is_public() {
         for name in [name.to_owned(), format!("A.b.{name}"), name.to_uppercase()] {
             let (whole, written, rule) = zone(&name);
             assert!(whole && !written, "{name}");
+            // Then neither matters.
+            let reserved = is_reserved(&seed_name(&name));
+            let never = "nothing in this domain is ever looked up";
+            let expected = "the default for zones that exist only at home";
             assert!(
-                rule.contains("the default for zones that exist only at home"),
+                rule.contains(if reserved { never } else { expected }),
                 "{rule}"
             );
             let (whole, written, rule) = zone(&format!("{name}, whole_names: false"));
             assert!(!whole && written, "{name}");
-            assert!(rule.contains("because of \"whole_names: false\""), "{rule}");
+            let expected = "because of \"whole_names: false\"";
+            assert!(
+                rule.contains(if reserved { never } else { expected }),
+                "{rule}"
+            );
         }
         assert!(list.contains(&format!("| `{name}` |")), "{name}");
         assert!(name.contains('.') || refused.contains(name), "{name}");

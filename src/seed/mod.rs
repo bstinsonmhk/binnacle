@@ -32,6 +32,7 @@ use ring::digest::{SHA256, digest};
 use crate::{
     block::{AllowRule, Source},
     pipeline::BlockedForm,
+    zone::is_reserved,
 };
 
 /// The version of the format that this program reads.
@@ -76,6 +77,13 @@ pub struct Zone {
     pub note: Option<String>,
     /// Its records.
     pub entries: Vec<Entry>,
+}
+
+impl Zone {
+    /// Whether nothing in the zone is ever looked up publicly.
+    fn is_closed(&self) -> bool {
+        self.lockdown || is_reserved(&self.name)
+    }
 }
 
 /// All values of one name and type.
@@ -313,7 +321,7 @@ impl Seed {
     /// What is allowed, but often not what somebody wants.
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
-        for zone in self.zones.iter().filter(|zone| !zone.lockdown) {
+        for zone in self.zones.iter().filter(|zone| !zone.is_closed()) {
             if is_home_only(&zone.name) {
                 if !zone.whole_names {
                     warnings.push(format!(
@@ -345,28 +353,33 @@ impl Seed {
     pub fn rules(&self) -> Vec<String> {
         const MOST: usize = 10;
         type Applies = fn(&Zone) -> bool;
-        let rules: [(&str, Applies); 5] = [
+        let rules: [(&str, Applies); 6] = [
             (
                 "in lockdown, so names that are not listed do not exist",
                 |zone| zone.lockdown,
             ),
             (
+                "names that are not listed do not exist, because nothing in this domain is ever \
+                 looked up publicly",
+                |zone| !zone.lockdown && is_reserved(&zone.name),
+            ),
+            (
                 "listed names are local for every type, the default for zones that exist only \
                  at home",
-                |zone| !zone.lockdown && zone.whole_names && is_home_only(&zone.name),
+                |zone| !zone.is_closed() && zone.whole_names && is_home_only(&zone.name),
             ),
             (
                 "listed names are local for every type, because of \"whole_names: true\"",
-                |zone| !zone.lockdown && zone.whole_names && !is_home_only(&zone.name),
+                |zone| !zone.is_closed() && zone.whole_names && !is_home_only(&zone.name),
             ),
             (
                 "only the listed types of a name are local, the default for zones that can \
                  also exist publicly",
-                |zone| !zone.whole_names && !is_home_only(&zone.name),
+                |zone| !zone.is_closed() && !zone.whole_names && !is_home_only(&zone.name),
             ),
             (
                 "only the listed types of a name are local, because of \"whole_names: false\"",
-                |zone| !zone.whole_names && is_home_only(&zone.name),
+                |zone| !zone.is_closed() && !zone.whole_names && is_home_only(&zone.name),
             ),
         ];
         let line = |(rule, applies): (&str, Applies)| {

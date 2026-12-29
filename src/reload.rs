@@ -297,7 +297,7 @@ impl Reloader {
 }
 
 fn stages(seed: Option<&Seed>, effective: &Effective, lists: &Arc<Blocklists>) -> Stages {
-    let zones = seed.map(Zones::new).unwrap_or_default();
+    let zones = seed.map_or_else(Zones::without_seed, Zones::new);
     let rules = effective.allow.iter().cloned().collect();
     Stages {
         local_zone: Box::new(LocalZone::new(Arc::new(zones))),
