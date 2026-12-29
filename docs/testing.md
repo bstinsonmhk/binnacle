@@ -46,6 +46,24 @@ A run ends in one of these ways:
 
 Each run also compares two Unbounds with each other. If they are too slow to agree, the run is INCONCLUSIVE, although Binnacle was not involved. **A release may go on after that, with a warning,** but only if all three comparisons of Binnacle succeeded, and the comparison was shown to notice a resolver that does not validate. The job "Good enough for a release" decides this. A wrong answer from Binnacle stops the release, even if a second run was green. The runs on the merge commit and on the last commit of the pull request both count.
 
+### When a row looks strange
+
+WRONG means that the two answers differ, not who is at fault. Names on the internet break, and Unbound can fail too. There is no verdict for "Unbound was wrong", because such an excuse could hide a mistake of ours. So somebody has to look. The job's log shows for each row that did not pass:
+
+- **every attempt**, with the time, the response code and the AD flag of both sides
+- **`witness`**, what dns.google says. It only helps to judge and never changes a verdict
+- below that, for WRONG rows, **what was asked and answered** between Binnacle and the name servers, and Binnacle's log
+- **questions without a reply**, which show an unreliable name server
+
+| What you see | What it probably is |
+| --- | --- |
+| Unbound timed out first and then says SERVFAIL within a millisecond, which is its remembered failure. Binnacle gives the same answer in every attempt, and the witness agrees with it, also on AD | Unbound failed. Run it again. |
+| Both sides have good answers with different records | The zone changed, or answers differ by place. Compare with the witness. |
+| Binnacle says SERVFAIL, times out or lacks AD, and Unbound and the witness agree with each other | Our mistake, until shown otherwise |
+| Binnacle answers a name that is broken on purpose | Our mistake, always. Do not run it again to get rid of it. |
+
+If you run it again, write down why, with a link to the first run. If the same row does it twice, open an issue. An example of the first case is P31 in [run 52342686716](https://github.com/bstinsonmhk/binnacle/actions/runs/52342686716).
+
 You can compare any two resolvers at home. It needs Python with `dnspython` and `PyYAML`:
 
 ```sh
