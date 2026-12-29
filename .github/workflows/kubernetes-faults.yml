@@ -1,0 +1,58 @@
+# Whether the test on Kubernetes notices the faults it is there for. Not part of
+# "CI result", so it cannot block a merge.
+name: Kubernetes faults
+
+on:
+  push:
+    branches: ["claude/**", "agent/**"]
+    paths: [charts/**, ci/k8s/**, .github/workflows/kubernetes-faults.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOCKER_BUILD_SUMMARY: "false"
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
+
+jobs:
+  fault:
+    name: ${{ matrix.fault }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # The names in ci/k8s/fault.sh.
+        fault: [no-nodes, cluster-policy, sub-path, no-surge, pod-name, killed, no-policy, api-token]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the tools
+        run: |
+          ci/install-tool.sh helm
+          ci/install-tool.sh kubectl
+          command -v dig || { sudo apt-get update -qq; sudo apt-get install -y -qq bind9-dnsutils; }
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # ci.yml fills the cache.
+      - name: Build for amd64 and load it
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/amd64
+          load: true
+          tags: binnacle-dns:ci
+          build-args: REVISION=${{ github.sha }}
+          cache-from: type=gha
+      # k3s cannot load these from inside a container.
+      - name: Load kernel modules
+        run: sudo modprobe --all br_netfilter overlay vxlan ip_set xt_set
+      - name: Put the fault in and test
+        env:
+          FAULT: ${{ matrix.fault }}
+        run: ci/k8s/fault.sh "$RUNNER_TEMP/cluster" binnacle-dns:ci "$FAULT"
