@@ -4,7 +4,7 @@ name: Test quality
 
 on:
   push:
-    branches: [claude/eloquent-goodall-l1un1i, "claude/m[0-9]*"]
+    branches: ["claude/**"]
     paths: [src/**, tests/**, Cargo.lock, ci/coverage.py, ci/mutants.sh, ci/install-tool.sh, .github/workflows/quality.yml]
   pull_request:
     paths: [src/**, tests/**, Cargo.lock, ci/coverage.py, ci/mutants.sh, ci/install-tool.sh, .github/workflows/quality.yml]
@@ -12,7 +12,7 @@ on:
 permissions:
   contents: read
 
-# Each push to the development branch is looked at for what it changed, so a newer one
+# Each push to a milestone branch is looked at for what it changed, so a newer one
 # does not replace it.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
@@ -32,7 +32,7 @@ jobs:
     if: >-
       github.event_name == 'push'
       || github.event.pull_request.head.repo.full_name != github.repository
-      || github.head_ref != 'claude/eloquent-goodall-l1un1i'
+      || !startsWith(github.head_ref, 'claude/')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -56,7 +56,7 @@ jobs:
     if: >-
       github.event_name == 'push'
       || github.event.pull_request.head.repo.full_name != github.repository
-      || github.head_ref != 'claude/eloquent-goodall-l1un1i'
+      || !startsWith(github.head_ref, 'claude/')
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     strategy:

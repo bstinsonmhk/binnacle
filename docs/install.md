@@ -128,7 +128,7 @@ Choose one. If you change the chart's own ConfigMap by hand, the next `helm upgr
 
 **A change takes one to two minutes.** The kubelet brings it to each node, and in our tests that took 59 to 83 seconds. Pods are not restarted.
 
-**With Kustomize, turn off the name suffix.** `configMapGenerator` adds a hash to the name, so every change makes a new ConfigMap, and the pods restart in place of reloading *(not tried)*:
+**With Kustomize, turn off the name suffix.** `configMapGenerator` adds a hash to the name, so every change makes a new ConfigMap, and the pods restart in place of reloading *(not tried)*. A restart also gives up an old blocklist before its replacement has arrived:
 
 ```yaml
 configMapGenerator:
@@ -140,7 +140,13 @@ generatorOptions:
 
 **Which version does each pod have?** The metric `binnacle_seed_info` has the hash of the file in use, and `binnacle_seed_last_load_success` is 0 if the newest file was refused. All pods should have the same hash two minutes after a change.
 
-**A broken file** changes nothing: pods go on with the last good one, and the log says what is wrong and in which line. Correct the file and deliver it again. To check before you commit:
+**A broken file** changes nothing: pods go on with the last good one, and the log says what is wrong and in which line. Correct the file and deliver it again. A few settings, under `resolver`, take effect only after a restart; `binnacle_seed_restart_needed` is then 1:
+
+```sh
+kubectl -n binnacle rollout restart daemonset/binnacle-dns
+```
+
+To check a file before you commit it (0 is good, 2 is not):
 
 ```sh
 binnacle-dns --check-seed seed.yaml

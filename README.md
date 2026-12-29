@@ -4,7 +4,7 @@ Binnacle (`binnacle-dns`) is a DNS server written in Rust. Today it is a caching
 
 **Why another one?** Most homelab DNS servers are built around one primary. To run two, you copy the primary's settings to a replica, with a built-in feature or a separate tool. Binnacle is meant to run as several equal instances that use one shared store of records, with no primary.
 
-**That shared part is not built yet.** Milestones 1 and 2 of 9 are done: the resolver, and blocking with the query log. An instance today knows nothing about any other instance and serves no local names.
+**That shared part is not built yet.** Milestones 1 and 2 of 10 are done: the resolver, and blocking with the query log. An instance today knows nothing about any other instance and serves no local names.
 
 ## Should you use it?
 
@@ -259,10 +259,13 @@ Milestones 1 and 2 exist. Everything below them is a plan and may change.
 | 3 | **Caching and performance:** tuned defaults and an enforced speed target | not built |
 | 4 | **Local zone and deployment:** a configuration file kept in Git ("seed file"), local names, Helm chart for k3s | not built |
 | 5 | **Encrypted transport:** DNS over HTTPS for clients, and forwarding to other resolvers over it | not built |
-| 6 | **Web interface:** query log, allowing a blocked name, local records | not built |
-| 7 | **MCP server:** lets AI agents read statistics and make limited, attributed changes | not built |
-| 8 | **Log export:** events to Graylog and other collectors | not built |
-| 9 | **Release:** install guide, published chart | not built |
+| 6 | **Runtime changes and JSON API:** allow a blocked name for a time or add a local record on every instance, and export the changes for Git | not built |
+| 7 | **Web interface:** the same in a browser, with the query log | not built |
+| 8 | **MCP server:** lets AI agents read statistics and make limited, attributed changes | not built |
+| 9 | **Log export:** events to Graylog and other collectors | not built |
+| 10 | **Release:** install guide, published chart | not built |
+
+Milestone 11 has no features and is therefore not in the table. It checks the rest before version 1.0: a long run on a real cluster, a security review by outsiders, a fixed seed file format, and upgrades from every published version.
 
 Milestone 4 is planned to be the first with local names and a k3s install.
 

@@ -20,8 +20,8 @@ spec:
   minReadySeconds: 10
   template:
     metadata:
-      # No checksum of the seed file here: that would restart the pods for every change,
-      # and they reload by themselves.
+      # Never put a checksum of the seed file here. Pods reload by themselves, and keep an
+      # old blocklist until its replacement has arrived. A restart would end that.
       {{- with .Values.podAnnotations }}
       annotations:
         {{- toYaml . | nindent 8 }}
