@@ -73,6 +73,17 @@ class Rules(unittest.TestCase):
     def test_versions_compare_as_numbers_and_fixes_need_no_milestone(self):
         self.assertTrue(plan("0.10.1", ["v0.9.0", "v0.10.0"]).release)
 
+    def test_a_milestone_that_was_left_out_is_mentioned(self):
+        fourth = [{"title": "M4 Zones", "number": 4}]
+        self.assertIn("0.3.0 is not released", plan("0.4.0", ["v0.2.0", "v0.2.1"], milestones=fourth).warnings[0])
+        for last in ("v0.3.0", "v0.3.2"):
+            self.assertEqual(plan("0.4.0", [last], milestones=fourth).warnings, [])
+
+    def test_a_fix_is_released_while_later_milestones_are_in_work(self):
+        self.assertTrue(plan("0.2.1", ["v0.1.0", "v0.2.0"], milestones=[]).release)
+        with self.assertRaisesRegex(Refused, "Highlights"):
+            plan("0.2.1", ["v0.2.0"], pull={"number": 1, "body": "Only a fix."})
+
     def test_open_issues_are_mentioned(self):
         self.assertIn("3 open", plan("0.2.0", milestones=[{**MILESTONES[0], "open_issues": 3}]).warnings[0])
 
@@ -118,7 +129,7 @@ class MergeMethods(unittest.TestCase):
             env = {
                 "GITHUB_REPOSITORY": "o/r", "GITHUB_EVENT_NAME": event, "GITHUB_SHA": self.TIP,
                 "GITHUB_REF": "refs/heads/main" if event == "push" else "refs/pull/40/merge",
-                "DEVELOPMENT_BRANCH": "development", "GITHUB_EVENT_PATH": str(paths["event"]),
+                "MILESTONE_BRANCHES": "work/m[0-9]* development", "GITHUB_EVENT_PATH": str(paths["event"]),
                 "GITHUB_OUTPUT": str(paths["output"]), "GITHUB_STEP_SUMMARY": str(paths["summary"]),
             }  # fmt: skip
             os.chdir(folder)
@@ -201,6 +212,18 @@ class MergeMethods(unittest.TestCase):
             with self.subTest(changes):
                 self.assertIn(f'Merge this with "{method}"', self.run_plan("pull_request", **changes))
                 self.assertIn(method, self.planned)
+
+    def test_every_milestone_branch_counts_as_one(self):
+        for branch in ("development", "work/m4-zones"):
+            with self.subTest(branch):
+                self.assertIn('"Create a merge commit"', self.run_plan("pull_request", branch=branch))
+                self.assertIn(f"Merge main into {branch}", self.run_plan("push", branch=branch, parents=1))
+                # Without a new version it would release nothing, which is a mistake here.
+                with self.assertRaises(SystemExit):
+                    self.run_plan("pull_request", branch=branch, version="0.1.0")
+        for branch in ("work/typo", "development2", "agent/x/1"):
+            with self.subTest(branch):
+                self.assertIn('"Squash and merge"', self.run_plan("pull_request", branch=branch, version="0.1.0"))
 
 
 class Notes(unittest.TestCase):

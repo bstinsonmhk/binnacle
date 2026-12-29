@@ -17,9 +17,10 @@ Security problems are the exception. See [SECURITY.md](SECURITY.md).
 | Branch | What it is |
 | --- | --- |
 | `main` | The default branch: accepted work. Releases are cut from it. |
-| Development branch | Where the current milestone is built. At the moment it is `claude/eloquent-goodall-l1un1i`. |
+| Milestone branches, `claude/...` | Where milestones are built. At the moment there are two: `claude/eloquent-goodall-l1un1i` for milestone 3 and `claude/m4-local-zone` for milestone 4. |
+| `fix/...` | A fix release, made from `main`. |
 
-Each milestone reaches `main` through one pull request, which the maintainer reviews and merges. Use a merge commit: the development branch continues afterwards, and issues refer to its commits. Smaller pull requests are squashed. Rebase merges are not used. The "Release plan" check on a pull request to `main` says which one it needs.
+Each milestone reaches `main` through one pull request, which the maintainer reviews and merges. Use a merge commit: issues refer to the commits of the milestone branch, and the next milestone may build on them. Smaller pull requests are squashed. Rebase merges are not used. The "Release plan" check on a pull request to `main` says which one it needs.
 
 If you contribute from a fork, open your pull request against `main`.
 

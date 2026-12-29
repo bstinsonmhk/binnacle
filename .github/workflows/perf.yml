@@ -6,7 +6,8 @@ name: Performance
 on:
   workflow_dispatch:
   # Not the milestone branches (claude/m4-...): the runs are collected to set the target,
-  # so they have to be of the same line of work, and each push takes six machines.
+  # so they have to be of the same line of work, and each push takes six machines. When
+  # milestone 3 is on main, name the branch of milestone 4 here instead.
   push:
     branches: [claude/eloquent-goodall-l1un1i]
 
