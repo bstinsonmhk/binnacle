@@ -8,7 +8,7 @@ use std::{
     fs::{self, Permissions},
     net::{IpAddr, Ipv4Addr, TcpListener},
     os::unix::fs::{MetadataExt, PermissionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     thread::sleep,
     time::{Duration, Instant},
@@ -378,7 +378,7 @@ fn q06_ipv6_clients_can_be_anonymous() {
 
 /// What to put in front of the binary so that file permissions apply to it. Root
 /// is above them, so it has to give that right up.
-fn without_privileges() -> &'static [&'static str] {
+pub fn without_privileges() -> &'static [&'static str] {
     let root = fs::metadata("/proc/self").unwrap().uid() == 0;
     if root {
         &[
@@ -391,10 +391,10 @@ fn without_privileges() -> &'static [&'static str] {
 }
 
 /// Makes a directory read-only and back, also when the test fails.
-struct ReadOnly<'a>(&'a Path);
+pub struct ReadOnly(PathBuf);
 
-impl<'a> ReadOnly<'a> {
-    fn new(directory: &'a Path) -> Self {
+impl ReadOnly {
+    pub fn new(directory: &Path) -> Self {
         Self::set(directory, 0o555, 0o444);
         // Otherwise the test would pass without testing anything.
         let words = [without_privileges(), &["touch"]].concat();
@@ -404,7 +404,7 @@ impl<'a> ReadOnly<'a> {
             .output()
             .unwrap();
         assert!(!touched.status.success(), "the directory is still writable");
-        Self(directory)
+        Self(directory.to_owned())
     }
 
     fn set(directory: &Path, directories: u32, files: u32) {
@@ -420,9 +420,9 @@ impl<'a> ReadOnly<'a> {
     }
 }
 
-impl Drop for ReadOnly<'_> {
+impl Drop for ReadOnly {
     fn drop(&mut self) {
-        Self::set(self.0, 0o755, 0o644);
+        Self::set(&self.0, 0o755, 0o644);
     }
 }
 

@@ -422,14 +422,17 @@ async fn a_version_that_was_not_saved_is_not_forgotten() {
     // The disk is full for one refresh.
     let directory = lab.state.path().join("blocklists");
     let copy = fs::read_dir(&directory).unwrap().next().unwrap().unwrap();
-    let obstacle = copy.path().with_extension("partial");
-    fs::create_dir(&obstacle).unwrap();
     let old = SystemTime::now() - Duration::from_secs(30 * 86_400);
     let file = fs::File::options().write(true).open(copy.path()).unwrap();
     file.set_modified(old).unwrap();
     lab.respond(Scripted::new("200 OK", &["ETag: \"2\""], b"new.test\n"));
+    // A file in place of the directory, because permissions do not stop root.
+    let aside = lab.state.path().join("aside");
+    fs::rename(&directory, &aside).unwrap();
+    fs::write(&directory, "").unwrap();
     run.refresh().await.unwrap();
-    fs::remove_dir(&obstacle).unwrap();
+    fs::remove_file(&directory).unwrap();
+    fs::rename(&aside, &directory).unwrap();
     // Like any server, it says "not modified" only to those who have the version.
     lab.respond(if run.known.is_some() {
         Scripted::new("304 Not Modified", &[], b"")

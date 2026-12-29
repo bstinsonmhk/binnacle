@@ -46,3 +46,4 @@ mod recursion;
 mod refresh;
 mod seed;
 mod seed_attacks;
+mod upgrade;

@@ -15,7 +15,7 @@ mod refresh;
 mod saved;
 mod store;
 #[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 
 use std::{
     collections::hash_map::RandomState,

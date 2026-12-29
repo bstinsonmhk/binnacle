@@ -8,7 +8,7 @@
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -17,6 +17,7 @@ use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
 
 use super::fetch::Validators;
+use crate::files;
 
 /// The directory within the state directory.
 const DIRECTORY: &str = "blocklists";
@@ -71,9 +72,16 @@ impl SavedCopies {
         };
         for entry in entries {
             let entry = entry?;
-            let found = entry.metadata()?;
-            if found.is_file() {
-                restrict(&entry.path(), &found, FILE_MODE)?;
+            let done = entry.metadata().and_then(|found| {
+                if found.is_file() {
+                    restrict(&entry.path(), &found, FILE_MODE)?;
+                }
+                Ok(())
+            });
+            match done {
+                // Another process that is about to stop has just finished writing it.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                other => other?,
             }
         }
         Ok(())
@@ -131,8 +139,7 @@ impl SavedCopies {
         }))
     }
 
-    /// Replaces the copy of a list. After a crash there is either the old copy or
-    /// the new one.
+    /// Replaces the copy of a list as a whole, see [`files::replace`].
     pub fn save(&self, url: &str, body: &[u8], validators: &Validators) -> io::Result<()> {
         // The mode is for a new directory. The state directory above it is for the
         // operator to protect.
@@ -154,26 +161,10 @@ impl SavedCopies {
             "last_modified": validators.last_modified,
             "sha256": hex(digest(&SHA256, body).as_ref()),
         });
-        let path = self.path(url);
-        let partial = path.with_extension("partial");
-        // Left behind by a crash, perhaps with other permissions.
-        let _ = fs::remove_file(&partial);
-        let new = File::options()
-            .write(true)
-            .create_new(true)
-            .mode(FILE_MODE)
-            .open(&partial);
-        let written = new.and_then(|mut file| {
+        files::replace(&self.path(url), FILE_MODE, |file| {
             writeln!(file, "{header}")?;
-            file.write_all(body)?;
-            file.sync_all()
-        });
-        if let Err(error) = written.and_then(|()| fs::rename(&partial, &path)) {
-            // The disk may be full, and this is what fills it.
-            let _ = fs::remove_file(&partial);
-            return Err(error);
-        }
-        File::open(&self.directory)?.sync_all()
+            file.write_all(body)
+        })
     }
 
     /// Notes that the server confirmed the copy just now.
@@ -205,7 +196,10 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        sync::atomic::{AtomicBool, Ordering::Relaxed},
+        time::Duration,
+    };
 
     use super::*;
     use crate::block::testing::Directory;
@@ -259,13 +253,30 @@ mod tests {
         copies.make_private().unwrap();
         assert_eq!((mode(&copies.directory), mode(&file)), (0o700, 0o600));
         assert_eq!(mode(&elsewhere), 0o644);
+    }
 
-        // What a crash left behind does not pass its mode on.
-        let partial = file.with_extension("partial");
-        fs::write(&partial, b"").unwrap();
-        open(&partial, 0o666);
-        copies.save(URL, b"y", &validators()).unwrap();
-        assert_eq!(mode(&file), 0o600);
+    /// The new process does this at its start, while the old one may be saving: a file
+    /// can be there when the directory is listed and renamed when it is looked at.
+    #[test]
+    fn making_copies_private_survives_another_process_that_saves() {
+        let state = Directory::new();
+        let copies = SavedCopies::new(state.path());
+        copies.save(URL, b"0", &validators()).unwrap();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..500 {
+                    copies.save(URL, b"x", &validators()).unwrap();
+                }
+                done.store(true, Relaxed);
+            });
+            let mut result = Ok(());
+            while !done.load(Relaxed) && result.is_ok() {
+                result = copies.make_private();
+            }
+            result.unwrap();
+        });
+        assert!(copies.load(URL, 100).unwrap().is_some());
     }
 
     #[test]
