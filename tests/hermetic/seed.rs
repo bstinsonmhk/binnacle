@@ -43,6 +43,9 @@ zones:
     whole_names: true
     records:
       - {name: www.remote.lab, type: AAAA, value: "fd00::9"}
+  - name: 1.168.192.in-addr.arpa
+    records:
+      - {name: 8.1.168.192.in-addr.arpa, type: PTR, value: by-hand.home.arpa}
 "#;
 
 /// Everything of an answer that a client can see, in one line.
@@ -142,6 +145,10 @@ fn local_names_are_answered_and_others_are_looked_up() {
         RecordType::PTR,
         "NoError aa Nas.home.arpa.",
     );
+    // Not only.plain.lab, which has this address.
+    let by_hand = "8.1.168.192.in-addr.arpa.";
+    let expected = "NoError aa by-hand.home.arpa.";
+    check(server, by_hand, RecordType::PTR, expected);
     let unknown = "9.9.9.10.in-addr.arpa.";
     let expected = "NXDomain aa soa=10.in-addr.arpa.";
     check(server, unknown, RecordType::PTR, expected);
@@ -298,6 +305,80 @@ fn a_config_map_is_reloaded_as_a_whole() {
     assert_ne!(hash(server).unwrap(), first);
     // Only the hash in use is shown.
     assert_eq!(server.metrics().matches("binnacle_seed_info{").count(), 1);
+}
+
+/// Which version of the file an answer comes from. Each question is about one kind of
+/// entry, so together they show whether the kinds change at the same time.
+#[track_caller]
+fn version_seen(server: &Server, kind: usize) -> usize {
+    let name = ["nas.home.arpa.", "www.plain.test.", "listed.invalid."][kind];
+    let found = summary(&server.query(name, A));
+    let versions = [
+        // The zone has another address.
+        ["NoError aa 10.0.0.1", "NoError aa 10.0.0.2"],
+        // The name is on the list, and allowed in the first version only.
+        ["NoError 192.0.2.6", "NXDomain soa=www.plain.test."],
+        // The answer for blocked names is another one.
+        ["NoError 0.0.0.0", "NXDomain soa=listed.invalid."],
+    ];
+    let place = versions[kind].iter().position(|it| *it == found);
+    place.unwrap_or_else(|| panic!("{name}: {found} is in neither version"))
+}
+
+/// Zones, allows and the answer for blocked names change in one step: whoever has seen
+/// one kind from the new file never sees another from the old one.
+#[test]
+fn all_kinds_of_entries_change_together() {
+    let files = Files::new();
+    let web = ListServer::with("/ads", domains(&["plain.test", "listed.invalid"]));
+    let version = |n: usize| {
+        let policy = [
+            "allow: [{name: www.plain.test}]\nblocking: {response: null-address}\n",
+            "blocking: {response: nxdomain}\n",
+        ];
+        nas(&format!("10.0.0.{}", n + 1)) + policy[n]
+    };
+    let path = files.write("seed.yaml", &version(0));
+    let settings = Settings::new()
+        .arg(format!("--seed={path}"))
+        .list(&web.url("/ads"));
+    let Some(lab) = start(settings.launch()) else {
+        return;
+    };
+    let server = &lab.server;
+    wait_blocked(server, "listed.invalid.");
+    for kind in 0..3 {
+        assert_eq!(version_seen(server, kind), 0);
+    }
+
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let ask = || {
+            let mut seen = vec![0];
+            let mut asked = 0;
+            while !done.load(Relaxed) {
+                let version = version_seen(server, asked % 3);
+                if seen.last() != Some(&version) {
+                    seen.push(version);
+                }
+                asked += 1;
+            }
+            (asked, seen)
+        };
+        let clients: Vec<_> = (0..4).map(|_| scope.spawn(ask)).collect();
+        for (loaded, change) in [(2.0, 1), (3.0, 0), (4.0, 1), (5.0, 0)] {
+            let new = files.write("new", &version(change));
+            fs::rename(new, &path).unwrap();
+            wait_for(server, "loaded", loaded);
+        }
+        done.store(true, Relaxed);
+        for client in clients {
+            let (asked, seen) = client.join().unwrap();
+            assert!(asked > 1000, "{asked}");
+            // A mixture would go back and forth.
+            assert_eq!(seen, [0, 1, 0, 1, 0], "after {asked} questions");
+        }
+    });
 }
 
 #[test]
@@ -502,7 +583,7 @@ fn a_file_can_be_checked_without_a_server() {
     let (code, out, _) = check(Path::new(&good));
     assert_eq!(code, Some(0));
     assert!(
-        out.contains("good, hash ") && out.contains("3 zones, 6 records"),
+        out.contains("good, hash ") && out.contains("4 zones, 7 records"),
         "{out}"
     );
     let bad = files.write("bad.yaml", "version: 1\nzone: []\nallow: 5\n");

@@ -460,10 +460,13 @@ fn shown(text: &str) -> String {
 }
 
 /// Domains that exist only at home, with everything under them. Nobody has a public
-/// name there: the domain is set aside for homes and private networks (`home.arpa` by RFC 8375,
-/// `internal` by ICANN), for multicast DNS (`local`, RFC 6762) or for tests (`test`, RFC
-/// 6761), or it is so common in private networks that it will not be given away (`corp`
-/// and `home` by ICANN, the others in RFC 6762 appendix G or by habit).
+/// name there today, for one of these reasons:
+///
+/// - Reserved: `home.arpa` for homes (RFC 8375), `internal` for private use (ICANN),
+///   `local` for multicast DNS (RFC 6762) and `test` for tests (RFC 6761).
+/// - Not given away by ICANN, because so many networks use them: `corp` and `home`.
+/// - Common in private networks, but **not reserved**: `intranet`, `lan`, `localdomain`
+///   and `private`.
 ///
 /// `docs/seed.md` has the same list. A change to it changes what existing files mean.
 const HOME_ONLY: [&str; 10] = [
