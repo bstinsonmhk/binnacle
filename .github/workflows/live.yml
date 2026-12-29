@@ -14,7 +14,7 @@ on:
   schedule:
     - cron: "17 4 * * *"
   push:
-    branches: [main, claude/eloquent-goodall-l1un1i]
+    branches: [main, claude/eloquent-goodall-l1un1i, "claude/m[0-9]*"]
     paths:
       - .github/workflows/live.yml
       - ci/**

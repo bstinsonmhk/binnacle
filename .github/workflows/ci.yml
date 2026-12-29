@@ -1,11 +1,11 @@
 name: CI
 
-# Every commit is tested once. Work on the two long-lived branches is tested when it
+# Every commit is tested once. Work on the long-lived branches is tested when it
 # is pushed, everything else as a pull request, including those from forks. GitHub
 # gives forks no secrets and a token that can only read.
 on:
   push:
-    branches: [main, claude/eloquent-goodall-l1un1i]
+    branches: [main, claude/eloquent-goodall-l1un1i, "claude/m[0-9]*"]
   pull_request:
 
 permissions:
