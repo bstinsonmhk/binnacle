@@ -4,9 +4,7 @@
 //! a zone in lockdown that needs no seed file. A zone in the seed file takes its place
 //! or a part of it, and is in lockdown too.
 //!
-//! `docs/reference.md` lists them. Domains that are merely common in homes, such as
-//! `lan`, are not here, because somebody could still get them. `test` and `invalid` are
-//! reserved too (RFC 6761), but nobody uses them for devices.
+//! `docs/reference.md` lists them.
 
 use std::{collections::HashSet, sync::LazyLock};
 
@@ -14,19 +12,25 @@ use hickory_proto::rr::{LowerName, Name};
 use ipnet::{IpNet, Ipv6Net};
 
 use super::{Key, key, reverse};
-use crate::block::WireName;
+use crate::{block::WireName, seed::HOME_ONLY};
 
-/// With everything under them.
-const DOMAINS: [&str; 5] = [
-    "home.arpa.", // RFC 8375
-    "internal.",  // ICANN, for private use
-    "local.",     // RFC 6762, multicast DNS
-    LOCALHOST,    // RFC 6761
-    "onion.",     // RFC 7686, Tor
-];
-
-/// Always this machine, for whoever asks.
+/// Always this machine, for whoever asks (RFC 6761).
 pub(super) const LOCALHOST: &str = "localhost.";
+
+/// Tor. Such names must not get into DNS (RFC 7686).
+const ONION: &str = "onion.";
+
+/// The domains, with everything under them: those that exist only at home, and two in
+/// which a seed file has no use for zones.
+///
+/// Of the former, `test` is still looked up. It is for trying things out, also with name
+/// servers of one's own, and does not tell what is in use at home. The same goes for
+/// `invalid` and `example`, which RFC 6761 reserves too.
+fn domains() -> impl Iterator<Item = String> {
+    let home = HOME_ONLY.iter().filter(|name| **name != "test");
+    home.map(|name| format!("{name}."))
+        .chain([LOCALHOST, ONION].map(str::to_owned))
+}
 
 /// Networks whose reverse zones are empty in public DNS, besides the private ones (RFC
 /// 6303 and RFC 7793). Those for documentation are left out: no device has them.
@@ -52,10 +56,8 @@ static KEYS: LazyLock<HashSet<Key>> = LazyLock::new(|| zones().map(|zone| key(&z
 
 /// The zones for these names.
 pub(super) fn zones() -> impl Iterator<Item = Name> {
-    let domains = DOMAINS
-        .iter()
-        .filter_map(|name| Name::from_ascii(name).ok());
     let networks = reverse::networks(NETWORKS);
+    let domains = domains().filter_map(|name| Name::from_ascii(name).ok());
     domains.chain(networks.into_iter().flat_map(reverse::zones_of))
 }
 
@@ -76,7 +78,7 @@ mod tests {
             .split_once("### Names that are never looked up")
             .unwrap();
         let (list, _) = list.split_once("\n- ").unwrap();
-        for name in DOMAINS {
+        for name in domains() {
             assert!(
                 list.contains(&format!("`{}`", name.trim_end_matches('.'))),
                 "{name}"
@@ -103,7 +105,16 @@ mod tests {
             ("printer.local.", true),
             ("localhost.", true),
             ("x.onion.", true),
-            ("lan.", false),
+            ("printer.lan.", true),
+            ("lan.example.", false),
+            ("home.", true),
+            ("x.corp.", true),
+            ("x.intranet.", true),
+            ("x.private.", true),
+            ("x.localdomain.", true),
+            ("x.test.", false),
+            ("x.invalid.", false),
+            ("x.example.", false),
             (".", false),
             ("1.0.0.10.in-addr.arpa.", true),
             ("31.172.in-addr.arpa.", true),

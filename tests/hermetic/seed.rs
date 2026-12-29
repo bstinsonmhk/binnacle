@@ -184,23 +184,29 @@ fn an_alias_can_lead_to_a_public_name_but_is_never_validated() {
     check_blocked(server, "www.remote.lab.", A);
 }
 
-/// Nobody else has these names, so public name servers are not told about them.
+/// In `test`, which is the only such domain that can be looked up at all. Public name
+/// servers are not told about names that are listed.
 #[test]
 fn names_that_exist_only_at_home_are_not_looked_up() {
     for (more, asked) in [("", false), ("whole_names: false, ", true)] {
         let files = Files::new();
-        let record = "{name: nas.lan, type: A, value: 10.0.0.1}";
-        let zone = format!("{{name: lan, {more}records: [{record}]}}");
+        let record = "{name: nas.nowhere.test, type: A, value: 10.0.0.1}";
+        let zone = format!("{{name: nowhere.test, {more}records: [{record}]}}");
         let path = files.write("seed.yaml", &format!("version: 1\nzones: [{zone}]\n"));
         let Some(lab) = start(Settings::new().arg(format!("--seed={path}")).launch()) else {
             return;
         };
         let server = &lab.server;
-        check(server, "nas.lan.", A, "NoError aa 10.0.0.1");
+        check(server, "nas.nowhere.test.", A, "NoError aa 10.0.0.1");
         // The same for the client, but it depends on public DNS for it.
-        check(server, "nas.lan.", AAAA, "NoError aa soa=lan.");
+        check(
+            server,
+            "nas.nowhere.test.",
+            AAAA,
+            "NoError aa soa=nowhere.test.",
+        );
         let seen = lab.net.log().to_string();
-        assert_eq!(seen.contains("lan"), asked, "{more}:\n{seen}");
+        assert_eq!(seen.contains("nowhere"), asked, "{more}:\n{seen}");
         let rule = if asked {
             "because of"
         } else {
@@ -208,8 +214,8 @@ fn names_that_exist_only_at_home_are_not_looked_up() {
         };
         assert_eq!(logged(server, rule), 1);
         // Without lockdown, a name that is not listed is looked up all the same.
-        check(server, "x.lan.", A, "NXDomain ad soa=.");
-        assert!(lab.net.log().to_string().contains("lan"));
+        check(server, "x.nowhere.test.", A, "NXDomain ad soa=test.");
+        assert!(lab.net.log().to_string().contains("x.nowhere"));
     }
 }
 
@@ -245,6 +251,12 @@ fn reserved_names_never_leave_the_server() {
             ("db.localhost.", AAAA, "NoError aa ::1"),
             ("printer.local.", A, "NXDomain aa soa=local."),
             ("abcdef.onion.", A, "NXDomain aa soa=onion."),
+            ("printer.lan.", A, "NXDomain aa soa=lan."),
+            ("nas.home.", A, "NXDomain aa soa=home."),
+            ("wiki.corp.", A, "NXDomain aa soa=corp."),
+            ("wiki.intranet.", A, "NXDomain aa soa=intranet."),
+            ("db.private.", A, "NXDomain aa soa=private."),
+            ("pc.localdomain.", AAAA, "NXDomain aa soa=localdomain."),
             (
                 "nas.internal.",
                 RecordType::HTTPS,
@@ -285,7 +297,7 @@ fn reserved_names_never_leave_the_server() {
         }
         assert_eq!(lab.net.total(), before, "{}", lab.net.log());
         // The count would have noticed: this domain is not reserved.
-        check(server, "nas.lan.", A, "NXDomain ad soa=.");
+        check(server, "nas.invalid.", A, "NXDomain ad soa=.");
         assert!(lab.net.total() > before);
     }
 }

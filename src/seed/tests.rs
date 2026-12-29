@@ -538,9 +538,15 @@ fn warnings_name_what_is_probably_not_wanted() {
     assert!(warnings("example.com").contains("for type A"));
     assert!(warnings("example.com, whole_names: true").contains("_acme-challenge"));
     assert_eq!(warnings("example.com, lockdown: true"), "");
-    assert!(warnings("lan, whole_names: false").contains("fails without the"));
-    assert_eq!(warnings("lan"), "");
-    assert_eq!(warnings("home.arpa, whole_names: false"), "");
+    assert!(warnings("a.test, whole_names: false").contains("fails without the"));
+    assert_eq!(warnings("a.test"), "");
+    assert_eq!(warnings("a.localhost"), "");
+    for name in ["lan", "home.arpa"] {
+        assert_eq!(warnings(name), "");
+        assert_eq!(warnings(&format!("{name}, lockdown: true")), "");
+        let found = warnings(&format!("{name}, whole_names: false"));
+        assert!(found.contains("has no effect in"), "{found}");
+    }
 }
 
 #[test]
@@ -569,6 +575,7 @@ fn whole_names_are_the_default_only_where_nothing_is_public() {
             assert!(whole && !written, "{name}");
             // Then neither matters.
             let reserved = is_reserved(&seed_name(&name));
+            assert_eq!(reserved, !name.to_lowercase().ends_with("test"), "{name}");
             let never = "nothing in this domain is ever looked up";
             let expected = "the default for zones that exist only at home";
             assert!(
