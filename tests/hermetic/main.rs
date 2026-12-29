@@ -41,6 +41,8 @@ mod hostile_lists;
 mod limits;
 mod listener;
 mod memory;
+mod memory_attacks;
+mod memory_attacks_2;
 mod metrics;
 mod query_log;
 mod recursion;

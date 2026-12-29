@@ -11,8 +11,8 @@ use std::{
 
 use hickory_proto::{
     dnssec::{
-        Proof,
-        rdata::{DNSSECRData, RRSIG},
+        Algorithm, Proof, PublicKeyBuf,
+        rdata::{DNSKEY, DNSSECRData, RRSIG},
     },
     op::{Message, Query, ResponseCode},
     rr::{DNSClass, Name, RData, Record, RecordType, rdata},
@@ -1529,4 +1529,107 @@ async fn a_reply_that_takes_too_much_memory_is_refused() {
             assert_eq!(reply.unwrap_err(), limit);
         }
     }
+}
+
+/// A reply that is too large for the recursor for small replies sends the lookup to
+/// the other one. Whoever waits for the same reply gets there as well, and nobody
+/// takes that for a zone that does not check out.
+#[tokio::test]
+async fn a_large_reply_costs_a_second_start_and_nothing_else() {
+    let key = |n: u8| {
+        let key = PublicKeyBuf::new(vec![n; 260], Algorithm::RSASHA256);
+        let key = DNSSECRData::DNSKEY(DNSKEY::new(true, false, false, key));
+        Record::from_rdata(name("big.test."), TTL, RData::DNSSEC(key))
+    };
+    let small = Lab::new([Zone::signed("big.test.").with(a("www.big.test.", 1))]).await;
+    let cost = small.counts("www.big.test.", PATIENT).await.queries;
+    for _ in 0..10 {
+        let mut zone = Zone::signed("big.test.");
+        for n in 1..=60 {
+            zone = zone.with(key(n)).with(a(&format!("w{n}.big.test."), 1));
+        }
+        let lab = Lab::new([zone]).await;
+        let all = (1..=20).map(|n| {
+            let stats: Arc<ResolveStats> = Arc::default();
+            let question = question(&format!("w{n}.big.test."), A);
+            let lab = &lab;
+            async move {
+                let reply = lab.resolver.resolve(&question, &stats).await.unwrap();
+                assert_eq!(reply.dnssec, DnssecStatus::Secure, "{question:?}");
+                assert!(reply.answers.iter().any(|record| record.record_type() == A));
+                stats.counts().queries
+            }
+        });
+        let costs = futures_util::future::join_all(all).await;
+        assert!(
+            costs.iter().all(|sent| *sent <= 2 * cost + 6),
+            "{costs:?}, {cost}"
+        );
+        // Not a second time, as the zone is known now.
+        let later = lab.counts("w50.big.test.", PATIENT).await;
+        assert!(later.queries <= 4, "{later:?}");
+        assert_eq!(lab.verdict("w51.big.test.", A).await, "Secure NoError 1");
+    }
+}
+
+/// More name servers or addresses than the recursor for small replies takes.
+#[tokio::test]
+async fn long_lists_of_servers_and_addresses_are_complete_and_secure() {
+    let mut zone = Zone::signed("long.test.")
+        .servers(&[const { Mood::Healthy }; 20])
+        .with(a("www.long.test.", 1))
+        .with(cname("alias.long.test.", "many.long.test."));
+    for n in 1..=100 {
+        zone = zone.with(a("many.long.test.", n));
+    }
+    let lab = Lab::new([zone]).await;
+    assert_eq!(lab.verdict("www.long.test.", A).await, "Secure NoError 1");
+    for name in ["many.long.test.", "alias.long.test."] {
+        assert_eq!(lab.verdict(name, A).await, "Secure NoError 100", "{name}");
+    }
+    let servers = lab.ask("long.test.", RecordType::NS).await.unwrap();
+    assert_eq!(servers.dnssec, DnssecStatus::Secure);
+    let is_server = |record: &&Record| record.record_type() == RecordType::NS;
+    assert_eq!(servers.answers.iter().filter(is_server).count(), 20);
+}
+
+/// Records that repeat, in the referral as well as in the zone's own word.
+#[tokio::test]
+async fn repeated_name_servers_count_once() {
+    let zone = Zone::signed("twice.test.")
+        .with(a("www.twice.test.", 1))
+        .tamper(|query, _, reply| {
+            if query.query_type() == RecordType::NS {
+                let servers = reply.answers.clone();
+                let is_server = |record: &Record| record.record_type() == RecordType::NS;
+                reply.add_answers(servers.into_iter().filter(is_server));
+            }
+        });
+    let lab = Lab::new([zone]).await;
+    assert_eq!(lab.verdict("www.twice.test.", A).await, "Secure NoError 1");
+    let servers = lab.ask("twice.test.", RecordType::NS).await.unwrap();
+    assert_eq!(servers.dnssec, DnssecStatus::Secure);
+    assert_eq!(servers.answers.len(), 2, "one server and the signature");
+}
+
+/// A name server with more addresses than anybody needs is as good as none. The
+/// name itself can still be asked for.
+#[tokio::test]
+async fn a_name_server_cannot_have_any_number_of_addresses() {
+    let mut elsewhere = Zone::signed("elsewhere.test.");
+    for n in 1..=100 {
+        elsewhere = elsewhere.with(a("ns.elsewhere.test.", n));
+    }
+    let server = rdata::NS(name("ns.elsewhere.test."));
+    let server = Record::from_rdata(name("child.test."), TTL, RData::NS(server));
+    let parent = Zone::signed("test.").with(server);
+    let lab = Lab::with_zones(vec![Zone::signed("."), parent, elsewhere]).await;
+    let start = Instant::now();
+    assert!(lab.ask("www.child.test.", A).await.is_err());
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "a server was asked"
+    );
+    let verdict = lab.verdict("ns.elsewhere.test.", A).await;
+    assert_eq!(verdict, "Secure NoError 100");
 }

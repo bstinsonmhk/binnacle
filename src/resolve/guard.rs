@@ -25,7 +25,7 @@
 //! errors to text before we see them.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt,
     future::Future,
     io,
@@ -80,6 +80,14 @@ pub(super) const MAX_REPLY_RECORDS: usize = 500;
 /// several copies exist while a reply is looked at.
 pub(super) const MAX_REPLY_BYTES: usize = 256 * 1024;
 
+/// The same for a reply that goes to the recursor for small replies.
+///
+/// Hickory's caches count entries, whatever their size, and there is no way to take
+/// something out. So there are two recursors: one with room for many small replies,
+/// and one with room for a few large ones. The referral to `com`, with the addresses
+/// of 13 servers, takes about 10,000 bytes.
+pub(super) const SMALL_REPLY_BYTES: usize = 16 * 1024;
+
 /// How long one server may take to accept a connection, and again to answer.
 pub(super) const SERVER_TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -118,11 +126,34 @@ const MAX_REMEMBERED: usize = 1_024;
 /// after somebody has signed it again.
 const OUTDATED_TTL: u32 = 30;
 
+/// Name servers of one zone that the recursor for small replies takes. The root and
+/// the large top-level domains have 13. A zone with more is not cut short, but goes
+/// to the other recursor.
+pub(super) const MAX_SERVERS: usize = 13;
+
+/// Addresses of one name and type that the recursor for small replies takes. The
+/// other one takes more only for a name that a client wants to know about, not for a
+/// name server.
+pub(super) const MAX_ADDRESSES: usize = 8;
+
+/// Addresses to take from the reply to a question about name servers. Those of 13
+/// servers are 26.
+pub(super) const MAX_GLUE: usize = 64;
+
+/// How long to keep replies about keys for the recursor for large replies. It has no
+/// cache for responses, and the servers of the zones above have to be spared.
+const KEYS_FOR: Duration = Duration::from_secs(300);
+
+/// How many of them.
+const MAX_KEYS: usize = 256;
+
+/// How long to use the recursor for large replies right away where there was one.
+/// Longer than Hickory remembers that it could not validate something: it may see
+/// it that way if a reply that it waits for goes to the other recursor.
+const LARGE_FOR: Duration = Duration::from_secs(120);
+
 /// Records in a referral worth remembering.
 const MAX_REFERRAL_RECORDS: usize = 40;
-
-/// Bytes that such a referral may take. A real one takes about 10,000.
-const MAX_REFERRAL_BYTES: usize = 32 * 1024;
 
 /// What we learned about name servers, over all questions.
 #[derive(Debug, Default)]
@@ -133,8 +164,11 @@ struct Memory {
     tcp: Mutex<HashMap<IpAddr, (Instant, bool)>>,
     /// What the parent said about a zone's name servers, and when.
     referrals: Mutex<HashMap<Name, (Instant, DnsResponse)>>,
-    /// Bytes of replies that went to Hickory, by estimate, since this was last reset.
-    passed_on: AtomicU64,
+    /// Replies about keys. See [`KEYS_FOR`].
+    keys: Mutex<HashMap<(Name, RecordType), (Instant, DnsResponse)>>,
+    /// Names with a reply that takes more than [`SMALL_REPLY_BYTES`], and when that
+    /// was seen.
+    large: Mutex<HashMap<Name, Instant>>,
 }
 
 impl Memory {
@@ -178,9 +212,13 @@ impl Memory {
     fn learn(&self, zone: &Name, response: &DnsResponse) {
         let is_referral = !response.authoritative
             && count(response) <= MAX_REFERRAL_RECORDS
-            && size(response) <= MAX_REFERRAL_BYTES
+            && size(response) <= SMALL_REPLY_BYTES
             && (response.authorities.iter()).any(|record| is_ns_of(record, zone));
         if !is_referral {
+            return;
+        }
+        let mut response = response.clone();
+        if limit_servers(zone, &mut response) > MAX_SERVERS {
             return;
         }
         let mut referrals = locked(&self.referrals);
@@ -193,7 +231,65 @@ impl Memory {
                 referrals.remove(&any);
             }
         }
-        referrals.insert(zone, (Instant::now(), response.clone()));
+        referrals.insert(zone, (Instant::now(), response));
+    }
+
+    fn remember_keys(&self, question: &Query, response: &DnsResponse) {
+        if size(response) > SMALL_REPLY_BYTES {
+            return;
+        }
+        let mut keys = locked(&self.keys);
+        if keys.len() >= MAX_KEYS {
+            keys.retain(|_, (since, _)| since.elapsed() < KEYS_FOR);
+            if let Some(any) = keys.keys().next().cloned()
+                && keys.len() >= MAX_KEYS
+            {
+                keys.remove(&any);
+            }
+        }
+        let of = (question.name().to_lowercase(), question.query_type());
+        keys.insert(of, (Instant::now(), response.clone()));
+    }
+
+    fn keys(&self, question: &Query) -> Option<DnsResponse> {
+        let of = (question.name().to_lowercase(), question.query_type());
+        let (since, mut response) = locked(&self.keys).get(&of).cloned()?;
+        let ttl = (response.all_sections().map(|record| record.ttl)).min()?;
+        let age = u32::try_from(since.elapsed().as_secs()).ok()?;
+        let ttl = ttl.saturating_sub(age);
+        if ttl == 0 || since.elapsed() >= KEYS_FOR {
+            return None;
+        }
+        response.queries = vec![question.clone()];
+        limit_ttl(&mut response, ttl);
+        Some(response)
+    }
+
+    /// Notes that there is a large reply for `name`.
+    fn remember_large(&self, name: &Name) {
+        let mut large = locked(&self.large);
+        large.retain(|_, since| since.elapsed() < LARGE_FOR);
+        if large.len() < MAX_REMEMBERED {
+            large.insert(name.to_lowercase(), Instant::now());
+        }
+    }
+
+    /// Whether there was a large reply for `name` or a zone that it may be in.
+    fn expects_large(&self, name: &Name) -> bool {
+        let large = locked(&self.large);
+        let mut zone = name.to_lowercase();
+        loop {
+            if large
+                .get(&zone)
+                .is_some_and(|since| since.elapsed() < LARGE_FOR)
+            {
+                return true;
+            }
+            if zone.is_root() {
+                return false;
+            }
+            zone = zone.base_name();
+        }
     }
 
     /// Keeps a zone's own list of its name servers for no longer than its parent's.
@@ -301,6 +397,53 @@ fn is_ns_of(record: &Record, zone: &Name) -> bool {
     record.record_type() == RecordType::NS && record.name == *zone
 }
 
+fn is_address(record: &Record) -> bool {
+    record.record_type().is_ip_addr()
+}
+
+/// Leaves one record per name server of `zone` in a reply about them, and no more
+/// than [`MAX_GLUE`] addresses. Returns the number of servers.
+///
+/// Nothing else in there is of any use. The set itself is never cut short, as it may be signed, and somebody may have
+/// asked for it. Repeated records do not belong to it (RFC 2181 section 5).
+fn limit_servers(zone: &Name, response: &mut DnsResponse) -> usize {
+    let is_about_servers = |record: &Record| {
+        let kind = signature(record).map_or(record.record_type(), |sig| sig.type_covered);
+        kind == RecordType::NS
+    };
+    if !response.all_sections().any(|record| is_ns_of(record, zone)) {
+        // Nothing that Hickory would go by, such as an alias and where it leads.
+        return 0;
+    }
+    let message: &mut Message = response;
+    let mut addresses = std::mem::take(&mut message.additionals);
+    let in_answers = message.answers.iter().any(|record| is_ns_of(record, zone));
+    let mut servers = HashSet::new();
+    for (section, is_theirs) in [
+        (&mut message.answers, in_answers),
+        (&mut message.authorities, !in_answers),
+    ] {
+        section.retain(|record| {
+            if is_address(record) {
+                return false;
+            }
+            if !is_about_servers(record) {
+                return true;
+            }
+            is_theirs
+                && record.name == *zone
+                && match &record.data {
+                    RData::NS(server) => servers.insert(server.0.to_lowercase()),
+                    _ => true,
+                }
+        });
+    }
+    addresses.retain(|record| is_address(record) && servers.contains(&record.name.to_lowercase()));
+    addresses.truncate(MAX_GLUE);
+    message.additionals = addresses;
+    servers.len()
+}
+
 /// Whether questions for this type are about where zones begin.
 fn is_about_cuts(kind: RecordType) -> bool {
     matches!(kind, RecordType::NS | RecordType::DS)
@@ -335,6 +478,12 @@ pub(super) struct Usage {
     /// Whether something was refused that the second attempt accepts.
     held_back: AtomicBool,
     second_attempt: AtomicBool,
+    /// Whether to go on with the recursor for large replies.
+    is_large: AtomicBool,
+    /// Tells [`Usage::outgrown`] that this has changed.
+    outgrown: Notify,
+    /// The reply that was too large, for when the other recursor asks the same.
+    kept: Mutex<Option<(Query, DnsResponse)>>,
     /// The last failure code a server returned. 0 (NOERROR) means none.
     failure_code: AtomicU16,
     /// Names that a server answered with a CNAME.
@@ -357,6 +506,8 @@ struct Foresight {
     questions: VecDeque<Query>,
     /// The name that was asked for, and those that it is an alias of.
     names: Vec<Name>,
+    /// The type that they are asked for.
+    kind: Option<RecordType>,
     /// The zones on the way to one of them that were met so far.
     zones: Vec<Name>,
     /// Zones without a DS record. Below them, nothing is validated.
@@ -435,6 +586,27 @@ impl Usage {
         tries
     }
 
+    /// Whether to use the recursor for large replies.
+    pub(super) fn is_large(&self) -> bool {
+        self.is_large.load(Relaxed)
+    }
+
+    /// Waits until the recursor for small replies will not do any more.
+    pub(super) async fn outgrown(&self) {
+        // Before looking, so as not to miss a change in between.
+        let changed = self.outgrown.notified();
+        if !self.is_large() {
+            changed.await;
+        }
+    }
+
+    /// Goes on with the recursor for large replies. There is no way back, so this
+    /// happens once at most. What was sent so far still counts.
+    fn outgrow(&self) {
+        self.is_large.store(true, Relaxed);
+        self.outgrown.notify_waiters();
+    }
+
     /// Notes that a server did not answer in time.
     fn time_out(&self) {
         self.timed_out.store(true, Relaxed);
@@ -467,15 +639,34 @@ impl Usage {
         }
     }
 
+    /// Whether this is what the client wants to know, and not just a step on the way.
+    fn is_asked(&self, question: &Query) -> bool {
+        let foresight = locked(&self.foresight);
+        foresight.kind == Some(question.query_type()) && foresight.names.contains(question.name())
+    }
+
+    /// The reply that the recursor for small replies got to the same question.
+    fn take_kept(&self, question: &Query) -> Option<DnsResponse> {
+        let (_, reply) = locked(&self.kept).take_if(|(of, _)| self.is_large() && of == question)?;
+        Some(reply)
+    }
+
+    /// The name that was asked for, and those that it is an alias of.
+    fn names(&self) -> Vec<Name> {
+        locked(&self.foresight).names.clone()
+    }
+
     /// Whether a server answered a question about `name` with a CNAME.
     pub(super) fn saw_alias(&self, name: &Name) -> bool {
         locked(&self.aliases).contains(name)
     }
 
     /// Notes which name is about to be asked for.
-    pub(super) fn head_for(&self, name: &Name) {
+    pub(super) fn head_for(&self, name: &Name, kind: RecordType) {
         locked(&self.walk).head_for(name);
-        let names = &mut locked(&self.foresight).names;
+        let mut foresight = locked(&self.foresight);
+        foresight.kind = Some(kind);
+        let names = &mut foresight.names;
         if !names.contains(name) {
             names.push(name.clone());
         }
@@ -608,6 +799,7 @@ impl Usage {
         question: &Query,
         mut response: DnsResponse,
         memory: &Memory,
+        room: usize,
     ) -> Result<DnsResponse, NetError> {
         // Another server would send the same data.
         if count(&response) > MAX_REPLY_RECORDS {
@@ -617,8 +809,26 @@ impl Usage {
         if size > MAX_REPLY_BYTES {
             return Err(self.exceed("bytes per reply").await);
         }
-        // Not less for what is removed below: that was in memory as well.
-        (memory.passed_on).fetch_add(u64::try_from(size).unwrap_or(u64::MAX), Relaxed);
+        let kind = question.query_type();
+        let is_crowded = if kind == RecordType::NS {
+            limit_servers(question.name(), &mut response) > MAX_SERVERS
+        } else {
+            let records = response.answers.iter().chain(&response.authorities);
+            kind.is_ip_addr() && records.filter(|record| is_address(record)).count() > MAX_ADDRESSES
+        };
+        if is_crowded && kind.is_ip_addr() && !self.is_asked(question) {
+            // For the lookup, this name server has no address.
+            return Err(NetError::Message("a name server has too many addresses"));
+        }
+        if size > room || (is_crowded && room < MAX_REPLY_BYTES) {
+            memory.remember_large(question.name());
+            *locked(&self.kept) = Some((question.clone(), response));
+            self.outgrow();
+            // Control has to get back to `outgrown`. See `HickoryResolver::resolve`
+            // for others who share this request.
+            tokio::task::yield_now().await;
+            return Err(NetError::Message("a reply was too large for this recursor"));
+        }
         if let Some(objection) = self.objection(question, &response) {
             if let Some(referral) = memory.referral(question) {
                 return Ok(referral);
@@ -657,6 +867,9 @@ impl Usage {
         }
         prune(question, &mut response);
         limit_outdated(&mut response);
+        if room == MAX_REPLY_BYTES && is_about_keys(kind) {
+            memory.remember_keys(question, &response);
+        }
         Ok(response)
     }
 
@@ -816,6 +1029,8 @@ fn prune(question: &Query, response: &mut DnsResponse) {
 pub(super) struct Guard<P> {
     provider: P,
     memory: Arc<Memory>,
+    /// How large a reply may be, in bytes by estimate.
+    room: usize,
 }
 
 impl<P> Guard<P> {
@@ -823,14 +1038,37 @@ impl<P> Guard<P> {
         Self {
             provider,
             memory: Arc::default(),
+            room: MAX_REPLY_BYTES,
         }
     }
 
-    /// Whether `budget` bytes of replies went to Hickory since this last said so.
-    pub(super) fn is_spent(&self, budget: u64) -> bool {
-        let passed_on = &self.memory.passed_on;
-        // The second look is for others who do the same right now.
-        passed_on.load(Relaxed) >= budget && passed_on.swap(0, Relaxed) >= budget
+    /// The same for the recursor for small replies.
+    pub(super) fn for_small_replies(self) -> Self {
+        Self {
+            room: SMALL_REPLY_BYTES,
+            ..self
+        }
+    }
+
+    /// Whether to use the recursor for large replies from the start.
+    pub(super) fn starts_large(&self, usage: &Usage, name: &Name) -> bool {
+        if self.memory.expects_large(name) {
+            usage.outgrow();
+        }
+        usage.is_large()
+    }
+
+    /// Whether a lookup that failed with the recursor for small replies may have done
+    /// so because of a large one. The next attempt uses the other recursor then.
+    pub(super) fn may_need_large(&self, usage: &Usage) -> bool {
+        let may = usage.is_large()
+            // There may have been one that was not noted.
+            || locked(&self.memory.large).len() >= MAX_REMEMBERED
+            || usage.names().iter().any(|name| self.memory.expects_large(name));
+        if may {
+            usage.outgrow();
+        }
+        may
     }
 }
 
@@ -847,6 +1085,7 @@ impl<P: ConnectionProvider> ConnectionProvider for Guard<P> {
     ) -> Result<Self::FutureConn, NetError> {
         let connecting = self.provider.new_connection(ip, config, context)?;
         let memory = self.memory.clone();
+        let room = self.room;
         let runtime = self.runtime_provider().clone();
         let address = SocketAddr::new(ip, config.port);
         let over_udp = matches!(config.protocol, ProtocolConfig::Udp);
@@ -863,6 +1102,7 @@ impl<P: ConnectionProvider> ConnectionProvider for Guard<P> {
                     over_udp,
                     server: ip,
                     memory,
+                    room,
                 }),
                 Err(_) => {
                     memory.silent(ip);
@@ -888,6 +1128,7 @@ pub(super) struct GuardedConnection<H, R> {
     over_udp: bool,
     server: IpAddr,
     memory: Arc<Memory>,
+    room: usize,
 }
 
 impl<H: DnsHandle, R: RuntimeProvider> DnsHandle for GuardedConnection<H, R> {
@@ -903,6 +1144,16 @@ impl<H: DnsHandle, R: RuntimeProvider> DnsHandle for GuardedConnection<H, R> {
             };
             if let Some(settled) = usage.settled(&question, &connection.memory) {
                 return Ok(settled);
+            }
+            if let Some(kept) = usage.take_kept(&question) {
+                return usage
+                    .inspect(&question, kept, &connection.memory, connection.room)
+                    .await;
+            }
+            if connection.room == MAX_REPLY_BYTES
+                && let Some(keys) = connection.memory.keys(&question)
+            {
+                return Ok(keys);
             }
             // As if it had timed out again: the pool moves on to the next server.
             // Not with keys: Hickory would call the zone bogus, and remember it.
@@ -929,7 +1180,9 @@ impl<H: DnsHandle, R: RuntimeProvider> DnsHandle for GuardedConnection<H, R> {
                 request.edns = None;
                 response = connection.exchange(&usage, &question, request).await?;
             }
-            usage.inspect(&question, response, &connection.memory).await
+            usage
+                .inspect(&question, response, &connection.memory, connection.room)
+                .await
         })
         .boxed()
     }
@@ -1078,5 +1331,47 @@ mod tests {
             memory.limit_own_word(&"Ghost.test.".parse().unwrap(), &mut response);
             assert_eq!(response.answers[0].ttl, expected, "{age:?}");
         }
+    }
+
+    #[test]
+    fn only_the_servers_of_the_zone_and_their_addresses_are_left() {
+        let name = |text: &str| -> Name { text.parse().unwrap() };
+        let ns = |zone: &str, server: &str| {
+            Record::from_rdata(name(zone), 60, RData::NS(NS(name(server))))
+        };
+        let address = |owner: &str, last: u8| {
+            let address = std::net::Ipv4Addr::new(192, 0, 2, last);
+            Record::from_rdata(name(owner), 60, RData::A(address.into()))
+        };
+        let mut referral = Message::query().into_response();
+        referral.authorities = vec![
+            ns("zone.test.", "a.test."),
+            ns("Zone.test.", "A.test."),
+            ns("other.test.", "a.test."),
+            ns("zone.test.", "b.test."),
+            address("a.test.", 1),
+        ];
+        referral.additionals = (0..200).map(|last| address("b.test.", last)).collect();
+        referral.additionals.push(ns("zone.test.", "c.test."));
+        referral.additionals.insert(0, address("c.test.", 1));
+        let mut response = DnsResponse::from_message(referral.clone()).unwrap();
+        assert_eq!(limit_servers(&name("zone.test."), &mut response), 2);
+        assert_eq!(response.authorities.len(), 2, "{response:?}");
+        assert_eq!(response.additionals.len(), MAX_GLUE);
+        assert!((response.additionals.iter()).all(|record| record.name == name("b.test.")));
+
+        // The zone's own word counts, not what comes with it.
+        let mut own = referral.clone();
+        own.answers = vec![ns("zone.test.", "a.test."), ns("x.test.", "a.test.")];
+        let mut response = DnsResponse::from_message(own).unwrap();
+        assert_eq!(limit_servers(&name("zone.test."), &mut response), 1);
+        assert_eq!((response.answers.len(), response.authorities.len()), (1, 0));
+
+        // An alias, and where it leads.
+        let mut alias = Message::query().into_response();
+        alias.answers = vec![ns("target.test.", "a.test.")];
+        let mut response = DnsResponse::from_message(alias).unwrap();
+        assert_eq!(limit_servers(&name("alias.test."), &mut response), 0);
+        assert_eq!(response.answers.len(), 1);
     }
 }
