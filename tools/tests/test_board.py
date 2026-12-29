@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from board import END, START, Problem, board, column, field, moved, owner, replace  # noqa: E402
+from board import END, START, Problem, board, column, field, moved, owner, replace, verdict  # noqa: E402
 
 NOW = datetime.datetime(2026, 1, 2, 3, 4, tzinfo=datetime.UTC)
 
@@ -96,9 +96,9 @@ class Board(unittest.TestCase):
         self.assertIn("2026-01-02 at 03:04 UTC", text)
         self.assertIn("| 0 | 1 | 3 | 0 | 1 | 2 |", text)
         rows = parts(text)
-        self.assertEqual(rows["Ready"], ["| #9 A title | a | #4, a quiet runner |"])
+        self.assertEqual(rows["Ready"], ["| #9 A title | a |  | #4, a quiet runner |"])
         self.assertEqual([row[:4] for row in rows["In progress"]], ["| #4", "| #5", "| #6"])
-        self.assertTrue(rows["In progress"][2].endswith("| b |  |"))
+        self.assertTrue(rows["In progress"][2].endswith("| b |  |  |"))
         self.assertIn("**the maintainer**", rows["Blocked"][0])
         self.assertIn("closed without a change", rows["Done"][1])
         self.assertEqual(rows["Backlog"], [])
@@ -114,7 +114,45 @@ class Board(unittest.TestCase):
         self.assertEqual((text.count(START), text.count(END)), (1, 1))
         (row,) = parts(text)["Backlog"]
         self.assertIn(r"\[x\](http://e) \| \<img\> \`a\`", row)
-        self.assertEqual(row.replace(r"\|", "").count("|"), 4)
+        self.assertEqual(row.replace(r"\|", "").count("|"), 5)
+
+
+class Reviews(unittest.TestCase):
+    def test_the_last_verdict_counts_and_a_stranger_has_none(self):
+        def said(text, who="OWNER"):
+            return {"body": text, "author_association": who}
+
+        yes, no = said("Tried it.\r\n\r\n**Verdict:** accepted\r\n"), said("**Verdict:** changes needed, see above")
+        self.assertEqual(verdict([]), "")
+        self.assertEqual(verdict([no, yes]), "accepted")
+        self.assertEqual(verdict([yes, no]), "changes needed")
+        self.assertEqual(verdict([no, said("**Verdict:** accepted", "NONE")]), "changes needed")
+        for text in (None, "> **Verdict:** accepted", "I wait for **Verdict:** accepted", "**Verdict:** not accepted"):
+            with self.subTest(text):
+                self.assertEqual(verdict([said(text)]), "")
+
+    def test_the_board_shows_it_and_warns_about_a_missing_one(self):
+        body = "**Owner:** a\n**Review by:** Security reviewer."
+        text = board(
+            [
+                issue(1, "status:in-progress", body=body, verdict=""),
+                issue(2, "status:in-review", body=body, verdict=""),
+                issue(3, "status:in-review", body=body, verdict="changes needed"),
+                issue(4, state="closed", body=body, verdict="accepted"),
+                issue(5, state="closed", body=body, verdict="changes needed"),
+                issue(6, state="closed", body=body, verdict="", state_reason="not_planned"),
+                issue(7, state="closed", body="**Review by:** none"),
+                issue(8, state="closed", body=body, verdict=""),
+            ],
+            NOW,
+        )
+        rows = {row.split()[1]: row.split(" | ")[2] for there in parts(text).values() for row in there}
+        self.assertEqual(rows["#1"], "Security reviewer")
+        self.assertEqual(rows["#2"], "Security reviewer: **no verdict**")
+        self.assertEqual(rows["#3"], "Security reviewer: changes needed")
+        self.assertEqual(rows["#4"], "Security reviewer: accepted")
+        self.assertEqual(rows["#7"], "")
+        self.assertIn("**Closed without a verdict that accepts it:** #5, #8\n", text)
 
 
 class Update(unittest.TestCase):

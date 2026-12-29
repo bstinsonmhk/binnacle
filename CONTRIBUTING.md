@@ -47,6 +47,11 @@ Binnacle is built with AI coding agents, under the maintainer's review. Every pi
 | Merged into the development branch, and closed with evidence for each condition. Or sent back, with what is missing. | Coordinator | closed |
 
 - **The closing comment names the merge commit and quotes each line of "Done when" with its evidence:** a test, a CI run, a number or a passage. A line without evidence keeps the issue open, unless a comment changes that condition and says why. The scrum master audits closed issues and reopens those that fail.
+- **Some changes need a reviewer.** The issue then has the line `**Review by:** security reviewer`, or another role, before work begins. The reviewer is never the author. This holds for a change that
+  - claims a limit on memory, time, traffic or access, or another protection
+  - reads input that somebody else controls: packets, blocklists, files, HTTP requests
+  - touches how a release is made or what a workflow may do.
+- **The verdict is a comment by the reviewer** with the line `**Verdict:** accepted` or `**Verdict:** changes needed`, the commit, and what was tried. The issue is not closed before the last verdict says accepted. If the change is altered afterwards, more than in wording, it needs a new one.
 - **A closed issue can still be missing from `main`.** The fix gets there with the milestone's pull request.
 - **A finding in somebody else's area becomes an issue for that owner,** not a remark in a report.
 - **A vulnerability that is not fixed yet never becomes a public issue.** It goes to the coordinator, and [SECURITY.md](SECURITY.md) applies.

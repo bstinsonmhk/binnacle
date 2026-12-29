@@ -16,6 +16,10 @@ The body of an issue names who does it and what it waits for:
 
     **Owner:** cache developer
     **Depends on:** #44, a quiet runner
+    **Review by:** security reviewer
+
+The last line is only there if the work needs a review. The verdict is a comment with
+the line `**Verdict:** accepted` or `**Verdict:** changes needed`.
 
 `update` replaces only what is between its two marks. Uses `gh api`.
 """
@@ -37,6 +41,9 @@ COLUMNS = {
     "blocked": "Blocked",
     "done": "Done",
 }
+NOTHING = ("nothing", "none", "-")
+# Whose comments count as a verdict. Anybody can comment on a public issue.
+TRUSTED = ("OWNER", "MEMBER", "COLLABORATOR")
 START, END = "<!-- board: made by tools/board.py -->", "<!-- end of board -->"
 
 
@@ -84,13 +91,37 @@ def plain(text: str, limit: int = 120) -> str:
     return re.sub(r"([\\`*_\[\]<>|~])", r"\\\1", text).replace("@", "@\u200b")
 
 
+def reviewer(issue: dict) -> str:
+    named = field(issue, "Review by").rstrip(".")
+    return "" if named.lower() in NOTHING else named
+
+
+def verdict(comments: list[dict]) -> str:
+    """The last one, or nothing."""
+    found = ""
+    for comment in comments:
+        if comment["author_association"] in TRUSTED:
+            line = r"^\*\*Verdict:?\*\*:?[ \t]*(accepted|changes needed)\b"
+            for match in re.finditer(line, comment["body"] or "", re.M | re.I):
+                found = match[1].lower()
+    return found
+
+
+def review(issue: dict, where: str) -> str:
+    """Who reviews, and the verdict once there should be one."""
+    name = plain(reviewer(issue))
+    if not name or not (said := issue.get("verdict")) and where not in ("in-review", "done"):
+        return name
+    return f"{name}: {said or '**no verdict**'}"
+
+
 def note(issue: dict, where: str) -> str:
     """Why it does not move."""
     if where == "done":
         return "closed without a change" if issue.get("state_reason") == "not_planned" else ""
     waits = ["**the maintainer**"] if "needs-maintainer" in labels(issue) else []
     if depends := field(issue, "Depends on").rstrip("."):
-        if depends.lower() not in ("nothing", "none", "-"):
+        if depends.lower() not in NOTHING:
             waits.append(plain(depends))
     return ", ".join(waits)
 
@@ -113,16 +144,24 @@ def board(issues: list[dict], now: datetime.datetime) -> str:
             numbers = ", ".join(f"#{issue['number']}" for issue in theirs)
             lines += [f"**Over the limit of one in progress:** {plain(owner(theirs[0]))}, {numbers}", ""]
 
+    unreviewed = [
+        f"#{issue['number']}"
+        for issue in placed["done"]
+        if reviewer(issue) and issue.get("verdict") != "accepted" and issue.get("state_reason") != "not_planned"
+    ]
+    if unreviewed:
+        lines += [f"**Closed without a verdict that accepts it:** {', '.join(unreviewed)}", ""]
+
     # First what somebody has to act on.
     for name in ("blocked", "in-review", "in-progress", "ready", "backlog", "done"):
         lines += [f"### {COLUMNS[name]}", ""]
         if not placed[name]:
             lines += ["Nothing.", ""]
             continue
-        lines += ["| Issue | Owner | Waits for |", "| --- | --- | --- |"]
+        lines += ["| Issue | Owner | Review | Waits for |", "| --- | --- | --- | --- |"]
         for issue in placed[name]:
             title = f"#{issue['number']} {plain(issue['title'])}"
-            lines.append(f"| {title} | {plain(owner(issue))} | {note(issue, name)} |")
+            lines.append(f"| {title} | {plain(owner(issue))} | {review(issue, name)} | {note(issue, name)} |")
         lines.append("")
     return "\n".join([*lines, END])
 
@@ -156,6 +195,11 @@ def main(arguments: list[str]) -> None:
             # `--slurp`: every page is a list of its own.
             path = f"repos/{repository}/issues?milestone={milestone}&state=all&per_page=100"
             issues = [issue for page in api(path, "--paginate", "--slurp") for issue in page]
+            for issue in issues:
+                if reviewer(issue):
+                    path = f"repos/{repository}/issues/{issue['number']}/comments?per_page=100"
+                    pages = api(path, "--paginate", "--slurp")
+                    issue["verdict"] = verdict([comment for page in pages for comment in page])
             new = board(issues, datetime.datetime.now(datetime.UTC))
             if action == "show":
                 print(new)
