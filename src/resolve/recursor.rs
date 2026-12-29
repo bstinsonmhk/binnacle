@@ -40,17 +40,23 @@ struct Entries {
 }
 
 /// For replies of up to [`SMALL_REPLY_BYTES`](super::guard::SMALL_REPLY_BYTES).
+///
+/// A zone's name servers take more room than the reply that lists them, so there are
+/// fewer of those. One that had to make room is put together again from that reply.
 const MANY: Entries = Entries {
     responses: 2_048,
     validations: 4_096,
-    name_servers: 1_024,
+    name_servers: 256,
 };
 
 /// For replies of up to [`MAX_REPLY_BYTES`](super::guard::MAX_REPLY_BYTES).
+///
+/// Without a cache for responses: answers are in our own cache, and the guard keeps
+/// replies about keys.
 const FEW: Entries = Entries {
-    responses: 64,
+    responses: 0,
     validations: 128,
-    name_servers: 64,
+    name_servers: 32,
 };
 
 /// Hickory spends one step per label when it looks for a zone's name servers. Its
@@ -246,7 +252,7 @@ impl<P: ConnectionProvider> HickoryResolver<P> {
         record_type: RecordType,
         usage: &Arc<Usage>,
     ) -> Result<Message, RecursorError> {
-        usage.head_for(&name);
+        usage.head_for(&name, record_type);
         let query = Query::query(name, record_type);
         let reply = loop {
             let is_large = usage.is_large();

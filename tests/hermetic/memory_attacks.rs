@@ -305,7 +305,7 @@ fn x4_cost_of_large_replies_for_others() {
 fn x7_shapes_of_replies() {
     type Shape = fn(&Name, &mut Message, usize);
     let mixed: Shape = |name, reply, count| {
-        let is_small = name.to_ascii().contains('0');
+        let is_small = name.to_ascii().to_lowercase().contains('0');
         reply.answers = vec![strings(name, if is_small { 280 } else { count })];
     };
     let strings: Shape = |name, reply, count| reply.answers = vec![strings(name, count)];
@@ -396,7 +396,7 @@ fn x7_shapes_of_replies() {
                 ip(20),
                 altered(move |seen, reply| {
                     let name = reply.queries[0].name().clone();
-                    let is_one = name.to_ascii().starts_with('n');
+                    let is_one = name.to_ascii().to_lowercase().starts_with('n');
                     if is_one && only.is_none_or(|kind| kind == seen.kind) {
                         shape(&name, reply, count);
                     }

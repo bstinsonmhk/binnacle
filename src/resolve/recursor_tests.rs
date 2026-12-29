@@ -1571,3 +1571,65 @@ async fn a_large_reply_costs_a_second_start_and_nothing_else() {
         assert_eq!(lab.verdict("w51.big.test.", A).await, "Secure NoError 1");
     }
 }
+
+/// More name servers or addresses than the recursor for small replies takes.
+#[tokio::test]
+async fn long_lists_of_servers_and_addresses_are_complete_and_secure() {
+    let mut zone = Zone::signed("long.test.")
+        .servers(&[const { Mood::Healthy }; 20])
+        .with(a("www.long.test.", 1))
+        .with(cname("alias.long.test.", "many.long.test."));
+    for n in 1..=100 {
+        zone = zone.with(a("many.long.test.", n));
+    }
+    let lab = Lab::new([zone]).await;
+    assert_eq!(lab.verdict("www.long.test.", A).await, "Secure NoError 1");
+    for name in ["many.long.test.", "alias.long.test."] {
+        assert_eq!(lab.verdict(name, A).await, "Secure NoError 100", "{name}");
+    }
+    let servers = lab.ask("long.test.", RecordType::NS).await.unwrap();
+    assert_eq!(servers.dnssec, DnssecStatus::Secure);
+    let is_server = |record: &&Record| record.record_type() == RecordType::NS;
+    assert_eq!(servers.answers.iter().filter(is_server).count(), 20);
+}
+
+/// Records that repeat, in the referral as well as in the zone's own word.
+#[tokio::test]
+async fn repeated_name_servers_count_once() {
+    let zone = Zone::signed("twice.test.")
+        .with(a("www.twice.test.", 1))
+        .tamper(|query, _, reply| {
+            if query.query_type() == RecordType::NS {
+                let servers = reply.answers.clone();
+                let is_server = |record: &Record| record.record_type() == RecordType::NS;
+                reply.add_answers(servers.into_iter().filter(is_server));
+            }
+        });
+    let lab = Lab::new([zone]).await;
+    assert_eq!(lab.verdict("www.twice.test.", A).await, "Secure NoError 1");
+    let servers = lab.ask("twice.test.", RecordType::NS).await.unwrap();
+    assert_eq!(servers.dnssec, DnssecStatus::Secure);
+    assert_eq!(servers.answers.len(), 2, "one server and the signature");
+}
+
+/// A name server with more addresses than anybody needs is as good as none. The
+/// name itself can still be asked for.
+#[tokio::test]
+async fn a_name_server_cannot_have_any_number_of_addresses() {
+    let mut elsewhere = Zone::signed("elsewhere.test.");
+    for n in 1..=100 {
+        elsewhere = elsewhere.with(a("ns.elsewhere.test.", n));
+    }
+    let server = rdata::NS(name("ns.elsewhere.test."));
+    let server = Record::from_rdata(name("child.test."), TTL, RData::NS(server));
+    let parent = Zone::signed("test.").with(server);
+    let lab = Lab::with_zones(vec![Zone::signed("."), parent, elsewhere]).await;
+    let start = Instant::now();
+    assert!(lab.ask("www.child.test.", A).await.is_err());
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "a server was asked"
+    );
+    let verdict = lab.verdict("ns.elsewhere.test.", A).await;
+    assert_eq!(verdict, "Secure NoError 100");
+}

@@ -115,6 +115,7 @@ They are constants in the code. None of these can be configured yet. "One client
 | Queries to name servers for one lookup | 128 | SERVFAIL |
 | Records in one reply from a name server | 500 | SERVFAIL |
 | Size of one reply from a name server | 256 KiB in memory, by estimate (see below) | SERVFAIL |
+| Addresses of a name server that has to be looked up, for each of IPv4 and IPv6 | 8 | as if it had none; asking for the name itself still gives all of them |
 | Signed zones above one name | 10 | SERVFAIL |
 | Aliases (CNAME) in a chain | 12 | SERVFAIL |
 | UDP queries being answered | 4,096, and 512 for one client | dropped |
@@ -126,6 +127,8 @@ They are constants in the code. None of these can be configured yet. "One client
 Clients that ask the same question at the same time share one lookup. It counts for the client that started it.
 
 The size of a reply is what its records take in memory, not on the wire. For records made of very many tiny strings that is up to about 24 times as much. So a TXT record with thousands of one-letter strings can be refused, even if it is valid. Ordinary records stay far below the limit.
+
+Zones with more than 13 name servers and names with more than 8 addresses work, but looking them up can take a few more queries. Of the addresses that come with a list of name servers, the first 64 are used.
 
 ## Cache
 
@@ -156,7 +159,7 @@ These are fixed:
 - **The TTL that clients see counts down** and is at least 1 while an answer is fresh, unless it was 0 from the start.
 - **If the cache is full,** answers that are asked for often stay, and a name that was asked for once makes room. The TTL plays no part in that.
 
-**Memory:** the budget covers the answers, by estimate, and is never exceeded. Because freed memory is not always returned, allow twice the budget: with 32 MiB and hostile answers, the process grew by up to 59 MiB. The resolver's own caches come on top. They hold a fixed number of replies: many small ones and, apart from those, a few large ones. In our tests with hostile name servers and up to 240 lookups in progress, from one client or from several, the whole process took at most about 145 MiB with the default budget and no blocklists. That is a measurement on x86-64, not a proven limit.
+**Memory:** the budget covers the answers, by estimate, and is never exceeded. Because freed memory is not always returned, allow twice the budget: with 32 MiB and hostile answers, the process grew by up to 59 MiB. The resolver's own caches come on top. They hold a fixed number of replies: many small ones and, apart from those, a few large ones. In our tests with hostile name servers and up to 240 lookups in progress, from one client or from several, the whole process took at most about 260 MiB with the default budget and no blocklists. That is a measurement on x86-64, not a proven limit: if every cache were full of the largest entries that it accepts, all at once, it would be about 900 MiB by our arithmetic.
 
 ### Names that do not exist
 
