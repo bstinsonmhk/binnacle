@@ -19,7 +19,10 @@ body:
     id: done
     attributes:
       label: Done when
-      description: What somebody else can check, such as a test, a CI run or a number
+      description: >-
+        One condition for each line, which somebody else can check: a test, a CI run or a
+        number. The comment that closes the issue quotes each line with its evidence.
+      value: "- [ ] "
     validations:
       required: true
   - type: input

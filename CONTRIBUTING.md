@@ -44,8 +44,9 @@ Binnacle is built with AI coding agents, under the maintainer's review. Every pi
 | Work begins. Each owner has at most one issue here. | Owner | `status:in-progress` |
 | The report is a comment on the issue: what changed, what was run, what is not verified, doubts | Owner | `status:in-review` |
 | Waits for something else. The issue says what. | Owner | `status:blocked` |
-| Merged into the development branch, and closed with that commit as evidence. Or sent back, with what is missing. | Coordinator | closed |
+| Merged into the development branch, and closed with evidence for each condition. Or sent back, with what is missing. | Coordinator | closed |
 
+- **The closing comment names the merge commit and quotes each line of "Done when" with its evidence:** a test, a CI run, a number or a passage. A line without evidence keeps the issue open, unless a comment changes that condition and says why. The scrum master audits closed issues and reopens those that fail.
 - **A closed issue can still be missing from `main`.** The fix gets there with the milestone's pull request.
 - **A finding in somebody else's area becomes an issue for that owner,** not a remark in a report.
 - **A vulnerability that is not fixed yet never becomes a public issue.** It goes to the coordinator, and [SECURITY.md](SECURITY.md) applies.
