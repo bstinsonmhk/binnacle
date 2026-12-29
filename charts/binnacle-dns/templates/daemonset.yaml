@@ -1,0 +1,198 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "binnacle.fullname" . }}
+  labels:
+    {{- include "binnacle.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "binnacle.selectorLabels" . | nindent 6 }}
+  # One node at a time, and the new pod has to work before the old one stops. So there
+  # is no gap even with a single node, and an image that cannot be fetched leaves the old
+  # pod in service. For those seconds, two pods share the state directory. The query log
+  # is made for that.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  # No minReadySeconds: together with maxSurge, an upgrade that begins within that time of
+  # the last one never ends. Kubernetes (seen in 1.37.4) then forgets to look again, and
+  # both pods stay.
+  template:
+    metadata:
+      # Never put a checksum of the seed file here. Pods reload by themselves, and keep an
+      # old blocklist until its replacement has arrived. A restart would end that.
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- include "binnacle.selectorLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "binnacle.fullname" . }}
+      automountServiceAccountToken: false
+      # Would add variables that begin with BINNACLE_.
+      enableServiceLinks: false
+      # Binnacle asks the root servers and never reads resolv.conf. This keeps CoreDNS out
+      # of it all the same, because CoreDNS may forward to Binnacle.
+      dnsPolicy: Default
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      # 5 seconds of "preStop", then up to 9.5 to finish queries and write the query log.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if eq .Values.state.type "hostPath" }}
+      initContainers:
+        # A new directory on the node belongs to root, and fsGroup does not work for
+        # hostPath. If this fails, Binnacle has to start anyway: it answers without
+        # the directory too, and reports that the query log does not work.
+        - name: prepare-state
+          image: {{ include "binnacle.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - /bin/sh
+            - -c
+            - >-
+              chmod 0700 /state && chown 65532:65532 /state
+              || echo "cannot prepare the state directory; continuing without it" >&2
+          securityContext:
+            runAsNonRoot: false
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+              add: [CHOWN, FOWNER]
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          volumeMounts:
+            - name: state
+              mountPath: /state
+      {{- end }}
+      containers:
+        - name: {{ .Values.name }}
+          image: {{ include "binnacle.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --state-dir=/state
+            {{- if .Values.queryLog.enabled }}
+            - --query-log
+            {{- end }}
+            {{- if not (kindIs "invalid" .Values.queryLog.days) }}
+            - --query-log-days={{ int .Values.queryLog.days }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .Values.queryLog.maxMiB) }}
+            - --query-log-max-mib={{ int .Values.queryLog.maxMiB }}
+            {{- end }}
+            {{- if .Values.queryLog.anonymiseClients }}
+            - --anonymise-clients
+            {{- end }}
+            {{- range .Values.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            # Above 1024, so that no capability is needed. Kubernetes cannot give
+            # NET_BIND_SERVICE to a user other than root in a way that takes effect.
+            - name: BINNACLE_DNS_LISTEN
+              value: {{ printf "%s:1053" .Values.listenAddress | quote }}
+            - name: BINNACLE_HTTP_LISTEN
+              value: {{ printf "%s:8080" .Values.listenAddress | quote }}
+            # A variable and not --seed, which 0.2.0 would refuse.
+            - name: BINNACLE_SEED
+              value: /etc/binnacle/seed.yaml
+            # Stays the same when the pod is replaced.
+            - name: BINNACLE_INSTANCE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: RUST_LOG
+              value: {{ .Values.logLevel | quote }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          # Never change these numbers. The Service says why.
+          ports:
+            - name: dns-udp
+              containerPort: 1053
+              protocol: UDP
+            - name: dns-tcp
+              containerPort: 1053
+              protocol: TCP
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          # Neither depends on the internet, on other pods or on the Kubernetes API.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          lifecycle:
+            preStop:
+              # Goes on answering while the address moves to another pod or node.
+              sleep:
+                seconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            # The whole volume: with subPath, changes would never arrive.
+            - name: seed
+              mountPath: /etc/binnacle
+              readOnly: true
+            - name: state
+              mountPath: /state
+      volumes:
+        - name: seed
+          configMap:
+            name: {{ include "binnacle.seedConfigMap" . }}
+        - name: state
+          {{- if eq .Values.state.type "hostPath" }}
+          hostPath:
+            path: {{ include "binnacle.hostPath" . }}
+            type: DirectoryOrCreate
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

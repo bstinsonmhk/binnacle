@@ -1,0 +1,26 @@
+{{- if .Values.serviceMonitor.enabled }}
+{{- if and .Values.networkPolicy.enabled (not .Values.networkPolicy.metricsFrom) }}
+{{- fail "serviceMonitor.enabled needs networkPolicy.metricsFrom, or Prometheus cannot reach the metrics. See values.yaml for an example." }}
+{{- end }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "binnacle.fullname" . }}
+  labels:
+    {{- include "binnacle.labels" . | nindent 4 }}
+    {{- with .Values.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "binnacle.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: headless
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.serviceMonitor.interval }}
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_pod_node_name]
+          targetLabel: node
+{{- end }}

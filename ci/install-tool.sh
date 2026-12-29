@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs a pinned release binary into ~/.local/bin after checking its SHA-256.
-# Usage: install-tool.sh cargo-deny|actionlint|cargo-llvm-cov|cargo-mutants
+# Usage: install-tool.sh cargo-deny|actionlint|cargo-llvm-cov|cargo-mutants|helm|kubectl
 set -euo pipefail
 
 case "${1:-}" in
@@ -29,8 +29,22 @@ case "${1:-}" in
         url=https://github.com/sourcefrog/cargo-mutants/releases/download/v$version/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz
         member=cargo-mutants
         ;;
+    helm)
+        version=4.3.3
+        sha256=6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656
+        url=https://get.helm.sh/helm-v$version-linux-amd64.tar.gz
+        member=linux-amd64/helm
+        ;;
+    kubectl)
+        # The version of k3s in ci/k8s/cluster.sh.
+        version=1.37.4
+        sha256=dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8
+        url=https://dl.k8s.io/release/v$version/bin/linux/amd64/kubectl
+        # Not an archive.
+        member=
+        ;;
     *)
-        echo "usage: $0 cargo-deny|actionlint|cargo-llvm-cov|cargo-mutants" >&2
+        echo "usage: $0 cargo-deny|actionlint|cargo-llvm-cov|cargo-mutants|helm|kubectl" >&2
         exit 2
         ;;
 esac
@@ -40,7 +54,11 @@ trap 'rm -rf "$work"' EXIT
 curl --silent --show-error --fail --location --retry 5 --retry-all-errors \
     --output "$work/archive.tar.gz" "$url"
 echo "$sha256  $work/archive.tar.gz" | sha256sum --check --quiet
-tar --extract --gzip --file "$work/archive.tar.gz" --directory "$work" "$member"
+if [ -n "$member" ]; then
+    tar --extract --gzip --file "$work/archive.tar.gz" --directory "$work" "$member"
+else
+    member=archive.tar.gz
+fi
 install -D --mode 0755 "$work/$member" "$HOME/.local/bin/$1"
 echo "installed $1 $version"
 if [ -n "${GITHUB_PATH:-}" ]; then

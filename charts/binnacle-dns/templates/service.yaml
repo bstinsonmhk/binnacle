@@ -1,0 +1,63 @@
+# The one address for DNS.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "binnacle.fullname" . }}
+  labels:
+    {{- include "binnacle.labels" . | nindent 4 }}
+  {{- if or .Values.service.address .Values.service.annotations }}
+  annotations:
+    {{- with .Values.service.address }}
+    metallb.io/loadBalancerIPs: {{ . | quote }}
+    {{- end }}
+    {{- with .Values.service.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+spec:
+  type: LoadBalancer
+  # Binnacle sees the real address of each client. In MetalLB's layer 2 mode, one node
+  # gets all queries and the others stand by.
+  externalTrafficPolicy: Local
+  allocateLoadBalancerNodePorts: {{ .Values.service.allocateLoadBalancerNodePorts }}
+  {{- with .Values.service.loadBalancerClass }}
+  loadBalancerClass: {{ . }}
+  {{- end }}
+  {{- with .Values.service.ipFamilyPolicy }}
+  ipFamilyPolicy: {{ . }}
+  {{- end }}
+  {{- with .Values.service.ipFamilies }}
+  ipFamilies:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  selector:
+    {{- include "binnacle.selectorLabels" . | nindent 4 }}
+  # Never change these entries in a later version of the chart, nor the ports of the
+  # container. Helm 3 tells the entries apart by the number alone, which is the same for
+  # UDP and TCP. When we changed the container's port as a trial, Helm 3.22 dropped TCP.
+  ports:
+    - name: dns-udp
+      port: 53
+      protocol: UDP
+      targetPort: dns-udp
+    - name: dns-tcp
+      port: 53
+      protocol: TCP
+      targetPort: dns-tcp
+---
+# Finds every pod: for Prometheus now, and for the pods themselves later.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "binnacle.fullname" . }}-headless
+  labels:
+    {{- include "binnacle.labels" . | nindent 4 }}
+    app.kubernetes.io/component: headless
+spec:
+  clusterIP: None
+  selector:
+    {{- include "binnacle.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
