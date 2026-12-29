@@ -14,12 +14,13 @@
 use std::{
     fs::{self, DirBuilder, File},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use super::{MAX_BYTES, Seed};
+use crate::files;
 
 /// The time between two readings.
 pub const INTERVAL: Duration = Duration::from_secs(2);
@@ -137,7 +138,7 @@ impl LastGood {
         Some(parse(&read(&path), &path))
     }
 
-    /// Replaces the copy. After a crash there is either the old one or the new one.
+    /// Replaces the copy as a whole, see [`files::replace`].
     pub fn save(&self, content: &[u8]) -> io::Result<()> {
         // The state directory is for the operator to protect.
         if let Some(state) = self.directory.parent() {
@@ -150,22 +151,7 @@ impl LastGood {
             Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
             _ => {}
         }
-        let partial = self.directory.join(format!("{FILE}.partial"));
-        // Left over from a crash, perhaps with other permissions.
-        match fs::remove_file(&partial) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-        let mut file = File::options()
-            .write(true)
-            .create_new(true)
-            .mode(FILE_MODE)
-            .open(&partial)?;
-        file.write_all(content)?;
-        file.sync_all()?;
-        fs::rename(&partial, self.path())?;
-        // Makes the new name survive a power cut.
-        File::open(&self.directory)?.sync_all()
+        files::replace(&self.path(), FILE_MODE, |file| file.write_all(content))
     }
 }
 
