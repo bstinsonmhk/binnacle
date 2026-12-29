@@ -24,6 +24,7 @@ import time
 import tomllib
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 # 0.1.0 has notes only, and the maintainer publishes it by hand.
@@ -76,8 +77,8 @@ def with_version(pulls: list[dict], version: str, version_at: Callable[[str], st
     return found
 
 
-def decide(version: str, tags: list[str], pull: dict | None, milestones: list[dict], from_development: bool) -> Plan:
-    """The rules. `pull` is where the notes come from. `from_development` is true for a milestone pull request, which
+def decide(version: str, tags: list[str], pull: dict | None, milestones: list[dict], from_milestone: bool) -> Plan:
+    """The rules. `pull` is where the notes come from. `from_milestone` is true for a milestone pull request, which
     exists to be released, so for that a missing release is a mistake."""
     number = parse(version)
     reason = ""
@@ -86,7 +87,7 @@ def decide(version: str, tags: list[str], pull: dict | None, milestones: list[di
     elif number < FIRST_AUTOMATIC:
         reason = f"{version} is published by hand, without an image"
     if reason:
-        if from_development:
+        if from_milestone:
             raise Refused(f"{reason}. Raise the version in Cargo.toml and Cargo.lock")
         return Plan(False, version, reason)
 
@@ -105,13 +106,15 @@ def decide(version: str, tags: list[str], pull: dict | None, milestones: list[di
         plan.milestone = next((m for m in milestones if title.match(m["title"])), None)
         if plan.milestone is None:
             raise Refused(f"there is no GitHub milestone whose title starts with M{number[1]}")
+        if released and max(released) < (0, number[1] - 1, 0):
+            plan.warnings.append(f"0.{number[1] - 1}.0 is not released, and cannot be after this")
         if plan.milestone.get("open_issues"):
             plan.warnings.append(f"{plan.milestone['title']} has {plan.milestone['open_issues']} open issues")
     return plan
 
 
 def merge_warning(parents: int, branch: str) -> str:
-    """For a pull request from the development branch that is on main. It needs a
+    """For a pull request from a milestone branch that is on main. It needs a
     merge commit, which has two parents. A squash or a rebase leaves one.
 
     Only a warning: the code is the same and was tested, and refusing would not
@@ -119,7 +122,7 @@ def merge_warning(parents: int, branch: str) -> str:
     if parents > 1:
         return ""
     return (
-        "This pull request was squashed or rebased, but one from the development branch needs a merge commit. "
+        "This pull request was squashed or rebased, but one from a milestone branch needs a merge commit. "
         "The code on main is right, and a release goes on. But main now has copies instead of the commits that "
         f"issues refer to. Do not rewrite main. Merge main into {branch} before work goes on there, or the "
         "next milestone's pull request will list all of these commits again and may conflict"
@@ -212,19 +215,19 @@ def plan_command(out: Path) -> None:
         pull = api(f"repos/{repository}/pulls/{payload['pull_request']['number']}")
     else:
         pull = merged_pull(repository, os.environ["GITHUB_SHA"])
-    branch = os.environ["DEVELOPMENT_BRANCH"]
-    from_development = bool(
+    branch = pull["head"]["ref"] if pull else ""
+    from_milestone = bool(
         pull
-        and pull["head"]["ref"] == branch
+        and any(fnmatchcase(branch, pattern) for pattern in os.environ["MILESTONE_BRANCHES"].split())
         and (pull["head"]["repo"] or {}).get("full_name") == repository
     )
-    milestone_pull = event == "pull_request" and from_development
+    milestone_pull = event == "pull_request" and from_milestone
     badly_merged = ""
     if event == "pull_request":
-        method = '"Create a merge commit"' if from_development else '"Squash and merge"'
+        method = '"Create a merge commit"' if from_milestone else '"Squash and merge"'
         say("notice", "Merge method", f"Merge this with {method}")
         summarise(f"Merge this with **{method}**.")
-    elif from_development:
+    elif from_milestone:
         # Not the "commits" endpoint, which splits a large commit over several pages.
         commit = api(f"repos/{repository}/git/commits/{os.environ['GITHUB_SHA']}")
         if badly_merged := merge_warning(len(commit["parents"]), branch):
