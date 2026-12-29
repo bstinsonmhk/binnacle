@@ -190,6 +190,7 @@ In both cases it goes on as soon as the file is corrected.
 ## Versions
 
 - **`version: 1`** stays valid: a file that is accepted now is accepted by every later release that reads version 1, and means the same. The only exception is a fix for a security problem, and the release notes will name it.
+- **The list of domains that [exist only at home](#zones-that-exist-only-at-home) is part of version 1.** Adding or removing one would change what existing files mean, so it needs a new number.
 - New keys can be added without a new version number. Update Binnacle before you use them.
 - A new number means that something was removed or has another meaning. A release reads the current version and the one before.
 
