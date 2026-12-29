@@ -17,13 +17,16 @@ Security problems are the exception. See [SECURITY.md](SECURITY.md).
 | Branch | What it is |
 | --- | --- |
 | `main` | The default branch: accepted work. Releases are cut from it. |
-| Development branch | Where the current milestone is built. At the moment it is `claude/eloquent-goodall-l1un1i`. |
+| Milestone branches, `claude/...` | Where milestones are built. At the moment there are two: `claude/eloquent-goodall-l1un1i` for milestone 3 and `claude/m4-local-zone` for milestone 4. |
+| `fix/...` | A fix release, made from `main`. |
 
-Each milestone reaches `main` through one pull request, which the maintainer reviews and merges. Use a merge commit: the development branch continues afterwards, and issues refer to its commits. Smaller pull requests are squashed. Rebase merges are not used. The "Release plan" check on a pull request to `main` says which one it needs.
+Each milestone reaches `main` through one pull request, which the maintainer reviews and merges. Use a merge commit: issues refer to the commits of the milestone branch, and the next milestone may build on them. Smaller pull requests are squashed. Rebase merges are not used. The "Release plan" check on a pull request to `main` says which one it needs.
 
 After such a merge, move the development branch to the merge commit on your machine, but push it only together with the next work. If it is pushed on its own, GitHub checks a second time what it has just checked on `main`.
 
 If you contribute from a fork, open your pull request against `main`.
+
+A fix for a released version starts from `main` and not from a milestone branch. [docs/releasing.md](docs/releasing.md) says how, also for a vulnerability that has to stay private at first.
 
 ## Before you open a pull request
 
@@ -46,8 +49,14 @@ Binnacle is built with AI coding agents, under the maintainer's review. Every pi
 | Work begins. Each owner has at most one issue here. | Owner | `status:in-progress` |
 | The report is a comment on the issue: what changed, what was run, what is not verified, doubts | Owner | `status:in-review` |
 | Waits for something else. The issue says what. | Owner | `status:blocked` |
-| Merged into the development branch, and closed with that commit as evidence. Or sent back, with what is missing. | Coordinator | closed |
+| Merged into the development branch, and closed with evidence for each condition. Or sent back, with what is missing. | Coordinator | closed |
 
+- **The closing comment names the merge commit and quotes each line of "Done when" with its evidence:** a test, a CI run, a number or a passage. A line without evidence keeps the issue open, unless a comment changes that condition and says why. The scrum master audits closed issues and reopens those that fail.
+- **Some changes need a reviewer.** The issue then has the line `**Review by:** security reviewer`, or another role, before work begins. The reviewer is never the author. This holds for a change that
+  - claims a limit on memory, time, traffic or access, or another protection
+  - reads input that somebody else controls: packets, blocklists, files, HTTP requests
+  - touches how a release is made or what a workflow may do.
+- **The verdict is a comment by the reviewer** with the line `**Verdict:** accepted` or `**Verdict:** changes needed`, the commit, and what was tried. The issue is not closed before the last verdict says accepted. If the change is altered afterwards, more than in wording, it needs a new one.
 - **A closed issue can still be missing from `main`.** The fix gets there with the milestone's pull request.
 - **A finding in somebody else's area becomes an issue for that owner,** not a remark in a report.
 - **Reports and comments are concise, in plain, standard technical English.** They give the result, the evidence and helpful background, not every step. The coordinator tells the maintainer about outcomes, decisions needed and risks.

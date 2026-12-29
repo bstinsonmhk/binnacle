@@ -2,12 +2,14 @@
 """Reads what tests/perf measured. Needs only Python's standard library.
 
     judge.py judge RESULT.json      a table, and a verdict by thresholds.json
+    judge.py together RESULT.json...  one verdict for runs of the same binary
     judge.py noise RESULT.json...   how much several runs differ, and which limits
                                     would have passed all of them
 
-Exit codes of "judge": 0 passed, 1 failed, 75 inconclusive (the machine was too
-busy to say). Queries without a right answer always fail it. The speed limits only
-do if "enforce" is true in thresholds.json; until then a miss is a warning.
+Exit codes of the first two: 0 passed, 1 failed, 75 inconclusive (the machine was
+too busy to say, or there is no limit for its processor). Queries without a right
+answer always fail it. The speed limits only do if "enforce" is true in
+thresholds.json; until then a miss is a warning. Inconclusive is never 0.
 """
 import argparse
 import json
@@ -223,11 +225,21 @@ def verdict(result, thresholds):
     lines = [("error", text) for text in failures]
     lines += [(level, text) for text in missed]
     lines += [(level, f"INCONCLUSIVE: {text}") for text in unclear]
-    # Not the fault of the change, and which machine one gets is chance.
-    lines += [("warning", text) for text in unknown]
+    # Not the fault of the change: which machine one gets is chance. But nothing has
+    # looked for a slowdown either.
+    lines += [("warning", f"INCONCLUSIVE: {text}") for text in unknown]
     if failures or (missed and enforce):
         return 1, lines
-    return INCONCLUSIVE if unclear and enforce else 0, lines
+    return INCONCLUSIVE if unclear or unknown else 0, lines
+
+
+def together(results, thresholds):
+    """The exit code for several runs of one binary: one failure is enough to fail,
+    and otherwise one pass is enough to pass."""
+    codes = [verdict(result, thresholds)[0] for result in results]
+    if any(code not in (0, INCONCLUSIVE) for code in codes):
+        return 1
+    return 0 if 0 in codes else INCONCLUSIVE
 
 
 def proposal(values, higher_is_worse):
@@ -294,7 +306,7 @@ def show(text):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=["judge", "noise"])
+    parser.add_argument("command", choices=["judge", "together", "noise"])
     parser.add_argument("results", nargs="+", type=pathlib.Path)
     parser.add_argument("--thresholds", type=pathlib.Path, default=THRESHOLDS)
     options = parser.parse_args()
@@ -303,6 +315,15 @@ def main():
     if options.command == "noise":
         show(noise(results, thresholds))
         return 0
+    if options.command == "together":
+        code = together(results, thresholds)
+        word = {0: "passed", 1: "FAILED"}.get(code, "INCONCLUSIVE")
+        show(f"**Performance: {word}**, from {len(results)} run(s).")
+        if code == INCONCLUSIVE:
+            show("No run could tell. Choose \"Re-run all jobs\" to try other machines.")
+        if not thresholds["enforce"]:
+            show("The limits on speed are not enforced yet.")
+        return code
     worst = 0
     for result in results:
         show(table(result))

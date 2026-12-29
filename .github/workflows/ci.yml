@@ -1,11 +1,14 @@
 name: CI
 
-# Every commit is tested once. Work on the two long-lived branches is tested when it
-# is pushed, everything else as a pull request, including those from forks. GitHub
-# gives forks no secrets and a token that can only read.
+# Every commit is tested once. Work on the branches named here is tested when it is
+# pushed, everything else as a pull request, including those from forks. GitHub gives
+# forks no secrets and a token that can only read.
+#
+# claude/: milestones. agent/: one piece of work before it is merged into a milestone.
+# fix/: a fix release. Keep the list in step with the condition of the job "check".
 on:
   push:
-    branches: [main, claude/eloquent-goodall-l1un1i]
+    branches: [main, "claude/**", "agent/**", "fix/**"]
   pull_request:
 
 permissions:
@@ -27,13 +30,15 @@ env:
   DOCKER_BUILD_RECORD_UPLOAD: "false"
 
 jobs:
-  # A pull request from the development branch (one per milestone) is skipped here,
-  # because the push has already run this. "CI result" waits for that run.
+  # A pull request from a branch whose pushes are tested is skipped here. "CI result"
+  # waits for the run of the push instead, and fails if there is none.
   check:
-    if: >-
+    if: &not-tested-as-push >-
       github.event_name == 'push'
       || github.event.pull_request.head.repo.full_name != github.repository
-      || github.head_ref != 'claude/eloquent-goodall-l1un1i'
+      || !(startsWith(github.head_ref, 'claude/')
+      || startsWith(github.head_ref, 'agent/')
+      || startsWith(github.head_ref, 'fix/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -65,10 +70,7 @@ jobs:
 
   # Whether it still builds with the oldest Rust that Cargo.toml promises.
   oldest-rust:
-    if: >-
-      github.event_name == 'push'
-      || github.event.pull_request.head.repo.full_name != github.repository
-      || github.head_ref != 'claude/eloquent-goodall-l1un1i'
+    if: *not-tested-as-push
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -85,10 +87,7 @@ jobs:
 
   # The scripts and workflows that judge everything else.
   scripts:
-    if: >-
-      github.event_name == 'push'
-      || github.event.pull_request.head.repo.full_name != github.repository
-      || github.head_ref != 'claude/eloquent-goodall-l1un1i'
+    if: *not-tested-as-push
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -114,10 +113,7 @@ jobs:
         run: /usr/bin/python3 -m unittest discover -s tools/tests
 
   image:
-    if: >-
-      github.event_name == 'push'
-      || github.event.pull_request.head.repo.full_name != github.repository
-      || github.head_ref != 'claude/eloquent-goodall-l1un1i'
+    if: *not-tested-as-push
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     # Stands in for ghcr.io, to rehearse what release.yml does. Dependabot does not
