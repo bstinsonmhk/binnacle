@@ -133,7 +133,7 @@ To go back, put the old address into the DHCP settings.
 
 Choose one. If you change the chart's own ConfigMap by hand, the next `helm upgrade` stops with a conflict, or undoes your change.
 
-**A change takes one to two minutes.** The kubelet brings it to each node, and in our tests that took 53 to 84 seconds. Pods are not restarted.
+**A change takes one to two minutes.** The kubelet brings it to each node, and in our tests that took 53 to 86 seconds. Pods are not restarted.
 
 **With Kustomize, turn off the name suffix.** `configMapGenerator` adds a hash to the name, so every change makes a new ConfigMap, and the pods restart in place of reloading *(not tried)*. A restart also gives up an old blocklist before its replacement has arrived:
 
@@ -198,6 +198,8 @@ A pod that is deleted, or a node that restarts, does leave a gap. On a cluster w
 helm history binnacle-dns --namespace binnacle
 helm rollback binnacle-dns --namespace binnacle        # to the version before
 ```
+
+In one CI run, a single UDP query about two seconds after going back got no answer within 2 seconds. The cause is not known. Devices ask again by themselves.
 
 If a newer version has changed the format of the query log, an older one leaves the file alone and keeps no log until you move the file away.
 
