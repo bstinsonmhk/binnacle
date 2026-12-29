@@ -122,10 +122,14 @@ const TYPES: [RecordType; 9] = [
     RecordType::HTTPS,
 ];
 
-/// Names from few labels, so that they often meet.
+/// Names from few labels, so that they often meet. Nothing in `lan` is looked up, while
+/// `test` also exists only at home, but is.
 fn name() -> impl Strategy<Value = String> {
-    prop::collection::vec(prop::sample::select(vec!["a", "b", "c", "lan"]), 1..5)
-        .prop_map(|labels| labels.join("."))
+    prop::collection::vec(
+        prop::sample::select(vec!["a", "b", "c", "lan", "test"]),
+        1..5,
+    )
+    .prop_map(|labels| labels.join("."))
 }
 
 proptest! {
@@ -174,12 +178,13 @@ proptest! {
         match ask(&Zones::new(&seed), &format!("{question}."), kind) {
             Answer::Pass => {}
             Answer::Reply(reply) => {
-                prop_assert!(owner.is_some(), "{question} {kind} answered by\n{text}");
+                let never_public = below("lan");
+                prop_assert!(owner.is_some() || never_public, "{question} {kind} answered by\n{text}");
                 // Without lockdown, only what is listed can be local. DS of a zone in
                 // another one is about the zone above.
                 let locked = seed.zones().iter()
                     .any(|zone| zone.lockdown && below(zone.name.to_ascii().trim_end_matches('.')));
-                prop_assert!(listed || locked, "{question} {kind} answered by\n{text}");
+                prop_assert!(listed || locked || never_public, "{question} {kind} answered by\n{text}");
                 prop_assert_ne!(reply.dnssec, DnssecStatus::Secure);
                 for record in &reply.answers[..reply.answers.len().min(1)] {
                     prop_assert_eq!(record.name.to_ascii().to_lowercase(), format!("{question}."));

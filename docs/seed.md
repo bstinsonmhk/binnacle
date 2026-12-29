@@ -67,8 +67,8 @@ Only `version` is required. Every entry of a list can have a `note` of up to 1,0
 | Key of a zone | Meaning |
 | --- | --- |
 | `name` | The zone. At least two parts, unless it [exists only at home](#zones-that-exist-only-at-home), such as `lan`. |
-| `lockdown` | `true`: names that are not listed do not exist. Default: `false`. Has no effect in domains that are [never looked up](reference.md#names-that-are-never-looked-up), such as `home.arpa`: there it is always on. |
-| `whole_names` | `true`: a listed name is local for every type. `false`: only for the types in the file. Default: `true` for zones that [exist only at home](#zones-that-exist-only-at-home), otherwise `false`. Lockdown includes `true`. |
+| `lockdown` | `true`: names that are not listed do not exist. Default: `false`. Has no effect in domains that are [never looked up](reference.md#names-that-are-never-looked-up), such as `home.arpa` and `lan`: there it is always on. |
+| `whole_names` | `true`: a listed name is local for every type. `false`: only for the types in the file. Default: `true` for zones that [exist only at home](#zones-that-exist-only-at-home), otherwise `false`. Lockdown includes `true`, so this has no effect either where lockdown is always on. |
 | `ttl` | Seconds, for records without their own and for "does not exist". Default: 60 |
 | `records` | The records |
 
@@ -103,7 +103,7 @@ A name that is in no zone is looked up publicly, as always. For a name in a zone
 | Name is in the file, but not with this type | **looked up publicly** | no such record | no such record |
 | Name is not in the file | looked up publicly | looked up publicly | no such name |
 
-**Zones in `home.arpa`, `internal`, `local` and `localhost` always behave as in the last column,** whatever the file says, because names there are [never looked up](reference.md#names-that-are-never-looked-up).
+**Zones in `home.arpa`, `lan` and most other domains that [exist only at home](#zones-that-exist-only-at-home) always behave as in the last column,** whatever the file says, because names there are [never looked up](reference.md#names-that-are-never-looked-up).
 
 If public DNS says that a name does not exist, but it is in the file with another type, the answer is "no such record".
 
@@ -119,7 +119,7 @@ If public DNS says that a name does not exist, but it is in the file with anothe
 
 ### Zones that exist only at home
 
-In these domains, and everything under them, nobody has a public name. So `whole_names` is `true` there by default:
+In these domains, and everything under them, nobody has a public name. So nothing in them is ever [looked up publicly](reference.md#names-that-are-never-looked-up), except in `test`:
 
 | Domain | Why |
 | --- | --- |
@@ -132,19 +132,18 @@ In these domains, and everything under them, nobody has a public name. So `whole
 | `private` | as `intranet` |
 | `localdomain` | Not reserved, but the default of some systems |
 | `local` | Belongs to multicast DNS (RFC 6762). Most devices ask for such names by multicast and never ask Binnacle. If one does, it gets what is in the file. Better use another domain. |
-| `test` | Reserved for tests (RFC 6761) |
+| `test` | Reserved for tests (RFC 6761). Names that are not in the file are looked up. |
 
-Example: the zone `lan` has only an A record for `nas.lan`, and a device asks for AAAA. Binnacle answers "no such record" itself. With `whole_names: false` it would ask public name servers first. They would learn the name, and without the internet the lookup would take seconds and fail.
+Example: the zone `lan` has only an A record for `nas.lan`. If a device asks for AAAA, the answer is "no such record". If it asks for a mistyped `nsa.lan`, the answer is "no such name". Public name servers learn about neither, and both work without the internet.
 
-- **In `home.arpa`, `internal` and `local`, nothing is ever looked up publicly,** so neither `whole_names` nor `lockdown` changes anything there. In the other domains, names that are not in the file, such as a mistyped `nsa.lan`, still are. `lockdown: true` stops that, and is the best choice for these zones.
-- **`whole_names: false` in the file is respected.** `--check-seed` and the log warn about it.
+- **`lockdown` and `whole_names` change nothing there.** These zones are always in lockdown. `--check-seed` and the log say so for each zone, and warn about `whole_names: false`.
+- **`test` is different:** `whole_names` is `true` by default, so listed names are local for every type. `whole_names: false` and `lockdown: true` work as in a public zone, and `--check-seed` and the log warn about the first. Subdomains of `localhost` can be zones too, and are always in lockdown.
 - The reverse zones of private networks also exist only at home. They are always in lockdown, see [Reverse lookups](#reverse-lookups). A reverse zone of a public network that you list under `zones` is treated like any public zone.
 - A domain of your own that you never registered, such as `myhouse.example`, is not recognised. Set `whole_names` or `lockdown` yourself.
 - `--check-seed` and the log say for each zone which rule applies, and why:
 
   ```text
-  home.arpa: names that are not listed do not exist, because nothing in this domain is ever looked up publicly
-  lan: listed names are local for every type, the default for zones that exist only at home
+  home.arpa, lan: names that are not listed do not exist, because nothing in this domain is ever looked up publicly, whatever "lockdown" and "whole_names" say
   example.com: only the listed types of a name are local, the default for zones that can also exist publicly
   ```
 

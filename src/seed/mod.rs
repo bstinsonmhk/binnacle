@@ -329,9 +329,15 @@ impl Seed {
     /// What is allowed, but often not what somebody wants.
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
-        for zone in self.zones.iter().filter(|zone| !zone.is_closed()) {
+        for zone in self.zones.iter().filter(|zone| !zone.lockdown) {
             if is_home_only(&zone.name) {
-                if !zone.whole_names {
+                if !zone.whole_names && zone.is_closed() {
+                    warnings.push(format!(
+                        "\"whole_names: false\" has no effect in {}, because nothing in this \
+                         domain is ever looked up publicly",
+                        write::plain_name(&zone.name)
+                    ));
+                } else if !zone.whole_names {
                     warnings.push(format!(
                         "types that a name in {} does not have here are looked up publicly, \
                          where nobody has such names; that takes time and fails without the \
@@ -339,6 +345,9 @@ impl Seed {
                         write::plain_name(&zone.name)
                     ));
                 }
+                continue;
+            }
+            if zone.is_closed() {
                 continue;
             }
             for entry in zone.entries.iter().filter(|it| it.name.is_wildcard()) {
@@ -368,7 +377,7 @@ impl Seed {
             ),
             (
                 "names that are not listed do not exist, because nothing in this domain is ever \
-                 looked up publicly",
+                 looked up publicly, whatever \"lockdown\" and \"whole_names\" say",
                 |zone| !zone.lockdown && is_reserved(&zone.name),
             ),
             (
@@ -493,7 +502,8 @@ fn shown(text: &str) -> String {
 ///   and `private`.
 ///
 /// `docs/seed.md` has the same list. A change to it changes what existing files mean.
-const HOME_ONLY: [&str; 10] = [
+/// All but `test` are never looked up publicly, see [`is_reserved`].
+pub(crate) const HOME_ONLY: [&str; 10] = [
     "corp",
     "home",
     "home.arpa",
