@@ -196,7 +196,10 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        sync::atomic::{AtomicBool, Ordering::Relaxed},
+        time::Duration,
+    };
 
     use super::*;
     use crate::block::testing::Directory;
@@ -250,6 +253,30 @@ mod tests {
         copies.make_private().unwrap();
         assert_eq!((mode(&copies.directory), mode(&file)), (0o700, 0o600));
         assert_eq!(mode(&elsewhere), 0o644);
+    }
+
+    /// The new process does this at its start, while the old one may be saving: a file
+    /// can be there when the directory is listed and renamed when it is looked at.
+    #[test]
+    fn making_copies_private_survives_another_process_that_saves() {
+        let state = Directory::new();
+        let copies = SavedCopies::new(state.path());
+        copies.save(URL, b"0", &validators()).unwrap();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..500 {
+                    copies.save(URL, b"x", &validators()).unwrap();
+                }
+                done.store(true, Relaxed);
+            });
+            let mut result = Ok(());
+            while !done.load(Relaxed) && result.is_ok() {
+                result = copies.make_private();
+            }
+            result.unwrap();
+        });
+        assert!(copies.load(URL, 100).unwrap().is_some());
     }
 
     #[test]
