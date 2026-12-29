@@ -221,6 +221,25 @@ Known limits:
 - When name servers fail or are slow, answers that expired up to a day ago are used in their place ("serve stale"). They are marked as stale and not as validated. So somebody who can block a domain's name servers can keep an old answer in use for that day. `--serve-stale 0` turns this off. An answer that fails validation is never replaced by an old one. [More](docs/reference.md#expired-answers)
 - Name servers on private addresses are never asked, so an internal zone served by another machine at home does not resolve.
 
+## Speed
+
+**There is no target yet.** It will be set from at least 10 measurements on the machine below, and will read like this:
+
+> On a standard GitHub-hosted runner (`ubuntu-24.04`, 4 virtual processors, 16 GB), with a million blocked names loaded, Binnacle answers *N* cached queries per second with at most 0.1% lost, and at 10,000 per second 99% of the answers take less than *X* ms.
+
+**What a home needs is far less.** We estimate that 50 devices ask about 5 questions a second on average, and a few hundred in the busiest second. Somebody who waits for a page notices tens of milliseconds, so a few for an answer from the cache are enough. The first question for a name takes longer, because name servers on the internet have to be asked.
+
+**How it is measured.** `ci/perf/run.sh` starts the release build and sends it queries from 50 addresses at fixed times, whether or not earlier ones are answered, so that a pause counts against every query that falls into it. Binnacle gets two of the four processors. The load and the fake name servers get the other two.
+
+**What it does not cover:**
+
+- Your network. Everything runs on one machine, without a cable or Wi-Fi in between.
+- The internet. The fake name servers answer after a fixed time.
+- The container and k3s, which are not part of the measurement.
+- **The hardware it is meant for:** a k3s cluster of ordinary x86 mini PCs. We have not measured on one, and the runner is only a stand-in that everybody can use. There are no figures for small ARM boards such as the Raspberry Pi.
+
+[docs/testing.md](docs/testing.md#performance) has the details.
+
 ## Roadmap
 
 Milestones 1 and 2 exist. Everything below them is a plan and may change.

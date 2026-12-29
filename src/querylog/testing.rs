@@ -2,6 +2,7 @@
 
 use std::{
     env, fs,
+    io::ErrorKind,
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     process,
@@ -24,16 +25,28 @@ use crate::{
     pipeline::{Outcome, PolicyMatch, QueryRecord, Source, Stage, Transport},
 };
 
-/// A directory of its own for each test, deleted afterwards.
+/// A new directory for each test, deleted afterwards, also if the test fails. Stop a
+/// writer and wait for it before that, or it starts a new log in the same place.
 pub struct Directory(PathBuf);
 
 impl Directory {
     pub fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let number = NEXT.fetch_add(1, Relaxed);
-        let path = env::temp_dir().join(format!("binnacle-log-{}-{number}", process::id()));
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
+        Self::numbered(&env::temp_dir(), &NEXT)
+    }
+
+    /// Takes the next number that is free. A killed run leaves its directories behind,
+    /// and process ids come round again.
+    fn numbered(parent: &Path, next: &AtomicU64) -> Self {
+        loop {
+            let number = next.fetch_add(1, Relaxed);
+            let path = parent.join(format!("binnacle-log-{}-{number}", process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("cannot create {}: {error}", path.display()),
+            }
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -118,4 +131,29 @@ pub fn count(store: &Store, sql: &str) -> i64 {
         .connection()
         .query_row(sql, (), |row| row.get(0))
         .unwrap()
+}
+
+#[test]
+fn a_directory_that_exists_is_not_used_again() {
+    let parent = Directory::new();
+    let left = Directory::numbered(parent.path(), &AtomicU64::new(0));
+    fs::write(left.log(), "from an earlier run").unwrap();
+    let new = Directory::numbered(parent.path(), &AtomicU64::new(0));
+    assert_ne!(new.path(), left.path());
+    assert_eq!(fs::read_dir(new.path()).unwrap().count(), 0);
+    assert!(left.log().exists());
+}
+
+#[test]
+fn a_directory_is_removed_also_after_a_failed_test() {
+    let directory = Directory::new();
+    let path = directory.path().to_owned();
+    fs::write(directory.log(), "a log").unwrap();
+    let failed = std::thread::spawn(move || {
+        let _directory = directory;
+        // As a failed assertion does, without the noise.
+        std::panic::resume_unwind(Box::new("failed"));
+    });
+    assert!(failed.join().is_err());
+    assert!(!path.exists());
 }
