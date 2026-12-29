@@ -538,8 +538,73 @@ fn warnings_name_what_is_probably_not_wanted() {
     assert!(warnings("example.com").contains("for type A"));
     assert!(warnings("example.com, whole_names: true").contains("_acme-challenge"));
     assert_eq!(warnings("example.com, lockdown: true"), "");
-    assert!(warnings("home.arpa").contains("fails without the"));
-    assert_eq!(warnings("home.arpa, whole_names: true"), "");
+    assert!(warnings("home.arpa, whole_names: false").contains("fails without the"));
+    assert_eq!(warnings("home.arpa"), "");
+}
+
+#[test]
+fn whole_names_are_the_default_only_where_nothing_is_public() {
+    let zone = |zone: &str| {
+        let seed = seed(&format!("version: 1\nzones: [{{name: {zone}}}]"));
+        // Written out, the default is left out and anything else is not.
+        assert_eq!(parse(&seed.to_yaml()).as_ref(), Ok(&seed));
+        let written = seed.to_yaml().contains("whole_names");
+        (
+            seed.zones()[0].whole_names,
+            written,
+            seed.rules().join("\n"),
+        )
+    };
+    let documentation = include_str!("../../docs/seed.md");
+    let (_, list) = documentation
+        .split_once("### Zones that exist only at home")
+        .unwrap();
+    let (list, _) = list.split_once("\n### ").unwrap();
+    let refused = parse("version: 1\nzones: [{name: com}]").unwrap_err();
+    for name in HOME_ONLY {
+        for name in [name.to_owned(), format!("A.b.{name}"), name.to_uppercase()] {
+            let (whole, written, rule) = zone(&name);
+            assert!(whole && !written, "{name}");
+            assert!(
+                rule.contains("the default for zones that exist only at home"),
+                "{rule}"
+            );
+            let (whole, written, rule) = zone(&format!("{name}, whole_names: false"));
+            assert!(!whole && written, "{name}");
+            assert!(rule.contains("because of \"whole_names: false\""), "{rule}");
+        }
+        assert!(list.contains(&format!("| `{name}` |")), "{name}");
+        assert!(name.contains('.') || refused.contains(name), "{name}");
+    }
+    for name in [
+        "example.com",
+        "mylan.example",
+        "lan.example.com",
+        "arpa.home.example",
+    ] {
+        let (whole, written, rule) = zone(name);
+        assert!(!whole && !written, "{name}");
+        assert!(
+            rule.contains("the default for zones that can also exist publicly"),
+            "{rule}"
+        );
+        let (whole, written, rule) = zone(&format!("{name}, whole_names: true"));
+        assert!(whole && written, "{name}");
+        assert!(rule.contains("because of \"whole_names: true\""), "{rule}");
+    }
+    assert!(
+        zone("lan, lockdown: true")
+            .2
+            .starts_with("lan: in lockdown")
+    );
+
+    // One line, however many zones there are.
+    let many: String = (0..12).map(|n| format!("{{name: z{n}.lan}},")).collect();
+    let rules = seed(&format!("version: 1\nzones: [{many}]")).rules();
+    assert!(
+        rules.len() == 1 && rules[0].contains(", and 2 more: "),
+        "{rules:?}"
+    );
 }
 
 /// Text for notes and TXT records, with what YAML gives a meaning to.
@@ -574,27 +639,30 @@ fn random_seed() -> impl Strategy<Value = Option<Seed>> {
         data,
         prop::option::of(text()),
     );
-    let zones = prop::collection::vec((label(), any::<[bool; 2]>(), 0..500_u32), 1..3);
+    let zones = prop::collection::vec((label(), any::<[bool; 3]>(), 0..500_u32), 1..3);
     let entries = prop::collection::vec(entry, 0..8);
     (zones, entries, prop::option::of(text())).prop_map(|(zones, entries, note)| {
-        let zones = zones.into_iter().map(|(name, [lockdown, whole], ttl)| {
-            let zone: Name = format!("{name}.example.").parse().unwrap();
-            let entries = entries.iter().map(|(labels, ttl, data, note)| Entry {
-                name: format!("{}.{zone}", labels.join(".")).parse().unwrap(),
-                ttl: *ttl,
-                data: data.clone(),
-                ptr: true,
-                note: note.clone(),
+        let zones = zones
+            .into_iter()
+            .map(|(name, [lockdown, whole, home], ttl)| {
+                let parent = if home { "lan" } else { "example" };
+                let zone: Name = format!("{name}.{parent}.").parse().unwrap();
+                let entries = entries.iter().map(|(labels, ttl, data, note)| Entry {
+                    name: format!("{}.{zone}", labels.join(".")).parse().unwrap(),
+                    ttl: *ttl,
+                    data: data.clone(),
+                    ptr: true,
+                    note: note.clone(),
+                });
+                Zone {
+                    entries: entries.collect(),
+                    name: zone,
+                    lockdown,
+                    whole_names: lockdown || whole,
+                    ttl,
+                    note: note.clone(),
+                }
             });
-            Zone {
-                entries: entries.collect(),
-                name: zone,
-                lockdown,
-                whole_names: lockdown || whole,
-                ttl,
-                note: note.clone(),
-            }
-        });
         let parts = Parts {
             zones: zones.collect(),
             ..Parts::default()

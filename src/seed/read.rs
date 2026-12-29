@@ -9,7 +9,7 @@ use ipnet::IpNet;
 
 use super::{
     Allow, Blocking, Blocklist, DEFAULT_TTL, Data, Entry, Errors, FORMAT_VERSION, Parts, Resolver,
-    Reverse, Srv, Zone, is_private_domain, shown,
+    Reverse, Srv, Zone, is_home_only, shown,
     write::plain_name,
     yaml::{Key, Node, Value},
 };
@@ -449,9 +449,9 @@ fn zone(node: Node, errors: &mut Errors) -> Option<Located> {
     Some(Located {
         line,
         zone: Zone {
-            name,
             lockdown,
-            whole_names: lockdown || whole_names == Some(true),
+            whole_names: lockdown || whole_names.unwrap_or_else(|| is_home_only(&name)),
+            name,
             ttl,
             note,
             entries,
@@ -464,9 +464,10 @@ fn zone(node: Node, errors: &mut Errors) -> Option<Located> {
 /// would cut off half of the Internet.
 fn too_wide(name: &Name) -> Option<&'static str> {
     if name.num_labels() == 1 {
-        return (!is_private_domain(name)).then_some(
+        return (!is_home_only(name)).then_some(
             "a zone needs at least two parts, such as home.arpa, unless it is one of the names \
-             that are not used publicly: corp, home, internal, intranet, lan, local, private, test",
+             that exist only at home: corp, home, internal, intranet, lan, local, localdomain, \
+             private, test",
         );
     }
     let arpa = |zone: &str| Name::from_ascii(zone).is_ok_and(|zone| zone.zone_of(name));

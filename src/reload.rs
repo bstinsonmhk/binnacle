@@ -321,6 +321,9 @@ fn announce(seed: &Seed, before: Option<&Seed>) {
         blocklists = show(|seed| seed.blocklists().len()),
         "loaded the seed file"
     );
+    for rule in seed.rules() {
+        tracing::info!("seed file: {rule}");
+    }
     for warning in seed.warnings() {
         tracing::warn!("seed file: {warning}");
     }

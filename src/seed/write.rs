@@ -8,7 +8,7 @@ use std::fmt::{Display, Write as _};
 
 use hickory_proto::rr::Name;
 
-use super::{DEFAULT_TTL, Data, Entry, FORMAT_VERSION, Parts, Zone};
+use super::{DEFAULT_TTL, Data, Entry, FORMAT_VERSION, Parts, Zone, is_home_only};
 use crate::{
     block::Format,
     config::CacheConfig,
@@ -113,8 +113,8 @@ fn write_zone(page: &mut Page, zone: &Zone) {
     if zone.lockdown && !reverse::is_private(&zone.name) {
         page.line(4, "lockdown: true");
     }
-    if zone.whole_names && !zone.lockdown {
-        page.line(4, "whole_names: true");
+    if !zone.lockdown && zone.whole_names != is_home_only(&zone.name) {
+        page.line(4, format_args!("whole_names: {}", zone.whole_names));
     }
     if zone.ttl != DEFAULT_TTL {
         page.line(4, format_args!("ttl: {}", zone.ttl));

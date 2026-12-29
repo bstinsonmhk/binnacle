@@ -177,6 +177,35 @@ fn an_alias_can_lead_to_a_public_name_but_is_never_validated() {
     check_blocked(server, "www.remote.lab.", A);
 }
 
+/// Nobody else has these names, so public name servers are not told about them.
+#[test]
+fn names_that_exist_only_at_home_are_not_looked_up() {
+    for (more, asked) in [("", false), ("whole_names: false, ", true)] {
+        let files = Files::new();
+        let record = "{name: nas.home.arpa, type: A, value: 10.0.0.1}";
+        let zone = format!("{{name: home.arpa, {more}records: [{record}]}}");
+        let path = files.write("seed.yaml", &format!("version: 1\nzones: [{zone}]\n"));
+        let Some(lab) = start(Settings::new().arg(format!("--seed={path}")).launch()) else {
+            return;
+        };
+        let server = &lab.server;
+        check(server, "nas.home.arpa.", A, "NoError aa 10.0.0.1");
+        // The same for the client, but it depends on public DNS for it.
+        check(server, "nas.home.arpa.", AAAA, "NoError aa soa=home.arpa.");
+        let seen = lab.net.log().to_string();
+        assert_eq!(seen.contains("arpa"), asked, "{more}:\n{seen}");
+        let rule = if asked {
+            "because of"
+        } else {
+            "the default for zones that exist only at home"
+        };
+        assert_eq!(logged(server, rule), 1);
+        // Without lockdown, a name that is not listed is looked up all the same.
+        check(server, "x.home.arpa.", A, "NXDomain ad soa=.");
+        assert!(lab.net.log().to_string().contains("arpa"));
+    }
+}
+
 /// Otherwise anybody on the internet could aim a name at a device here.
 #[test]
 fn a_public_alias_to_a_local_name_gets_the_public_address() {
@@ -367,6 +396,13 @@ fn blocking_follows_the_file_and_never_stops_meanwhile() {
     check_blocked(server, "one.invalid.", A);
     let names = |path: &str| read_metric(server, metric::ENTRIES, &web.label(path));
     assert_eq!((names("/one"), names("/two")), (Some(2.0), Some(0.0)));
+    let log = server.log();
+    let kept = log.iter().filter(|it| it.contains("keeps blocking until"));
+    let kept: Vec<_> = kept.collect();
+    assert!(
+        kept.len() == 1 && kept[0].contains(&web.label("/one")),
+        "{kept:?}"
+    );
 
     web.publish("/three", domains(&["three.invalid"]));
     files.write(

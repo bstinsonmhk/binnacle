@@ -68,7 +68,7 @@ pub struct Zone {
     /// up publicly.
     pub lockdown: bool,
     /// Whether a name with records is local for every type, or only for the types it
-    /// has. Always so in lockdown.
+    /// has. Always so in lockdown, and by default in zones that exist only at home.
     pub whole_names: bool,
     /// The TTL of entries without one, and of negative answers.
     pub ttl: u32,
@@ -295,12 +295,12 @@ impl Seed {
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         for zone in self.zones.iter().filter(|zone| !zone.lockdown) {
-            if is_private_domain(&zone.name) {
+            if is_home_only(&zone.name) {
                 if !zone.whole_names {
                     warnings.push(format!(
                         "types that a name in {} does not have here are looked up publicly, \
                          where nobody has such names; that takes time and fails without the \
-                         Internet. \"whole_names: true\" or \"lockdown: true\" avoids it",
+                         Internet. Leave out \"whole_names: false\" to avoid it",
                         write::plain_name(&zone.name)
                     ));
                 }
@@ -320,6 +320,46 @@ impl Seed {
             }
         }
         warnings
+    }
+
+    /// Which rule applies to names in the zones, and why: one line for each rule in use.
+    pub fn rules(&self) -> Vec<String> {
+        const MOST: usize = 10;
+        type Applies = fn(&Zone) -> bool;
+        let rules: [(&str, Applies); 5] = [
+            (
+                "in lockdown, so names that are not listed do not exist",
+                |zone| zone.lockdown,
+            ),
+            (
+                "listed names are local for every type, the default for zones that exist only \
+                 at home",
+                |zone| !zone.lockdown && zone.whole_names && is_home_only(&zone.name),
+            ),
+            (
+                "listed names are local for every type, because of \"whole_names: true\"",
+                |zone| !zone.lockdown && zone.whole_names && !is_home_only(&zone.name),
+            ),
+            (
+                "only the listed types of a name are local, the default for zones that can \
+                 also exist publicly",
+                |zone| !zone.whole_names && !is_home_only(&zone.name),
+            ),
+            (
+                "only the listed types of a name are local, because of \"whole_names: false\"",
+                |zone| !zone.whole_names && is_home_only(&zone.name),
+            ),
+        ];
+        let line = |(rule, applies): (&str, Applies)| {
+            let zones: Vec<_> = self.zones.iter().filter(|zone| applies(zone)).collect();
+            let names = zones.iter().take(MOST);
+            let mut names: Vec<_> = names.map(|zone| write::plain_name(&zone.name)).collect();
+            if zones.len() > MOST {
+                names.push(format!("and {} more", zones.len() - MOST));
+            }
+            (!names.is_empty()).then(|| format!("{}: {rule}", names.join(", ")))
+        };
+        rules.into_iter().filter_map(line).collect()
     }
 
     /// The file in its canonical form: sorted, without comments and defaults.
@@ -400,24 +440,31 @@ fn shown(text: &str) -> String {
     format!("\"{short}\"")
 }
 
-/// Whether names under this one are never public: those reserved for it, and those that
-/// are so common in homes that they will not be given away (RFC 6761, RFC 6762
-/// appendix G, RFC 8375, and ICANN's decision on `internal`).
-fn is_private_domain(name: &Name) -> bool {
-    const PRIVATE: [&str; 9] = [
-        "corp.",
-        "home.",
-        "home.arpa.",
-        "internal.",
-        "intranet.",
-        "lan.",
-        "local.",
-        "private.",
-        "test.",
-    ];
-    PRIVATE
+/// Domains that exist only at home, with everything under them. Nobody has a public
+/// name there: the domain is set aside for homes and private networks (`home.arpa` by RFC 8375,
+/// `internal` by ICANN), for multicast DNS (`local`, RFC 6762) or for tests (`test`, RFC
+/// 6761), or it is so common in private networks that it will not be given away (`corp`
+/// and `home` by ICANN, the others in RFC 6762 appendix G or by habit).
+///
+/// `docs/seed.md` has the same list. A change to it changes what existing files mean.
+const HOME_ONLY: [&str; 10] = [
+    "corp",
+    "home",
+    "home.arpa",
+    "internal",
+    "intranet",
+    "lan",
+    "local",
+    "localdomain",
+    "private",
+    "test",
+];
+
+/// Whether a name is in one of the domains that exist only at home, or is one.
+fn is_home_only(name: &Name) -> bool {
+    HOME_ONLY
         .iter()
-        .any(|zone| Name::from_ascii(zone).is_ok_and(|zone| zone.zone_of(name)))
+        .any(|zone| Name::from_ascii(format!("{zone}.")).is_ok_and(|zone| zone.zone_of(name)))
 }
 
 /// A seed file that cannot be used, and everything that is wrong with it.

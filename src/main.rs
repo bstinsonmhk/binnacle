@@ -74,8 +74,12 @@ fn check_seed(path: &Path) -> ExitCode {
     for warning in seed.warnings() {
         eprintln!("{}: warning: {warning}", path.display());
     }
+    let mut rules = seed.rules().join("\n");
+    if !rules.is_empty() {
+        rules.push('\n');
+    }
     print(&format!(
-        "{}: good, hash {}: {} zones, {} records, {} allows, {} blocklists\n",
+        "{}: good, hash {}: {} zones, {} records, {} allows, {} blocklists\n{rules}",
         path.display(),
         seed.hash(),
         seed.zones().len(),
