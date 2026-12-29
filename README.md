@@ -233,7 +233,7 @@ Known limits:
 
 **Target:** on a standard GitHub-hosted runner (`ubuntu-24.04`, 4 virtual processors, 16 GB), with a million blocked names loaded, Binnacle answers at least **60,000 cached queries per second** with at most 0.1% lost, and at 10,000 per second 99% of the answers take **less than 0.25 ms**.
 
-All 20 measurements so far meet it: each reached at least 90,000 per second, and the slowest had 99% of the answers within 0.18 ms. Missing the target does not fail a build yet. That is planned for January 2027.
+All 25 measurements so far meet it: each reached at least 90,000 per second, and the slowest had 99% of the answers within 0.18 ms. Missing the target does not fail a build yet. That is planned for January 2027.
 
 **What a home needs is far less.** We estimate that 50 devices ask about 5 questions a second on average, and a few hundred in the busiest second. Somebody who waits for a page notices tens of milliseconds, so a few for an answer from the cache are enough. The first question for a name takes longer, because name servers on the internet have to be asked.
 

@@ -113,15 +113,15 @@ How it is measured:
 
 ### Results on GitHub's runners
 
-GitHub decides which processor a run gets. `cached` in the first 20 runs (four commits, 28 and 29 December 2026), each value the lowest and highest of the runs:
+GitHub decides which processor a run gets. `cached` in the first 25 runs (five commits, 28 and 29 December 2026), each value the lowest and highest of the runs:
 
 | Processor | Runs | p99 at 10,000/s, µs | Capacity /s | CPU µs/query | x yardstick | Std. dev. |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | AMD EPYC 9V74 | 5 | 50-65 | ≥ 90,000-135,000 | 18.2-23.4 | 1.75-1.83 | 1.8% |
-| AMD EPYC 7763 | 4 | 69-79 | ≥ 90,000 | 27.4-28.8 | 1.99-2.03 | 1.1% |
-| AMD EPYC 9V45 | 4 | 43-181 | ≥ 135,000-202,500 | 14.6-16.8 | 1.59-1.65 | 1.5% |
-| Intel Xeon 6975P-C | 4 | 54-144 | 242,000-248,000 | 17.4-18.6 | 1.61-1.79 | 4.1% |
-| Intel Xeon 8573C | 2 | 45-55 | 197,000 to ≥ 202,500 | 14.6-15.0 | 1.78-1.83 | 1.4% |
+| AMD EPYC 7763 | 5 | 69-79 | ≥ 90,000 | 27.4-28.8 | 1.99-2.03 | 1.0% |
+| AMD EPYC 9V45 | 5 | 43-181 | ≥ 135,000-202,500 | 14.6-16.8 | 1.59-1.65 | 1.4% |
+| Intel Xeon 6975P-C | 6 | 54-144 | 242,000-248,000 | 17.4-19.0 | 1.61-1.79 | 3.7% |
+| Intel Xeon 8573C | 3 | 45-59 | 165,000 to ≥ 202,500 | 14.6-18.2 | 1.78-1.83 | 1.2% |
 | Intel Xeon 8370C | 1 | 62 | ≥ 135,000 | 20.0 | 1.92 | - |
 
 ### What fails a run
@@ -136,8 +136,8 @@ GitHub decides which processor a run gets. `cached` in the first 20 runs (four c
 What they do not notice:
 
 - **Slower recursion or DNSSEC code.** Processor time per miss differs by up to 37% between runs on the same processor model, and most of the median is the fake name servers' delay.
-- **Small slowdowns.** Depending on the run, one of 5 to 18% can pass.
-- The limits rest on 4 or 5 runs for each model, so they may have to be corrected.
+- **Small slowdowns.** One of up to 18% can pass, depending on the processor and the run.
+- The limits rest on 3 to 6 runs for each model, so they may have to be corrected.
 
 **INCONCLUSIVE is never green.** It means that the machine was too busy, that the load generator could not reach the rate, or that there is no limit for the processor, so that nothing looked for a slowdown. The job "Performance result" gives one verdict for all runs of a commit. One that failed is enough to fail it. Otherwise it needs at least one that passed. After an inconclusive result, choose "Re-run all jobs" to get other machines.
 
