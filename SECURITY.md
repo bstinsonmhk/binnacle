@@ -35,6 +35,7 @@ Not in scope: features on the roadmap that do not exist yet, attacks that need c
 - DNSSEC validation is always on. The server refuses to start without it. Data that fails validation gets SERVFAIL, unless the client sets the CD bit to say that it checks for itself.
 - By default only loopback, private, shared and link-local addresses are answered.
 - Work is limited per query, per client and in total.
+- Public names that lead to private addresses are refused ("DNS rebinding" protection), except for those that the seed file names. The [reference](docs/reference.md#private-addresses-in-public-answers) lists the addresses.
 - Blocklists are fetched only over HTTPS and only from public addresses, unless you permit more.
 - By default, neither the log nor the metrics say who asked for what. The query log, query events and debug logging do, if you turn them on. Only the user that runs Binnacle can read the file of the query log, which is not encrypted.
 - The Rust code of this project contains no `unsafe`. Its dependencies do.
@@ -49,5 +50,5 @@ Not in scope: features on the roadmap that do not exist yet, attacks that need c
 - **It does not withstand a large flood.** The limits protect the process, not your network connection, and queries are dropped when it is overloaded.
 - **It does not check blocklists.** Their authors decide what is blocked, and could block names you need.
 - **Blocking is not a security boundary.** A device can use another DNS server, or connect to an address without asking for a name.
-- **It does not filter private addresses out of public answers** ("DNS rebinding" protection).
+- **It does not protect devices with public addresses from DNS rebinding.** Binnacle cannot tell that a public IPv6 address belongs to a device in your home.
 - **It is not safe as a public resolver.** Do not expose it to the internet.

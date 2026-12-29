@@ -39,6 +39,9 @@ allow:
   - {name: s.example.com, note: Needed by the TV app}
   - {name: "*.example.org"}
 
+private_answers:
+  - {name: "*.home.example.com", note: "Public names, address of Traefik"}
+
 blocklists:
   - {url: "https://lists.example/hosts", format: hosts, note: Ads}
 
@@ -56,6 +59,7 @@ Only `version` is required. Every entry of a list can have a `note` of up to 1,0
 | `zones` | Local zones, see below |
 | `reverse` | More networks whose addresses get names, see [Reverse lookups](#reverse-lookups). `network` is at least `/8` for IPv4 and `/32` for IPv6. |
 | `allow` | Names that are never blocked. `name` is one name, or `*.example.org` for that name and everything under it. |
+| `private_answers` | Public names that may lead to private addresses, written like those under `allow`. See [Private addresses in public answers](#private-addresses-in-public-answers). |
 | `blocklists` | `url`, and `format`: `auto` (default), `hosts` or `domains`. See [Blocking](reference.md#blocking). |
 | `blocking` | `response`: `null-address` (default) or `nxdomain`. `ttl`: seconds, default 2. |
 | `resolver` | `mode`: `recursive`, the only one so far. `serve_stale`: a time such as `90m` or `24h` (default), at most `30d`; `0s` turns it off. `prefetch`: default `false`. **A change needs a restart.** |
@@ -63,8 +67,8 @@ Only `version` is required. Every entry of a list can have a `note` of up to 1,0
 | Key of a zone | Meaning |
 | --- | --- |
 | `name` | The zone. At least two parts, unless it [exists only at home](#zones-that-exist-only-at-home), such as `lan`. |
-| `lockdown` | `true`: names that are not listed do not exist. Default: `false` |
-| `whole_names` | `true`: a listed name is local for every type. `false`: only for the types in the file. Default: `true` for zones that [exist only at home](#zones-that-exist-only-at-home), otherwise `false`. Lockdown includes `true`. |
+| `lockdown` | `true`: names that are not listed do not exist. Default: `false`. Has no effect in domains that are [never looked up](reference.md#names-that-are-never-looked-up), such as `home.arpa` and `lan`: there it is always on. |
+| `whole_names` | `true`: a listed name is local for every type. `false`: only for the types in the file. Default: `true` for zones that [exist only at home](#zones-that-exist-only-at-home), otherwise `false`. Lockdown includes `true`, so this has no effect either where lockdown is always on. |
 | `ttl` | Seconds, for records without their own and for "does not exist". Default: 60 |
 | `records` | The records |
 
@@ -76,7 +80,7 @@ Only `version` is required. Every entry of a list can have a `note` of up to 1,0
 | `ttl` | Seconds, 0 to 86400. Default: that of the zone |
 | `ptr` | `false`: no reverse lookup for this address. Only for A and AAAA. Default: `true` |
 
-`private_answers` and `forward` are reserved for later versions. Using them is an error.
+`forward` is reserved for a later version. Using it is an error.
 
 ## Rules
 
@@ -99,6 +103,8 @@ A name that is in no zone is looked up publicly, as always. For a name in a zone
 | Name is in the file, but not with this type | **looked up publicly** | no such record | no such record |
 | Name is not in the file | looked up publicly | looked up publicly | no such name |
 
+**Zones in `home.arpa`, `lan` and most other domains that [exist only at home](#zones-that-exist-only-at-home) always behave as in the last column,** whatever the file says, because names there are [never looked up](reference.md#names-that-are-never-looked-up).
+
 If public DNS says that a name does not exist, but it is in the file with another type, the answer is "no such record".
 
 **In a zone that also exists publicly, IPv6 can bypass a local address.** Example: `cloud.example.com` has a public A and a public AAAA record. The file has only an A record for it, with an address in your network. A device then gets your A record and the public AAAA record. If it prefers IPv6, it does not use your local address. A local AAAA record avoids that.
@@ -113,7 +119,7 @@ If public DNS says that a name does not exist, but it is in the file with anothe
 
 ### Zones that exist only at home
 
-In these domains, and everything under them, nobody has a public name. So `whole_names` is `true` there by default:
+In these domains, and everything under them, nobody has a public name. So nothing in them is ever [looked up publicly](reference.md#names-that-are-never-looked-up), except in `test`:
 
 | Domain | Why |
 | --- | --- |
@@ -126,18 +132,18 @@ In these domains, and everything under them, nobody has a public name. So `whole
 | `private` | as `intranet` |
 | `localdomain` | Not reserved, but the default of some systems |
 | `local` | Belongs to multicast DNS (RFC 6762). Most devices ask for such names by multicast and never ask Binnacle. If one does, it gets what is in the file. Better use another domain. |
-| `test` | Reserved for tests (RFC 6761) |
+| `test` | Reserved for tests (RFC 6761). Names that are not in the file are looked up. |
 
-Example: the zone `home.arpa` has only an A record for `nas.home.arpa`, and a device asks for AAAA. Binnacle answers "no such record" itself. With `whole_names: false` it would ask public name servers first. They would learn the name, and without the internet the lookup would take seconds and fail.
+Example: the zone `lan` has only an A record for `nas.lan`. If a device asks for AAAA, the answer is "no such record". If it asks for a mistyped `nsa.lan`, the answer is "no such name". Public name servers learn about neither, and both work without the internet.
 
-- **Only names in the file are covered.** Others, such as a mistyped `nsa.home.arpa`, are still looked up publicly. `lockdown: true` stops that too, and is the best choice for these zones.
-- **`whole_names: false` in the file is respected.** `--check-seed` and the log warn about it.
+- **`lockdown` and `whole_names` change nothing there.** These zones are always in lockdown. `--check-seed` and the log say so for each zone, and warn about `whole_names: false`.
+- **`test` is different:** `whole_names` is `true` by default, so listed names are local for every type. `whole_names: false` and `lockdown: true` work as in a public zone, and `--check-seed` and the log warn about the first. Subdomains of `localhost` can be zones too, and are always in lockdown.
 - The reverse zones of private networks also exist only at home. They are always in lockdown, see [Reverse lookups](#reverse-lookups). A reverse zone of a public network that you list under `zones` is treated like any public zone.
 - A domain of your own that you never registered, such as `myhouse.example`, is not recognised. Set `whole_names` or `lockdown` yourself.
 - `--check-seed` and the log say for each zone which rule applies, and why:
 
   ```text
-  home.arpa: listed names are local for every type, the default for zones that exist only at home
+  home.arpa, lan: names that are not listed do not exist, because nothing in this domain is ever looked up publicly, whatever "lockdown" and "whole_names" say
   example.com: only the listed types of a name are local, the default for zones that can also exist publicly
   ```
 
@@ -147,9 +153,32 @@ Example: the zone `home.arpa` has only an A record for `nas.home.arpa`, and a de
 
 **"Not in the file" includes names that exist publicly.** With an A record for `*.example.com`, the public address of `www.example.com` is hidden. Types that the wildcard does not have are still public, so TXT records for `_acme-challenge`, which certificates need, keep working. With `whole_names: true` or `lockdown: true` they do not. `--check-seed` and the log warn about such wildcards. To keep a public name, do not use a wildcard above it.
 
+### Private addresses in public answers
+
+If a public name leads to an address like `192.168.1.10`, Binnacle refuses the answer. The [reference](reference.md#private-addresses-in-public-answers) says why, and which addresses count. The names of your local zones are not affected, because their records are not public.
+
+**Example: public names for an ingress controller at home.** The public DNS of your domain has one record for all your services, `*.home.example.com A 192.168.1.20`. That is the address of Traefik, or another ingress controller, in your network. Without an exception, `grafana.home.example.com` and all the others stop working. This line in the seed file is all it takes:
+
+```yaml
+version: 1
+private_answers: [{name: "*.home.example.com", note: Traefik}]
+```
+
+It covers `home.example.com` and every name under it. It takes effect without a restart. Only do this for a domain of your own: whoever controls it can reach devices in your network through the browsers in it.
+
+**The alternative is a local zone.** List `*.home.example.com` there with the same address. Then the address is not looked up at all, and the names also work without the internet.
+
+What to know about exceptions:
+
+- **The name that a device asks for counts,** not the names that an alias leads to. If `www.example.net` is an alias for `nas.home.example.com`, both need an exception.
+- A local alias leads to a public name, so that public name needs the exception.
+- An entry under `allow` is only about blocklists. It is not an exception here.
+- Services that answer with addresses from `127.0.0.0/8` need one too, for example lists of spam senders that a mail server asks: `*.zen.spamhaus.org`.
+- `*.com` is an error, like a zone `com`.
+
 ### Reverse lookups
 
-As soon as there is a seed file, Binnacle answers reverse lookups for `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` and `fc00::/7` itself, and for the networks under `reverse`. An address in them that is not in the file has no name. Such questions are never sent out.
+Binnacle answers reverse lookups for private networks itself: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`, and those under `reverse`. An address in them that is not in the file has no name. Such questions are never sent out. (Nor are those for [some other networks](reference.md#names-that-are-never-looked-up). To get names for one of them, such as `100.64.0.0/10`, which Tailscale uses, add it to `reverse`.)
 
 - Every A and AAAA record in these networks gives its address a name. If several names have the same address, a lookup returns all of them. Leave one out with `ptr: false`. More than 100 names for one address are an error, unless you write a PTR record for it by hand.
 - To write a name by hand, add a PTR record. It replaces the generated ones for that address:
@@ -176,7 +205,7 @@ Binnacle reads the file every 2 seconds and uses a change when two readings in a
 
 - **All changes take effect together.** Each query is answered from the old file or the new one, never from a mix.
 - **Kubernetes:** mount the whole volume, not a single file with `subPath`, which is never updated. Kubernetes itself takes up to a minute or so to deliver a changed `ConfigMap`.
-- **For a plain file, write a new one and rename it over the old one.** Many editors do that. If a program writes the file slowly and stops at the end of a line for more than 2 seconds, the part that is there can be a valid file with records missing. The log shows how many zones, records, allows and lists there are and how many there were before.
+- **For a plain file, write a new one and rename it over the old one.** Many editors do that. If a program writes the file slowly and stops at the end of a line for more than 2 seconds, the part that is there can be a valid file with records missing. The log shows how many entries of each kind there are and how many there were before.
 - **If you replace a blocklist, the old one keeps blocking until the new one has been downloaded.** If that never works, the old one blocks until the next restart. One warning in the log names the old list, and `binnacle_blocklist_names` shows both: the old list with its names, the new one with 0. After a restart, only the new list is used, so nothing is blocked by either until it can be downloaded. If you remove a list without adding another, it is gone at once.
 
 ### If the file is broken

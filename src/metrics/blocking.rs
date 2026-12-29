@@ -28,7 +28,7 @@ use prometheus_client::{
 
 use crate::{
     block::{Blocklists, FetchResult, ListStatus},
-    pipeline::{Outcome, QueryRecord, Verdict},
+    pipeline::{QueryRecord, Stage, Verdict},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, EncodeLabelSet)]
@@ -134,7 +134,7 @@ impl BlockingMetrics {
         if record.policy.verdict == Verdict::Allowed {
             self.allowed.inc();
         }
-        if record.outcome == Outcome::Blocked
+        if record.stage == Stage::Blocklist
             && let Some(list) = &record.list
         {
             let list = Arc::clone(list);

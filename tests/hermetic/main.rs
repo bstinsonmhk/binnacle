@@ -41,6 +41,7 @@ mod hostile_lists;
 mod limits;
 mod listener;
 mod metrics;
+mod private_answers;
 mod query_log;
 mod recursion;
 mod refresh;

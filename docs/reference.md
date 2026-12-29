@@ -122,6 +122,36 @@ Most devices do not validate and trust the resolver, so they accept all of these
 
 DS and DNSKEY queries for names in a local zone get the public answer, except in lockdown. A DS query for the zone's own name always does, because that record belongs to the zone above.
 
+### Names that are never looked up
+
+Public DNS knows nothing about these names. Some are reserved, and others, such as `lan`, are only common at home. A question would only tell strangers what is in use at home, so Binnacle answers it itself, also without a seed file:
+
+| Name, and everything under it | Answer |
+| --- | --- |
+| `localhost` | `127.0.0.1` and `::1` |
+| `home.arpa`, `internal`, `lan`, `home`, `corp`, `intranet`, `private`, `localdomain`, `local`, `onion` | No such name |
+| Reverse lookups for private addresses: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7` | No such name |
+| Reverse lookups for loopback, link-local and other special addresses: `0.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `255.255.255.255`, `::`, `::1`, `fe80::/10` | `localhost` for `127.0.0.1` and `::1`, otherwise no such name |
+
+- **Your own names win.** A zone or record in the seed file is used first, for example `nas.home.arpa`. What is not in the file does not exist.
+- **Blocklists are not asked** about these names.
+- **One question still goes out:** DS for exactly one of these zones, such as `home.arpa` itself. A client that validates needs the answer of the zone above, and it contains no name from your home.
+- **`test`, `invalid` and `example` are looked up,** although they are reserved too (RFC 6761). They are for tests and documentation, so they do not tell what is in use at home. For `test`, a zone with `lockdown: true` in the seed file stops it.
+- **A domain of your own that is not in this list** is looked up. If you never registered it, make it a zone with `lockdown: true` in the seed file.
+- If a public name is an alias for one of these names, the resolver still looks for the target publicly. Whoever wrote the alias knows that name already.
+
+## Private addresses in public answers
+
+**An answer from public DNS that contains a private address is refused.** Otherwise the owner of a web page could let the page's own name lead to a device in your home, and the browser of anybody who opens the page would let it talk to that device ("DNS rebinding").
+
+- **These addresses count:** `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.168.0.0/16`, `255.255.255.255`, `::/96`, `64:ff9b:1::/48`, `fc00::/7`, `fe80::/10` and `fec0::/10`, and the IPv4 ones also when they are written as IPv6 addresses (`::ffff:0:0/96`, `64:ff9b::/96`). They count in A and AAAA records and as hints in HTTPS and SVCB records.
+- **One is enough,** even if there are public addresses in the same answer.
+- **The client hears "no such record",** with the extended error 15 (Blocked), for as long as `--block-ttl` says.
+- **Exceptions** are in the [seed file](seed.md#private-addresses-in-public-answers). They take effect without a restart. There is no switch for all names.
+- **To find out which names were refused,** look at the [query log](#query-log), at events, or at debug messages. The normal log only warns that it happened, once an hour at most, because it never says what was asked for. `binnacle_private_answers_refused_total` counts them.
+
+**It does not protect devices with public addresses.** Most devices with IPv6 have one, and Binnacle cannot know that it belongs to your home. A firewall that blocks connections from outside does not help here, because the browser is inside. Devices should ask for a password.
+
 ## Limits
 
 They are constants in the code. None of these can be configured yet. "One client" means one IPv4 address, or one IPv6 `/64` network.
@@ -222,7 +252,7 @@ sqlite3 -readonly query-log.sqlite3 \
 | `client`, `protocol` | Address; `udp` or `tcp` |
 | `name`, `type` | What was asked. Odd bytes in names are escaped as `\DDD`. If that makes a name longer than 255 characters, its first labels are left out and it begins with `(cut)`. No host name is that long. |
 | `rcode` | `NOERROR`, `NXDOMAIN`, `SERVFAIL`, ... |
-| `outcome` | `answered`, `blocked`, `allowed` (an allow rule matched, then answered; `cache` says from where), `cached`, `failed` |
+| `outcome` | `answered`, `blocked` (by a blocklist; or, if `cache` is not NULL, because of a [private address](#private-addresses-in-public-answers)), `allowed` (an allow rule matched, then answered; `cache` says from where), `cached`, `failed` |
 | `list`, `allow` | [Label](#blocking) of the first blocklist that has the name, and the allow rule that matched, or NULL. An allowed name can have both, so look at `outcome` to see what was blocked. |
 | `cache` | `hit`, `stale`, `miss`, `remembered_failure`, or NULL if the cache was not asked |
 | `dnssec` | `secure`, `insecure`, `bogus`, `unchecked` |
@@ -320,6 +350,7 @@ Every DNS request that is read is counted once: in `binnacle_queries_total` if i
 | `binnacle_upstream_servers_skipped_total` | counter | |
 | `binnacle_blocked_queries_total` | counter | `list`: the [label](#blocking) of the first list that has the name |
 | `binnacle_allowed_queries_total` | counter | |
+| `binnacle_private_answers_refused_total` | counter | |
 | `binnacle_blocklist_names`, `binnacle_blocklist_bytes` | gauge | `list` |
 | `binnacle_blocklist_rejected_entries` | gauge | `list` |
 | `binnacle_blocklist_age_seconds` | gauge | `list`. Missing if there is no copy. |
@@ -350,6 +381,7 @@ A query for an allowed name has the outcome `answered` or `cached`, like any oth
 - `binnacle_requests_rejected_total{reason="client_not_allowed"}` grows if one of your devices is not in an allowed network.
 - `binnacle_resolutions_shed_over_share_total` grows if one client, or a forwarder, has used up its share of lookups.
 - `binnacle_cache_lookups_total{result="stale"}` grows if expired answers are in use because name servers fail or are slow. For all names at once, check the internet connection.
+- `binnacle_private_answers_refused_total` grows if public names lead to [private addresses](#private-addresses-in-public-answers). If one of your services stopped working, it may need an exception.
 - `binnacle_query_failures_total{reason="dnssec_bogus"}` grows if answers fail validation. A sudden jump for all names points to intercepted DNS.
 - `binnacle_seed_last_load_success` is 0 if the seed file as it is now is not in use, because something is wrong with it.
 - `binnacle_query_log_up` is 0 if the query log does not work, for example because the disk is full.

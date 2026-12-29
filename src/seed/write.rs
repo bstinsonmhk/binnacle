@@ -49,13 +49,18 @@ pub fn canonical(parts: &Parts) -> String {
         page.line(2, format_args!("- network: {network}"));
         page.note(4, reverse.note.as_ref());
     }
-    if !parts.allow.is_empty() {
-        page.line(0, "allow:");
-    }
-    for allow in &parts.allow {
-        let name = scalar(&allow.rule.to_string());
-        page.line(2, format_args!("- name: {name}"));
-        page.note(4, allow.note.as_ref());
+    for (key, rules) in [
+        ("allow:", &parts.allow),
+        ("private_answers:", &parts.private_answers),
+    ] {
+        if !rules.is_empty() {
+            page.line(0, key);
+        }
+        for allow in rules {
+            let name = scalar(&allow.rule.to_string());
+            page.line(2, format_args!("- name: {name}"));
+            page.note(4, allow.note.as_ref());
+        }
     }
     if !parts.blocklists.is_empty() {
         page.line(0, "blocklists:");

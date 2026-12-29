@@ -39,6 +39,8 @@ pub enum Stage {
     Cache,
     /// Recursion or forwarding.
     Resolver,
+    /// The last two answered, but with a private address, which was refused.
+    PrivateAnswers,
 }
 
 /// Where the content of a reply came from, as the query log shows it.
@@ -111,7 +113,8 @@ pub enum Origin {
 pub enum Outcome {
     /// Answered from the local zone or by resolving, NXDOMAIN included.
     Answered,
-    /// Answered by the blocklist.
+    /// Answered by the blocklist, or refused because of a private address.
+    /// [`QueryRecord::stage`] says which.
     Blocked,
     /// Matched by an allow rule and then answered, from the cache or by resolving.
     /// [`QueryRecord::cache`] says which. A query that an allow rule matches and
@@ -197,7 +200,7 @@ impl QueryContext {
             stage,
             source: match stage {
                 Stage::LocalZone => Source::Local,
-                Stage::Blocklist => Source::Policy,
+                Stage::Blocklist | Stage::PrivateAnswers => Source::Policy,
                 Stage::Cache => Source::Cache,
                 Stage::Resolver => Source::Recursion,
             },

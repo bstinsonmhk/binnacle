@@ -80,25 +80,30 @@ impl BlockedAnswer {
         let mut reply = Reply::empty(response_code).with_error(ExtendedError::Blocked);
         match data {
             Some(data) => reply.answers.push(record(data)),
-            // Without an SOA record clients would not keep the answer at all
-            // (RFC 2308 section 5), and ask again at once. It belongs to the name
-            // itself, so that it says nothing about the rest of the zone.
-            None => {
-                let nobody = Name::from_labels(SOA_NAME).unwrap_or_default();
-                let soa = SOA::new(
-                    nobody.clone(),
-                    nobody,
-                    1,
-                    SOA_REFRESH,
-                    SOA_RETRY,
-                    SOA_EXPIRE,
-                    self.ttl,
-                );
-                reply.authorities.push(record(RData::SOA(soa)));
-            }
+            None => reply.authorities.push(no_record(question, self.ttl)),
         }
         reply
     }
+}
+
+/// The SOA record for an answer that says "no such record" or "no such name" although
+/// that is not so.
+///
+/// Without one, clients would not keep the answer at all (RFC 2308 section 5), and ask
+/// again at once. It belongs to the name itself, so that it says nothing about the rest
+/// of the zone.
+pub(super) fn no_record(question: &Question, ttl: u32) -> Record {
+    let nobody = Name::from_labels(SOA_NAME).unwrap_or_default();
+    let soa = SOA::new(
+        nobody.clone(),
+        nobody,
+        1,
+        SOA_REFRESH,
+        SOA_RETRY,
+        SOA_EXPIRE,
+        ttl,
+    );
+    Record::from_rdata(Name::from(&question.name), ttl, RData::SOA(soa))
 }
 
 /// Answers queries for names that a blocklist matches.

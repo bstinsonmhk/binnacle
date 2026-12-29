@@ -122,7 +122,7 @@ pub enum ExtendedError {
     NsecMissing = 12,
     /// An earlier failure, remembered for a few seconds.
     CachedError = 13,
-    /// The name is on a blocklist.
+    /// The name is on a blocklist, or its public answer has a private address.
     Blocked = 15,
     /// This client may not use this server.
     Prohibited = 18,

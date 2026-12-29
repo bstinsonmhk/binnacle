@@ -18,7 +18,7 @@ const PRIVATE: [IpNet; 4] = [
     )),
 ];
 
-const fn v4(octets: [u8; 4], prefix: u8) -> IpNet {
+pub(super) const fn v4(octets: [u8; 4], prefix: u8) -> IpNet {
     let [a, b, c, d] = octets;
     IpNet::V4(Ipv4Net::new_assert(Ipv4Addr::new(a, b, c, d), prefix))
 }

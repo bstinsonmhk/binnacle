@@ -32,6 +32,7 @@ use ring::digest::{SHA256, digest};
 use crate::{
     block::{AllowRule, Source},
     pipeline::BlockedForm,
+    zone::is_reserved,
 };
 
 /// The version of the format that this program reads.
@@ -52,6 +53,7 @@ pub struct Seed {
     zones: Vec<Zone>,
     reverse: Vec<Reverse>,
     allow: Vec<Allow>,
+    private_answers: Vec<Allow>,
     blocklists: Vec<Blocklist>,
     blocking: Blocking,
     resolver: Resolver,
@@ -76,6 +78,13 @@ pub struct Zone {
     pub note: Option<String>,
     /// Its records.
     pub entries: Vec<Entry>,
+}
+
+impl Zone {
+    /// Whether nothing in the zone is ever looked up publicly.
+    fn is_closed(&self) -> bool {
+        self.lockdown || is_reserved(&self.name)
+    }
 }
 
 /// All values of one name and type.
@@ -146,7 +155,7 @@ pub struct Reverse {
     pub note: Option<String>,
 }
 
-/// A name that is never blocked.
+/// A name that is never blocked, or that may have private addresses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Allow {
     /// The name, with or without everything under it.
@@ -188,6 +197,7 @@ struct Parts {
     zones: Vec<Zone>,
     reverse: Vec<Reverse>,
     allow: Vec<Allow>,
+    private_answers: Vec<Allow>,
     blocklists: Vec<Blocklist>,
     blocking: Blocking,
     resolver: Resolver,
@@ -254,6 +264,7 @@ impl Seed {
             zones: parts.zones,
             reverse: parts.reverse,
             allow: parts.allow,
+            private_answers: parts.private_answers,
             blocklists: parts.blocklists,
             blocking: parts.blocking,
             resolver: parts.resolver,
@@ -275,6 +286,11 @@ impl Seed {
     /// Names that are never blocked.
     pub fn allow(&self) -> &[Allow] {
         &self.allow
+    }
+
+    /// Public names that may lead to private addresses.
+    pub fn private_answers(&self) -> &[Allow] {
+        &self.private_answers
     }
 
     /// Blocklists.
@@ -315,7 +331,13 @@ impl Seed {
         let mut warnings = Vec::new();
         for zone in self.zones.iter().filter(|zone| !zone.lockdown) {
             if is_home_only(&zone.name) {
-                if !zone.whole_names {
+                if !zone.whole_names && zone.is_closed() {
+                    warnings.push(format!(
+                        "\"whole_names: false\" has no effect in {}, because nothing in this \
+                         domain is ever looked up publicly",
+                        write::plain_name(&zone.name)
+                    ));
+                } else if !zone.whole_names {
                     warnings.push(format!(
                         "types that a name in {} does not have here are looked up publicly, \
                          where nobody has such names; that takes time and fails without the \
@@ -323,6 +345,9 @@ impl Seed {
                         write::plain_name(&zone.name)
                     ));
                 }
+                continue;
+            }
+            if zone.is_closed() {
                 continue;
             }
             for entry in zone.entries.iter().filter(|it| it.name.is_wildcard()) {
@@ -345,28 +370,33 @@ impl Seed {
     pub fn rules(&self) -> Vec<String> {
         const MOST: usize = 10;
         type Applies = fn(&Zone) -> bool;
-        let rules: [(&str, Applies); 5] = [
+        let rules: [(&str, Applies); 6] = [
             (
                 "in lockdown, so names that are not listed do not exist",
                 |zone| zone.lockdown,
             ),
             (
+                "names that are not listed do not exist, because nothing in this domain is ever \
+                 looked up publicly, whatever \"lockdown\" and \"whole_names\" say",
+                |zone| !zone.lockdown && is_reserved(&zone.name),
+            ),
+            (
                 "listed names are local for every type, the default for zones that exist only \
                  at home",
-                |zone| !zone.lockdown && zone.whole_names && is_home_only(&zone.name),
+                |zone| !zone.is_closed() && zone.whole_names && is_home_only(&zone.name),
             ),
             (
                 "listed names are local for every type, because of \"whole_names: true\"",
-                |zone| !zone.lockdown && zone.whole_names && !is_home_only(&zone.name),
+                |zone| !zone.is_closed() && zone.whole_names && !is_home_only(&zone.name),
             ),
             (
                 "only the listed types of a name are local, the default for zones that can \
                  also exist publicly",
-                |zone| !zone.whole_names && !is_home_only(&zone.name),
+                |zone| !zone.is_closed() && !zone.whole_names && !is_home_only(&zone.name),
             ),
             (
                 "only the listed types of a name are local, because of \"whole_names: false\"",
-                |zone| !zone.whole_names && is_home_only(&zone.name),
+                |zone| !zone.is_closed() && !zone.whole_names && is_home_only(&zone.name),
             ),
         ];
         let line = |(rule, applies): (&str, Applies)| {
@@ -387,6 +417,7 @@ impl Seed {
             zones: self.zones.clone(),
             reverse: self.reverse.clone(),
             allow: self.allow.clone(),
+            private_answers: self.private_answers.clone(),
             blocklists: self.blocklists.clone(),
             blocking: self.blocking,
             resolver: self.resolver,
@@ -405,6 +436,8 @@ impl Parts {
         }
         self.reverse.sort_by_key(|reverse| reverse.network);
         self.allow.sort_by_key(|allow| allow.rule.to_string());
+        self.private_answers
+            .sort_by_key(|allow| allow.rule.to_string());
         self.blocklists
             .sort_by(|a, b| a.source.url.cmp(&b.source.url));
     }
@@ -469,7 +502,8 @@ fn shown(text: &str) -> String {
 ///   and `private`.
 ///
 /// `docs/seed.md` has the same list. A change to it changes what existing files mean.
-const HOME_ONLY: [&str; 10] = [
+/// All but `test` are never looked up publicly, see [`is_reserved`].
+pub(crate) const HOME_ONLY: [&str; 10] = [
     "corp",
     "home",
     "home.arpa",

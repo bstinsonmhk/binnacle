@@ -3,7 +3,7 @@ use std::{fmt::Write as _, path::Path};
 use proptest::prelude::*;
 
 use super::*;
-use crate::zone::Zones;
+use crate::{block::AllowRules, zone::Zones};
 
 fn parse(text: &str) -> Result<Seed, String> {
     Seed::parse(text.as_bytes(), Path::new("seed.yaml")).map_err(|error| error.to_string())
@@ -50,6 +50,9 @@ reverse:
 allow:
   - {name: s.example.com, note: Needed by the TV app}
   - {name: "*.example.org"}
+private_answers:
+  - {name: "*.home.example.com", note: Traefik}
+  - {name: zen.example.org}
 blocklists:
   - {url: "https://lists.example/hosts?a=b", format: hosts, note: Ads}
   - url: https://lists.example/auto
@@ -98,6 +101,9 @@ fn everything_in_the_format_is_read() {
     );
     assert_eq!(seed.records(), 8);
     assert_eq!(seed.allow().len(), 2);
+    let exempt = seed.private_answers();
+    assert_eq!(exempt.len(), 2);
+    assert_eq!(exempt[0].note.as_deref(), Some("Traefik"));
     assert_eq!(seed.blocklists().len(), 2);
     assert_eq!(seed.resolver().serve_stale, Some(Duration::from_secs(5400)));
     assert_eq!(seed.blocking().response, Some(BlockedForm::NxDomain));
@@ -110,6 +116,35 @@ fn the_example_in_the_documentation_is_good() {
     let (example, _) = rest.split_once("```").unwrap();
     let seed = seed(example);
     assert_eq!((seed.records(), seed.warnings().len()), (7, 0));
+}
+
+/// The usual reason for an exception: a public wildcard for an ingress controller.
+#[test]
+fn the_exception_in_the_documentation_covers_what_it_says() {
+    let text = include_str!("../../docs/seed.md");
+    let (_, rest) = text
+        .split_once("### Private addresses in public answers")
+        .unwrap();
+    let (_, rest) = rest.split_once("```yaml\n").unwrap();
+    let (example, _) = rest.split_once("```").unwrap();
+    let seed = seed(example);
+    let rules: AllowRules = seed
+        .private_answers()
+        .iter()
+        .map(|it| it.rule.clone())
+        .collect();
+    for (name, exempt) in [
+        ("grafana.home.example.com.", true),
+        ("a.b.home.example.com.", true),
+        ("home.example.com.", true),
+        ("example.com.", false),
+    ] {
+        assert_eq!(
+            rules.find(&name.parse().unwrap()).is_some(),
+            exempt,
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -218,7 +253,14 @@ fn mistakes_are_reported_with_their_line() {
             "seed.yaml:4: the zone LAN is in line 3",
         ),
         ("version: 1\nforward: []", "reserved for forwarding"),
-        ("version: 1\nprivate_answers: []", "DNS rebinding"),
+        (
+            "version: 1\nprivate_answers: [{name: '*.com'}]",
+            "at least two parts",
+        ),
+        (
+            "version: 1\nprivate_answers: [{name: a.example}, {name: A.example}]",
+            "a.example is in line 2 already",
+        ),
         ("version: 1\nallow: [&a {name: a.example}]", "anchors"),
         (
             "version: 1\nallow: [{name: &a a.example, note: *a}]",
@@ -538,8 +580,15 @@ fn warnings_name_what_is_probably_not_wanted() {
     assert!(warnings("example.com").contains("for type A"));
     assert!(warnings("example.com, whole_names: true").contains("_acme-challenge"));
     assert_eq!(warnings("example.com, lockdown: true"), "");
-    assert!(warnings("home.arpa, whole_names: false").contains("fails without the"));
-    assert_eq!(warnings("home.arpa"), "");
+    assert!(warnings("a.test, whole_names: false").contains("fails without the"));
+    assert_eq!(warnings("a.test"), "");
+    assert_eq!(warnings("a.localhost"), "");
+    for name in ["lan", "home.arpa"] {
+        assert_eq!(warnings(name), "");
+        assert_eq!(warnings(&format!("{name}, lockdown: true")), "");
+        let found = warnings(&format!("{name}, whole_names: false"));
+        assert!(found.contains("has no effect in"), "{found}");
+    }
 }
 
 #[test]
@@ -555,6 +604,7 @@ fn whole_names_are_the_default_only_where_nothing_is_public() {
             seed.rules().join("\n"),
         )
     };
+    let seed_name = |name: &str| Name::from_ascii(format!("{name}.")).unwrap();
     let documentation = include_str!("../../docs/seed.md");
     let (_, list) = documentation
         .split_once("### Zones that exist only at home")
@@ -565,13 +615,22 @@ fn whole_names_are_the_default_only_where_nothing_is_public() {
         for name in [name.to_owned(), format!("A.b.{name}"), name.to_uppercase()] {
             let (whole, written, rule) = zone(&name);
             assert!(whole && !written, "{name}");
+            // Then neither matters.
+            let reserved = is_reserved(&seed_name(&name));
+            assert_eq!(reserved, !name.to_lowercase().ends_with("test"), "{name}");
+            let never = "nothing in this domain is ever looked up";
+            let expected = "the default for zones that exist only at home";
             assert!(
-                rule.contains("the default for zones that exist only at home"),
+                rule.contains(if reserved { never } else { expected }),
                 "{rule}"
             );
             let (whole, written, rule) = zone(&format!("{name}, whole_names: false"));
             assert!(!whole && written, "{name}");
-            assert!(rule.contains("because of \"whole_names: false\""), "{rule}");
+            let expected = "because of \"whole_names: false\"";
+            assert!(
+                rule.contains(if reserved { never } else { expected }),
+                "{rule}"
+            );
         }
         assert!(list.contains(&format!("| `{name}` |")), "{name}");
         assert!(name.contains('.') || refused.contains(name), "{name}");
