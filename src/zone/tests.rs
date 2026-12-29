@@ -338,6 +338,28 @@ fn addresses_in_private_networks_have_names() {
     }
 }
 
+/// The generated record alone, and then with one written by hand for the same address.
+#[test]
+fn a_handwritten_ptr_record_wins_over_a_generated_one() {
+    let home = "version: 1\nzones:\n- name: home.arpa\n  records:\n  - {name: nas.home.arpa, \
+                type: A, value: 192.168.1.1}\n";
+    let by_hand = "- name: 1.168.192.in-addr.arpa\n  records:\n  - \
+                   {name: 1.1.168.192.in-addr.arpa, type: PTR, value: router.home.arpa}\n";
+    for (text, expected) in [
+        (home.to_owned(), "nas.home.arpa."),
+        (format!("{home}{by_hand}"), "router.home.arpa."),
+    ] {
+        let zones = Zones::new(&Seed::parse(text.as_bytes(), Path::new("x")).unwrap());
+        let found = summary(zones.answer(&Question {
+            name: "1.1.168.192.in-addr.arpa.".parse().unwrap(),
+            record_type: T::PTR,
+            class: DNSClass::IN,
+        }));
+        let expected = format!("No Error 1.1.168.192.in-addr.arpa. 60 {expected}");
+        assert_eq!(found, expected);
+    }
+}
+
 #[test]
 fn an_empty_configuration_passes_everything() {
     let question = |name: &str| Question {
