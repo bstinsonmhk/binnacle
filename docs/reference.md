@@ -133,7 +133,7 @@ Answers are kept for as long as their TTL says, within these limits. Times are i
 | `--cache-max-mib` | 32 MiB | 1 to 65,536 | Room for about 20,000 ordinary answers. In a simulation of a home with 100,000 queries a day, more room gained nothing. A quarter of it lost 2 points of hit rate. |
 | `--cache-min-ttl` | 0 | 0 to 3600 | Does what the owner of a name asked for. Short TTLs often mean that an address is about to move. Unbound has the same default. |
 | `--cache-max-ttl` | 86400, one day | 1 to 604,800 | A wrong answer that its owner has corrected is gone after a day. Unbound and PowerDNS have the same default, BIND a week. |
-| `--cache-max-negative-ttl` | 900, 15 minutes | 0 to 86,400 | For "does not exist". A name that you looked up before you created it works after 15 minutes at the latest. Unbound and PowerDNS allow an hour, BIND three. |
+| `--cache-max-negative-ttl` | 900, 15 minutes | 0 to 86,400 | For "does not exist". A home notices the wait more than the extra lookups. See [Names that do not exist](#names-that-do-not-exist). Unbound and PowerDNS allow an hour, BIND three. |
 | `--cache-max-failure-ttl` | 30 | 1 to 300 | Longest pause before a name that keeps failing is tried again. The first is 5 seconds (or this, if it is less), and each is twice the one before. |
 | `--serve-stale` | 86400, one day | 0 or more | See [Expired answers](#expired-answers) |
 | `--prefetch` | off | | See [Refreshing early](#refreshing-early) |
@@ -154,6 +154,16 @@ These are fixed:
 - **If the cache is full,** answers that are asked for often stay, and a name that was asked for once makes room. The TTL plays no part in that.
 
 **Memory:** the budget covers the answers, by estimate, and is never exceeded. Because freed memory is not always returned, allow twice the budget: with 32 MiB and hostile answers, the process grew by up to 59 MiB. The resolver's own caches come on top. They are limited by number of entries, not by bytes, so give the process a memory limit if untrusted devices can use it.
+
+### Names that do not exist
+
+**If a name is found missing, that is remembered for up to 15 minutes.** The same goes for a name that exists but has no record of the type asked for.
+
+For example, you open `wiki.example.com` before its public DNS record exists, and create the record a minute later. Until 15 minutes after the first lookup, Binnacle can still answer that there is no such name. After that it asks again and finds the record. If you create the record before anybody asks for it, there is no wait.
+
+- **A zone's own shorter limit wins.** It is the smaller of the TTL of the zone's SOA record and the last number in that record. With 300 there, the wait is at most 5 minutes. A longer one is cut to 15 minutes.
+- **To change it,** use `--cache-max-negative-ttl SECONDS` or `BINNACLE_CACHE_MAX_NEGATIVE_TTL`. A lower value means a shorter wait and more lookups of missing names. With 0, nothing of this kind is remembered.
+- **To end the wait now,** restart Binnacle. That empties the whole cache.
 
 ### Expired answers
 

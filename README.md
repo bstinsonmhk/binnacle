@@ -22,7 +22,7 @@ Even once Binnacle is finished, these remain the better choice if one server is 
 - DNSSEC validation, always on.
 - Blocking names from lists that you name, with exceptions. Nothing is blocked by default.
 - A log of all queries in an SQLite file, and as JSON on stdout. Both are off by default.
-- A cache in memory.
+- A cache in memory. It also remembers for up to 15 minutes that a name [does not exist](#a-name-you-have-just-created).
 - A list of networks whose clients are answered. Everybody else is refused.
 - Limits on the work that one client or one query can cause.
 - Prometheus metrics and health endpoints.
@@ -117,7 +117,15 @@ There is no Helm chart yet.
 | `BINNACLE_PREFETCH` | `true` looks up a name again when it is asked for shortly before its answer expires, like `--prefetch` | `false` |
 | `RUST_LOG` | What to log, to stderr | `info` |
 
-The flags for normal use are `--allow-client` (see [Exposing it safely](#exposing-it-safely)) `--serve-stale`, `--prefetch` and limits on size and TTLs (see [the cache](docs/reference.md#cache), also for their variables), and those for [blocking](#blocking) and the [query log](#logs-and-privacy). `binnacle-dns --help` lists them all. The ones it calls "for testing" are not for home use. Every flag, limit and metric is in [docs/reference.md](docs/reference.md).
+The flags for normal use are `--allow-client` (see [Exposing it safely](#exposing-it-safely)), `--serve-stale`, `--prefetch` and limits on size and TTLs (see [the cache](docs/reference.md#cache), also for their variables), and those for [blocking](#blocking) and the [query log](#logs-and-privacy). `binnacle-dns --help` lists them all. The ones it calls "for testing" are not for home use. Every flag, limit and metric is in [docs/reference.md](docs/reference.md).
+
+### A name you have just created
+
+**A name that was found missing is remembered as missing for up to 15 minutes.** Say you open `wiki.example.com`, notice that it has no public DNS record, and create one a minute later. Binnacle can go on saying that the name does not exist until 15 minutes after you first asked. If the zone sets a shorter time, that applies.
+
+To wait less, start Binnacle with `--cache-max-negative-ttl 60` or set `BINNACLE_CACHE_MAX_NEGATIVE_TTL=60`, in seconds. Missing names are then looked up more often. To stop waiting right now, restart Binnacle, which empties the cache.
+
+### Listen addresses
 
 The default DNS address is IPv4 only. For IPv6, list an IPv6 address as well, such as `192.168.1.10:53,[fd00::10]:53`.
 
