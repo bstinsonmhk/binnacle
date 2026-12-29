@@ -23,7 +23,7 @@ BINNACLE_TEST_SUBJECT=unbound cargo test --test hermetic
 | `live.yml` | Compares the container with Unbound on real names | relevant pushes to `main`, `claude/...` and `fix/...`, daily on `main`, and by hand. Never for pull requests |
 | `quality.yml` | Measures how much of the cache, the pipeline and the resolver the tests reach, with a lowest value for each. Also makes small changes to the changed lines and lists those that no test notices. Neither can block a merge | pushes to `claude/...` and pull requests from elsewhere, if they change the program or its tests |
 | `flaky.yml` | Runs the tests 20 times and opens an issue for each one that fails | by hand |
-| `perf.yml` | Measures the speed of the release build on several runners, and how much they differ. See [Performance](#performance) | every push to the branch of milestone 3, and by hand. Other milestone branches are not measured, because the runs are collected to set the target and each one takes six machines. When milestone 3 is on `main`, the branch of milestone 4 takes its place |
+| `perf.yml` | Measures the speed of the release build on several runners, and how much they differ. See [Performance](#performance) | every push to the branch of milestone 3, pull requests to `main`, and by hand. Other milestone branches are not measured, because the runs are collected to set the target and each one takes six machines. When milestone 3 is on `main`, the branch of milestone 4 takes its place |
 | `runner-dns.yml` | Measures how many DNS queries a hosted runner can send | by hand |
 | `release.yml` | Publishes a tag, release notes and the image | when a merge into `main` brings a new version. For a pull request to `main` it only says what would happen, and how to merge it. It warns if a milestone was squashed or rebased, but still releases it. If a release was stopped, the next merge with the same version finishes it, with the notes of the pull request that brought that version |
 
@@ -80,7 +80,7 @@ ci/perf/run.sh                                    # builds and measures; about 1
 ci/perf/judge.py judge target/perf/result.json    # a table and a verdict
 ```
 
-This needs Linux with at least two processors, `taskset` and `jq`, and a machine with nothing else to do. It is not part of `cargo test`. Figures from different machines cannot be compared, and only those from the GitHub runner count for the target.
+The target is in the [README](../README.md#speed). This needs Linux with at least two processors, `taskset` and `jq`, and a machine with nothing else to do. It is not part of `cargo test`. Figures from different machines cannot be compared, and only those from the GitHub runner count for the target.
 
 `PERF_SCENARIOS=cached,miss ci/perf/run.sh measure` measures some scenarios with what was built before.
 
@@ -107,15 +107,41 @@ How it is measured:
 - **Every answer is checked:** the question, the response code, whether there are records, and the AD bit for signed names. A query without a right answer counts as failed, and its latency as the full time that the client waits.
 - Latency is measured at 10,000 queries a second (misses at 200), in five windows of five seconds. The scenarios take turns. The median window counts.
 - **Capacity** is the highest rate at which at most 0.1% of the queries fail and 99% are answered within 10 ms (50 ms for misses), to about 5%. **"≥" marks a lower bound:** the load generator gave up before the server did, so the true value may be far higher. On GitHub's runners that is the usual case for `yardstick`, `cached` and `blocked`. Such a figure can show that the server reaches a rate, but not that it became slower.
-- The server is confined to one half of the processors, at most two, and everything else to the other half. Two processors of one physical core are never on different sides.
+- The server is confined to one half of the processors, at most two, and everything else to the other half. Two processors of one physical core are never on different sides. The 4 virtual processors of the GitHub runner are 2 physical cores with 2 threads each, so the server has one physical core.
 - **A window is "sound"** if the generator was at most 0.5 ms late (for misses, 5% of the median latency) for 99% of the queries, and the hypervisor took less than 5% of the processor time. Others are repeated and do not count. With fewer than three sound windows the result is INCONCLUSIVE.
-- "x yardstick" is processor time per query, compared with the yardstick on the same machine. For answers from the cache it differs by 1 to 2% (standard deviation) between runners with the same processor model, but by up to 28% between models. For `miss` it varies too much to be a limit.
+- "x yardstick" is processor time per query, compared with the yardstick on the same machine. For answers from the cache it differs by 1 to 4% (standard deviation) between runners with the same processor model, but by up to 28% between models. For `miss` it varies too much to be a limit.
 
-`ci/perf/thresholds.json` has the limits. While `enforce` is `false`, a missed limit is a warning. Failed queries and crashes always turn the run red. A limit is one number, or one for each processor model. On a model without one the run says so and passes. What each limit is for:
+### Results on GitHub's runners
 
-- **Processor time per query** (`cpu_vs_yardstick`) is the one that notices a slowdown of 20%.
-- `peak_rss_mib` notices more memory, and `upstream_queries_per_miss` and `p50_us` notice additional round trips for a miss. Most of the median of a miss is the fake name servers' delay, so it does not notice slower code.
-- `p99_us` and `capacity_qps` only hold what the README promises. A 20% slowdown can pass them.
+GitHub decides which processor a run gets. `cached` in the first 25 runs (five commits, 28 and 29 December 2026), each value the lowest and highest of the runs:
+
+| Processor | Runs | p99 at 10,000/s, µs | Capacity /s | CPU µs/query | x yardstick | Std. dev. |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| AMD EPYC 9V74 | 5 | 50-65 | ≥ 90,000-135,000 | 18.2-23.4 | 1.75-1.83 | 1.8% |
+| AMD EPYC 7763 | 5 | 69-79 | ≥ 90,000 | 27.4-28.8 | 1.99-2.03 | 1.0% |
+| AMD EPYC 9V45 | 5 | 43-181 | ≥ 135,000-202,500 | 14.6-16.8 | 1.59-1.65 | 1.4% |
+| Intel Xeon 6975P-C | 6 | 54-144 | 242,000-248,000 | 17.4-19.0 | 1.61-1.79 | 3.7% |
+| Intel Xeon 8573C | 3 | 45-59 | 165,000 to ≥ 202,500 | 14.6-18.2 | 1.78-1.83 | 1.2% |
+| Intel Xeon 8370C | 1 | 62 | ≥ 135,000 | 20.0 | 1.92 | - |
+
+### What fails a run
+
+`ci/perf/thresholds.json` has the limits. While `enforce` is `false`, a missed limit is a warning. Failed queries and crashes always turn the run red. What each limit is for:
+
+- **Processor time per query** (`cpu_vs_yardstick`) of `cached`, `blocked` and `query-log` is the one that notices a slowdown of 20%. It has a limit for each processor model with at least three runs, 5% above the highest of them when it was set.
+- `peak_rss_mib` of `list-swap` notices more memory.
+- `upstream_queries_per_miss` and `p50_us` notice additional queries and round trips for a miss.
+- `p99_us` and `capacity_qps` only guard against something far slower, and against missing what the README promises. A 20% slowdown can pass them.
+
+What they do not notice:
+
+- **Slower recursion or DNSSEC code.** Processor time per miss differs by up to 37% between runs on the same processor model, and most of the median is the fake name servers' delay.
+- **Small slowdowns.** One of up to 18% can pass, depending on the processor and the run.
+- The limits rest on 3 to 6 runs for each model, so they may have to be corrected.
+
+**INCONCLUSIVE is never green.** It means that the machine was too busy, that the load generator could not reach the rate, or that there is no limit for the processor, so that nothing looked for a slowdown. The job "Performance result" gives one verdict for all runs of a commit. One that failed is enough to fail it. Otherwise it needs at least one that passed. After an inconclusive result, choose "Re-run all jobs" to get other machines.
+
+For the pull request of a milestone, "Performance result" waits for the run of the push. Other pull requests to `main` are measured on one machine.
 
 To choose limits from several results:
 
