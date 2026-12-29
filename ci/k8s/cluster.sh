@@ -45,26 +45,21 @@ broken() {
     exit "$INCONCLUSIVE"
 }
 
-# within SECONDS COMMAND...: repeats a command until it succeeds. The last try shows why
-# it fails.
+# within SECONDS COMMAND...: repeats a command until it succeeds.
 within() {
     local deadline=$((SECONDS + $1))
     shift
     until timeout 10 "$@" >/dev/null 2>&1; do
-        if [ "$SECONDS" -ge "$deadline" ]; then
-            timeout 10 "$@"
-            return
-        fi
+        [ "$SECONDS" -lt "$deadline" ] || { "$@" && return; }
         sleep 1
     done
 }
 
-# "return", because set -e is off in a function whose result is looked at.
 load() {
-    docker save --output "$work/images.tar" "$@" || return
+    docker save --output "$work/images.tar" "$@"
     for node in "${NODES[@]}"; do
         docker exec --interactive "$node" ctr --namespace k8s.io images import - \
-            <"$work/images.tar" >/dev/null || return
+            <"$work/images.tar" >/dev/null
     done
 }
 
@@ -90,8 +85,7 @@ up() {
     echo "$METALLB_SHA256  $work/metallb.yaml" | sha256sum --check --quiet ||
         broken "MetalLB's manifest has changed"
 
-    docker network create --subnet "$SUBNET" --gateway "$GATEWAY" "$NETWORK" >/dev/null ||
-        broken "Cannot create the network"
+    docker network create --subnet "$SUBNET" --gateway "$GATEWAY" "$NETWORK" >/dev/null
     local token
     token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
     # /run and /var/run as in k3s's own example for Docker Compose. The server reaches
@@ -102,12 +96,11 @@ up() {
         --disable-agent --egress-selector-mode=cluster --tls-san="$SERVER" \
         --disable=servicelb --disable=traefik --disable=metrics-server --disable=local-storage \
         --disable=gateway-api-crd --disable-helm-controller \
-        >/dev/null || broken "Cannot start the server"
+        >/dev/null
     for node in "${NODES[@]}"; do
         # shellcheck disable=SC2086 # Several arguments, for trying this on odd machines.
         docker run "${options[@]}" --name "$node" --hostname "$node" \
-            --volume "$directory/$node:/var/lib/binnacle-dns" --env "K3S_URL=https://$SERVER:6443" "$K3S" agent ${K3S_AGENT_ARGS:-} >/dev/null ||
-            broken "Cannot start $node"
+            --volume "$directory/$node:/var/lib/binnacle-dns" --env "K3S_URL=https://$SERVER:6443" "$K3S" agent ${K3S_AGENT_ARGS:-} >/dev/null
     done
 
     export KUBECONFIG=$directory/kubeconfig
