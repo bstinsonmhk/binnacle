@@ -19,6 +19,7 @@ Security problems are the exception. See [SECURITY.md](SECURITY.md).
 | `main` | The default branch: accepted work. Releases are cut from it. |
 | Milestone branches, `claude/...` | Where milestones are built. At the moment there are two: `claude/eloquent-goodall-l1un1i` for milestone 3 and `claude/m4-local-zone` for milestone 4. |
 | `fix/...` | A fix release, made from `main`. |
+| `agent/ROLE/ISSUE` | One agent's work on one issue, such as `agent/zone-developer/59`. Pushed only by its owner, and deleted after the merge. |
 
 Each milestone reaches `main` through one pull request, which the maintainer reviews and merges. Use a merge commit: issues refer to the commits of the milestone branch, and the next milestone may build on them. Smaller pull requests are squashed. Rebase merges are not used. The "Release plan" check on a pull request to `main` says which one it needs.
 
@@ -58,6 +59,20 @@ Binnacle is built with AI coding agents, under the maintainer's review. Every pi
 - **A closed issue can still be missing from `main`.** The fix gets there with the milestone's pull request.
 - **A finding in somebody else's area becomes an issue for that owner,** not a remark in a report.
 - **A vulnerability that is not fixed yet never becomes a public issue.** It goes to the coordinator, and [SECURITY.md](SECURITY.md) applies.
+
+### Work is accepted on the result of CI
+
+The agents share one machine, so a test can fail there because of somebody else's work. CI runs every push to an `agent/...` branch on a clean one.
+
+1. **The owner merges the current milestone branch into the agent branch,** pushes, and puts the full commit hash on the issue. GitHub reads the workflows from the pushed commit, so a branch without the current ones may get no run.
+2. **The coordinator waits for a green "CI result" on exactly that commit:** `ci/wait-for-run.sh ci.yml 30 push COMMIT`. Cancelled, skipped or missing is not green.
+3. **The coordinator reads the diff,** runs the tests of the changed area, and merges the branch into the milestone branch. No pull request is made from an agent branch.
+4. **The branch is deleted.** Agent sessions cannot do that yet. Until [#73](https://github.com/bstinsonmhk/binnacle/issues/73) is done, the maintainer deletes merged branches.
+
+- **Everything pushed is public at once, and stays readable after the branch is deleted.** So it has no secrets, no personal data, and no fix, test or hint for a vulnerability that is still private.
+- **The coordinator reads a change to `.github/` before it is pushed,** because a workflow runs as it is written on the branch.
+
+Live DNS, Test quality, Performance and Release do not run on agent branches. [docs/testing.md](docs/testing.md#in-github-actions) says what runs where.
 
 Each milestone has a board, which its `tracking` issue links to. It is made from the labels, so change those and not the board:
 
