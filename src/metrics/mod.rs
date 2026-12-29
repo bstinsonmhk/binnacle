@@ -284,6 +284,7 @@ pub struct Metrics {
     cache_gauges: [(Gauge, Statistic); CACHE_GAUGES.len()],
     cache_counters: [(Counter, Statistic); CACHE_COUNTERS.len()],
     cache: CachingResolver,
+    private_answers_refused: Counter,
     blocking: blocking::BlockingMetrics,
 }
 
@@ -358,6 +359,13 @@ impl Metrics {
             (counter, statistic)
         });
 
+        let private_answers_refused = Counter::default();
+        registry.register(
+            "private_answers_refused",
+            "Public answers that were refused because they had a private address (protection \
+             against DNS rebinding)",
+            private_answers_refused.clone(),
+        );
         let blocking = blocking::BlockingMetrics::new(&mut registry);
 
         Self {
@@ -372,6 +380,7 @@ impl Metrics {
             cache_gauges,
             cache_counters,
             cache,
+            private_answers_refused,
             blocking,
         }
     }
@@ -395,6 +404,9 @@ impl Metrics {
     /// Counts one finished query.
     pub fn observe(&self, record: &QueryRecord) {
         self.blocking.observe(record);
+        if record.stage == Stage::PrivateAnswers {
+            self.private_answers_refused.inc();
+        }
         let outcome = outcome_label(record);
         self.queries
             .get_or_create(&QueryLabels {

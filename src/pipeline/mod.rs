@@ -9,6 +9,9 @@
 //! alias that leads out of the zone, or a name of which only some types are local. The
 //! two are put together here, above the cache, so that the cache never holds local data.
 //!
+//! What public DNS says is checked for private addresses at the end, see
+//! [`PrivateAnswers`].
+//!
 //! The local zone and the blocklist are [`Filter`]s, which can answer a query. The
 //! allowlist is an [`Exempt`], which cannot: an allowed name still has to be
 //! resolved. All three are synchronous because they work from memory; a stage that
@@ -18,6 +21,7 @@ mod allowlist;
 mod blocklist;
 mod context;
 mod local_zone;
+mod private_answers;
 
 use std::{sync::Arc, time::Instant};
 
@@ -32,6 +36,7 @@ pub use self::{
         Stage, Transport, Verdict,
     },
     local_zone::LocalZone,
+    private_answers::PrivateAnswers,
 };
 use crate::{
     cache::{CacheLookup, CachingResolver},
@@ -64,6 +69,8 @@ pub struct Stages {
     pub allowlist: Box<dyn Exempt>,
     /// Answers blocked names.
     pub blocklist: Box<dyn Filter>,
+    /// Refuses private addresses in public answers.
+    pub private_answers: PrivateAnswers,
 }
 
 impl Default for Stages {
@@ -73,6 +80,7 @@ impl Default for Stages {
             local_zone: Box::new(LocalZone::default()),
             allowlist: Box::new(Allowlist::default()),
             blocklist: Box::new(Blocklist::default()),
+            private_answers: PrivateAnswers::default(),
         }
     }
 }
@@ -80,6 +88,7 @@ impl Default for Stages {
 /// The five stages.
 pub struct Pipeline {
     stages: ArcSwap<Stages>,
+    warning: private_answers::Warning,
     /// The last two stages: answers from earlier replies, or else resolves.
     pub answers: CachingResolver,
 }
@@ -94,6 +103,7 @@ impl Pipeline {
     pub fn with_stages(answers: CachingResolver, stages: Stages) -> Self {
         Self {
             stages: ArcSwap::from_pointee(stages),
+            warning: private_answers::Warning::default(),
             answers,
         }
     }
@@ -135,7 +145,7 @@ impl Pipeline {
                     name,
                     ..context.question.clone()
                 };
-                self.answer(context, &question).await
+                self.answer(&stages, context, &question).await
             }
             None => self.decide_public(&stages, context).await,
         };
@@ -159,10 +169,15 @@ impl Pipeline {
         }
 
         let question = context.question.clone();
-        self.answer(context, &question).await
+        self.answer(stages, context, &question).await
     }
 
-    async fn answer(&self, context: &mut QueryContext, question: &Question) -> (Stage, Reply) {
+    async fn answer(
+        &self,
+        stages: &Stages,
+        context: &mut QueryContext,
+        question: &Question,
+    ) -> (Stage, Reply) {
         let answer = self
             .answers
             .answer(question, context.client.into(), Instant::now())
@@ -183,6 +198,12 @@ impl Pipeline {
             context.error = Some(error);
             Reply::empty(ResponseCode::ServFail)
         });
+        // Data that failed validation is withheld later anyway, with its own reason.
+        let withheld = reply.dnssec == DnssecStatus::Bogus && !context.flags.checking_disabled;
+        if !withheld && let Some(refused) = stages.private_answers.check(question, &reply) {
+            self.warning.give();
+            return (Stage::PrivateAnswers, refused);
+        }
         (stage, reply)
     }
 }
@@ -195,7 +216,7 @@ fn finish(mut context: QueryContext, stage: Stage, reply: Reply) -> (Reply, Quer
     }
     let allowed = context.policy.verdict == Verdict::Allowed;
     let outcome = match (stage, reply.response_code) {
-        (Stage::Blocklist, _) => Outcome::Blocked,
+        (Stage::Blocklist | Stage::PrivateAnswers, _) => Outcome::Blocked,
         (_, ResponseCode::NoError | ResponseCode::NXDomain) if allowed => Outcome::Allowed,
         (Stage::Cache, ResponseCode::NoError | ResponseCode::NXDomain) => Outcome::Cached,
         (_, ResponseCode::NoError | ResponseCode::NXDomain) => Outcome::Answered,

@@ -50,13 +50,7 @@ const MAX_NAME: usize = 253;
 const MAX_TIME: Duration = Duration::from_secs(30 * 86_400);
 
 /// Keys of later milestones. Accepting them now would suggest that they do something.
-const RESERVED: [(&str, &str); 2] = [
-    (
-        "private_answers",
-        "exceptions to the protection against DNS rebinding",
-    ),
-    ("forward", "forwarding to other resolvers"),
-];
+const RESERVED: [(&str, &str); 1] = [("forward", "forwarding to other resolvers")];
 
 /// Reads the whole file. `None` if it is too broken to say more about it.
 pub fn read(root: Node, errors: &mut Errors) -> Option<Parts> {
@@ -101,15 +95,9 @@ pub fn read(root: Node, errors: &mut Errors) -> Option<Parts> {
             parts.reverse.push(reverse);
         }
     }
-    let mut seen = Seen::default();
-    for node in top.list("allow", errors) {
-        let line = node.line;
-        if let Some(allow) = allow(node, errors) {
-            let rule = allow.rule.to_string();
-            seen.check(line, rule.clone(), &rule, errors);
-            parts.allow.push(allow);
-        }
-    }
+    parts.allow = rules(top.list("allow", errors), errors, allow);
+    let exempt = top.list("private_answers", errors);
+    parts.private_answers = rules(exempt, errors, private_answer);
     let mut seen = Seen::default();
     for node in top.short_list("blocklists", errors) {
         let line = node.line;
@@ -694,9 +682,49 @@ fn reverse_network(node: Node, errors: &mut Errors) -> Option<Reverse> {
     network.map(|network| Reverse { network, note })
 }
 
+/// Reads a list of names that must all be different.
+fn rules(
+    nodes: Vec<Node>,
+    errors: &mut Errors,
+    read: fn(Node, &mut Errors) -> Option<Allow>,
+) -> Vec<Allow> {
+    let mut seen = Seen::default();
+    let mut found = Vec::new();
+    for node in nodes {
+        let line = node.line;
+        if let Some(allow) = read(node, errors) {
+            let rule = allow.rule.to_string();
+            seen.check(line, rule.clone(), &rule, errors);
+            found.push(allow);
+        }
+    }
+    found
+}
+
 fn allow(node: Node, errors: &mut Errors) -> Option<Allow> {
-    let mut fields = Fields::new(node, "an entry of \"allow\"", errors)?;
+    rule(node, "an entry of \"allow\"", errors, |_| Ok(()))
+}
+
+fn private_answer(node: Node, errors: &mut Errors) -> Option<Allow> {
+    rule(node, "an entry of \"private_answers\"", errors, |text| {
+        let name = name(text.strip_prefix("*.").unwrap_or(text))?;
+        // Otherwise one entry would switch the protection off for everybody in "com".
+        match too_wide(&name) {
+            Some(reason) => Err(reason.replacen("a zone", "it", 1)),
+            None => Ok(()),
+        }
+    })
+}
+
+fn rule(
+    node: Node,
+    what: &'static str,
+    errors: &mut Errors,
+    check: impl FnOnce(&str) -> Result<(), String>,
+) -> Option<Allow> {
+    let mut fields = Fields::new(node, what, errors)?;
     let rule = fields.need("name", errors, |text| {
+        check(text)?;
         AllowRule::from_str(text).map_err(|error| format!("{}: {error}", shown(text)))
     });
     let note = fields.note(errors);

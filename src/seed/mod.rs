@@ -53,6 +53,7 @@ pub struct Seed {
     zones: Vec<Zone>,
     reverse: Vec<Reverse>,
     allow: Vec<Allow>,
+    private_answers: Vec<Allow>,
     blocklists: Vec<Blocklist>,
     blocking: Blocking,
     resolver: Resolver,
@@ -154,7 +155,7 @@ pub struct Reverse {
     pub note: Option<String>,
 }
 
-/// A name that is never blocked.
+/// A name that is never blocked, or that may have private addresses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Allow {
     /// The name, with or without everything under it.
@@ -196,6 +197,7 @@ struct Parts {
     zones: Vec<Zone>,
     reverse: Vec<Reverse>,
     allow: Vec<Allow>,
+    private_answers: Vec<Allow>,
     blocklists: Vec<Blocklist>,
     blocking: Blocking,
     resolver: Resolver,
@@ -262,6 +264,7 @@ impl Seed {
             zones: parts.zones,
             reverse: parts.reverse,
             allow: parts.allow,
+            private_answers: parts.private_answers,
             blocklists: parts.blocklists,
             blocking: parts.blocking,
             resolver: parts.resolver,
@@ -283,6 +286,11 @@ impl Seed {
     /// Names that are never blocked.
     pub fn allow(&self) -> &[Allow] {
         &self.allow
+    }
+
+    /// Public names that may lead to private addresses.
+    pub fn private_answers(&self) -> &[Allow] {
+        &self.private_answers
     }
 
     /// Blocklists.
@@ -400,6 +408,7 @@ impl Seed {
             zones: self.zones.clone(),
             reverse: self.reverse.clone(),
             allow: self.allow.clone(),
+            private_answers: self.private_answers.clone(),
             blocklists: self.blocklists.clone(),
             blocking: self.blocking,
             resolver: self.resolver,
@@ -418,6 +427,8 @@ impl Parts {
         }
         self.reverse.sort_by_key(|reverse| reverse.network);
         self.allow.sort_by_key(|allow| allow.rule.to_string());
+        self.private_answers
+            .sort_by_key(|allow| allow.rule.to_string());
         self.blocklists
             .sort_by(|a, b| a.source.url.cmp(&b.source.url));
     }

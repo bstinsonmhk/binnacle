@@ -18,7 +18,7 @@ use crate::{
     block::{Blocklists, Fetcher, LiveLists},
     config::{CacheConfig, Config, Effective},
     metrics::{Metrics, SeedMetrics},
-    pipeline::{Allowlist, Blocklist, LocalZone, Pipeline, Stages},
+    pipeline::{Allowlist, Blocklist, LocalZone, Pipeline, PrivateAnswers, Stages},
     seed::{
         Seed,
         watch::{self, Changes, INTERVAL, LastGood, Step},
@@ -299,10 +299,13 @@ impl Reloader {
 fn stages(seed: Option<&Seed>, effective: &Effective, lists: &Arc<Blocklists>) -> Stages {
     let zones = seed.map_or_else(Zones::without_seed, Zones::new);
     let rules = effective.allow.iter().cloned().collect();
+    let exempt = seed.map(Seed::private_answers).unwrap_or_default();
+    let exempt = exempt.iter().map(|allow| allow.rule.clone()).collect();
     Stages {
         local_zone: Box::new(LocalZone::new(Arc::new(zones))),
         allowlist: Box::new(Allowlist::new(rules)),
         blocklist: Box::new(Blocklist::new(Arc::clone(lists), effective.answer)),
+        private_answers: PrivateAnswers::new(exempt, effective.answer.ttl),
     }
 }
 
@@ -328,6 +331,7 @@ fn announce(seed: &Seed, before: Option<&Seed>) {
         zones = show(|seed| seed.zones().len()),
         records = show(Seed::records),
         allows = show(|seed| seed.allow().len()),
+        private_answers = show(|seed| seed.private_answers().len()),
         blocklists = show(|seed| seed.blocklists().len()),
         "loaded the seed file"
     );

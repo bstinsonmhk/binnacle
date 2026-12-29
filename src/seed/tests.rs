@@ -50,6 +50,9 @@ reverse:
 allow:
   - {name: s.example.com, note: Needed by the TV app}
   - {name: "*.example.org"}
+private_answers:
+  - {name: "*.home.example.com", note: Traefik}
+  - {name: zen.example.org}
 blocklists:
   - {url: "https://lists.example/hosts?a=b", format: hosts, note: Ads}
   - url: https://lists.example/auto
@@ -98,6 +101,9 @@ fn everything_in_the_format_is_read() {
     );
     assert_eq!(seed.records(), 8);
     assert_eq!(seed.allow().len(), 2);
+    let exempt = seed.private_answers();
+    assert_eq!(exempt.len(), 2);
+    assert_eq!(exempt[0].note.as_deref(), Some("Traefik"));
     assert_eq!(seed.blocklists().len(), 2);
     assert_eq!(seed.resolver().serve_stale, Some(Duration::from_secs(5400)));
     assert_eq!(seed.blocking().response, Some(BlockedForm::NxDomain));
@@ -218,7 +224,14 @@ fn mistakes_are_reported_with_their_line() {
             "seed.yaml:4: the zone LAN is in line 3",
         ),
         ("version: 1\nforward: []", "reserved for forwarding"),
-        ("version: 1\nprivate_answers: []", "DNS rebinding"),
+        (
+            "version: 1\nprivate_answers: [{name: '*.com'}]",
+            "at least two parts",
+        ),
+        (
+            "version: 1\nprivate_answers: [{name: a.example}, {name: A.example}]",
+            "a.example is in line 2 already",
+        ),
         ("version: 1\nallow: [&a {name: a.example}]", "anchors"),
         (
             "version: 1\nallow: [{name: &a a.example, note: *a}]",
