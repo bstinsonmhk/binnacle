@@ -4,7 +4,8 @@ A merge into `main` that brings a new version in `Cargo.toml` is a release. `rel
 
 | Version | What it is | How it reaches `main` |
 | --- | --- | --- |
-| 0.N.0 | Milestone N | The milestone's pull request, with a merge commit |
+| 0.N.0 | Milestone N, up to 10 | The milestone's pull request, with a merge commit |
+| 1.0.0 | Milestone 11, the checks before 1.0. There is no 0.11.0. | The same |
 | 0.N.1, 0.N.2 | Fixes for the last release, and nothing else | A small pull request, squashed. See below. |
 
 Make a fix release if a released version has a vulnerability, gives wrong answers, or fails for somebody, and the next milestone is not about to be released. Everything else waits for the milestone.
