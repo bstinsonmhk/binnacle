@@ -25,7 +25,7 @@
 //! errors to text before we see them.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt,
     future::Future,
     io,
@@ -34,7 +34,7 @@ use std::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering::Relaxed},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use futures_util::{
@@ -44,7 +44,7 @@ use futures_util::{
 };
 use hickory_proto::{
     op::{DnsRequest, DnsResponse, Message, Query, ResponseCode},
-    rr::{Name, Record, RecordType},
+    rr::{Name, RData, Record, RecordType},
 };
 use hickory_resolver::{
     ConnectionProvider, PoolContext,
@@ -58,9 +58,11 @@ use tokio::{
 
 use super::{
     ResolveStats,
-    denial::signature,
+    chase::MAX_ALIASES,
+    denial::{signature, signature_over},
     walk::{Settled, Walk},
 };
+use crate::cache::weigh_records;
 
 /// Requests to name servers that one client query may cause.
 ///
@@ -71,6 +73,12 @@ pub(super) const MAX_UPSTREAM_QUERIES: u32 = 128;
 /// Records in one upstream reply, over all sections. Validation work grows with
 /// this number and is not interruptible, so a deadline alone does not bound it.
 pub(super) const MAX_REPLY_RECORDS: usize = 500;
+
+/// Bytes that one upstream reply may take in memory, by estimate. The largest that
+/// make sense, a full message of long strings or 500 addresses, take about 100,000.
+/// But small parts can take 24 times the memory that they have on the wire, and
+/// several copies exist while a reply is looked at.
+pub(super) const MAX_REPLY_BYTES: usize = 256 * 1024;
 
 /// How long one server may take to accept a connection, and again to answer.
 pub(super) const SERVER_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -105,8 +113,16 @@ const MAX_ZONE_DEPTH: usize = 10;
 /// Servers and zones to remember. Bounds memory.
 const MAX_REMEMBERED: usize = 1_024;
 
+/// Seconds to keep a reply with a signature that has expired or is not valid yet.
+/// Long enough not to bother the servers, short enough for a zone to be back soon
+/// after somebody has signed it again.
+const OUTDATED_TTL: u32 = 30;
+
 /// Records in a referral worth remembering.
 const MAX_REFERRAL_RECORDS: usize = 40;
+
+/// Bytes that such a referral may take. A real one takes about 10,000.
+const MAX_REFERRAL_BYTES: usize = 32 * 1024;
 
 /// What we learned about name servers, over all questions.
 #[derive(Debug, Default)]
@@ -117,6 +133,8 @@ struct Memory {
     tcp: Mutex<HashMap<IpAddr, (Instant, bool)>>,
     /// What the parent said about a zone's name servers, and when.
     referrals: Mutex<HashMap<Name, (Instant, DnsResponse)>>,
+    /// Bytes of replies that went to Hickory, by estimate, since this was last reset.
+    passed_on: AtomicU64,
 }
 
 impl Memory {
@@ -160,6 +178,7 @@ impl Memory {
     fn learn(&self, zone: &Name, response: &DnsResponse) {
         let is_referral = !response.authoritative
             && count(response) <= MAX_REFERRAL_RECORDS
+            && size(response) <= MAX_REFERRAL_BYTES
             && (response.authorities.iter()).any(|record| is_ns_of(record, zone));
         if !is_referral {
             return;
@@ -177,6 +196,25 @@ impl Memory {
         referrals.insert(zone, (Instant::now(), response.clone()));
     }
 
+    /// Keeps a zone's own list of its name servers for no longer than its parent's.
+    ///
+    /// Hickory has one place for both. It asks the parent again when that expires,
+    /// but if a client asks for the list just before that, the zone's own takes the
+    /// place, with any TTL it likes. So a domain could outlive its delegation.
+    ///
+    /// Once the parent's has expired, the zone's own is good for one use. Any longer
+    /// than that, and asking all the time could still keep the domain alive.
+    fn limit_own_word(&self, zone: &Name, response: &mut DnsResponse) {
+        let left = locked(&self.referrals)
+            .get(&zone.to_lowercase())
+            .map(|(since, referral)| remaining_ttl(*since, referral));
+        // Unknown if one server is responsible for both, as then nobody refers.
+        let Some(left) = left.filter(|_| response.authoritative) else {
+            return;
+        };
+        limit_ttl(response, left);
+    }
+
     /// The parent's answer to a question about a zone's name servers.
     fn referral(&self, question: &Query) -> Option<DnsResponse> {
         if question.query_type() != RecordType::NS {
@@ -190,12 +228,7 @@ impl Memory {
         }
         let mut referral = referral.clone();
         referral.queries = vec![question.clone()];
-        let message: &mut Message = &mut referral;
-        for section in [&mut message.authorities, &mut message.additionals] {
-            for record in section {
-                record.ttl = record.ttl.min(ttl);
-            }
-        }
+        limit_ttl(&mut referral, ttl);
         Some(referral)
     }
 }
@@ -211,6 +244,50 @@ fn remaining_ttl(since: Instant, referral: &DnsResponse) -> u32 {
     let ttl = servers.map(|record| record.ttl).min().unwrap_or(0);
     let age = u32::try_from(since.elapsed().as_secs()).unwrap_or(u32::MAX);
     ttl.saturating_sub(age)
+}
+
+/// Makes Hickory forget a reply soon that cannot be valid because of its dates.
+///
+/// Hickory keeps what validates as bogus only briefly, but keeps the reply that it
+/// came from as well, for as long as its TTL says. With an outdated signature over
+/// a DS or DNSKEY record in there, the whole zone would stay bogus for that long
+/// after it was repaired.
+fn limit_outdated(response: &mut DnsResponse) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.map_or(0, |time| time.as_secs());
+    // Dates wrap around in 2106 (RFC 4034 section 3.1.5).
+    let is_past = |date: u32| {
+        #[allow(clippy::cast_possible_truncation)]
+        let ahead = date.wrapping_sub(now as u32);
+        ahead > u32::MAX / 2
+    };
+    let is_outdated = response.all_sections().filter_map(signature).any(|input| {
+        is_past(input.sig_expiration.get()) || !is_past(input.sig_inception.get().wrapping_sub(1))
+    });
+    if is_outdated {
+        limit_ttl(response, OUTDATED_TTL);
+    }
+}
+
+/// Lowers the TTLs of all records to `ttl` if they are longer.
+fn limit_ttl(message: &mut Message, ttl: u32) {
+    for section in [
+        &mut message.answers,
+        &mut message.authorities,
+        &mut message.additionals,
+    ] {
+        for record in section {
+            record.ttl = record.ttl.min(ttl);
+        }
+    }
+}
+
+/// Bytes that a reply takes in memory, by estimate, including the entry in a cache.
+fn size(response: &DnsResponse) -> usize {
+    const PER_REPLY: usize = 1_024;
+    weigh_records(response.all_sections())
+        .saturating_add(response.as_buffer().len())
+        .saturating_add(PER_REPLY)
 }
 
 /// A reply that says nothing.
@@ -262,9 +339,28 @@ pub(super) struct Usage {
     failure_code: AtomicU16,
     /// Names that a server answered with a CNAME.
     aliases: Mutex<Vec<Name>>,
+    /// Those of them where that was the reply to a question about name servers. So
+    /// no zone begins there.
+    plain_aliases: Mutex<Vec<Name>>,
     /// Zones whose DS or DNSKEY records were asked for.
     secured: Mutex<Vec<Name>>,
     walk: Mutex<Walk>,
+    foresight: Mutex<Foresight>,
+    /// Tells [`Usage::next_foreseen`] that there is something new.
+    foreseen: Notify,
+}
+
+/// What is going to be needed, noted while Hickory is still busy with something else.
+#[derive(Debug, Default)]
+struct Foresight {
+    /// Questions that nobody has taken yet.
+    questions: VecDeque<Query>,
+    /// The name that was asked for, and those that it is an alias of.
+    names: Vec<Name>,
+    /// The zones on the way to one of them that were met so far.
+    zones: Vec<Name>,
+    /// Zones without a DS record. Below them, nothing is validated.
+    insecure: Vec<Name>,
 }
 
 /// Counts one more, for metrics.
@@ -284,6 +380,8 @@ impl Usage {
     /// Runs `resolution`, charging what it sends to `self`. `None` if it hit a
     /// limit, which ends it at once: Hickory by itself would carry on.
     pub(super) async fn track<F: Future>(self: &Arc<Self>, resolution: F) -> Option<F::Output> {
+        // Before looking at the limit, so as not to miss one hit in between.
+        let stopped = self.stop.notified();
         if self.exceeded().is_some() {
             return None;
         }
@@ -291,7 +389,7 @@ impl Usage {
             .scope(self.clone(), async {
                 tokio::select! {
                     biased;
-                    () = self.stop.notified() => None,
+                    () = stopped => None,
                     output = resolution => Some(output),
                 }
             })
@@ -331,6 +429,7 @@ impl Usage {
             && self.held_back.load(Relaxed)
             && !self.second_attempt.swap(true, Relaxed);
         if tries {
+            *locked(&self.foresight) = Foresight::default();
             count_one(&self.stats.second_attempts);
         }
         tries
@@ -376,6 +475,78 @@ impl Usage {
     /// Notes which name is about to be asked for.
     pub(super) fn head_for(&self, name: &Name) {
         locked(&self.walk).head_for(name);
+        let names = &mut locked(&self.foresight).names;
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+
+    /// Notes what validation needs from `zone`, now that its name servers are known.
+    fn foresee_proof(&self, zone: &Name, response: &Message) {
+        let mut foresight = locked(&self.foresight);
+        let is_above = |zones: &[Name]| zones.iter().any(|above| above.zone_of(zone));
+        // Zones elsewhere are only of interest for the addresses of name servers,
+        // which nobody validates.
+        let is_on_the_way = foresight.names.iter().any(|name| zone.zone_of(name));
+        if zone.is_root()
+            || !is_on_the_way
+            || is_above(&foresight.insecure)
+            || foresight.zones.contains(zone)
+        {
+            return;
+        }
+        let zone = zone.to_lowercase();
+        // A server that has the zone as well as its parent does not mention the DS
+        // record, but signs the zone's records.
+        let is_signed = response
+            .answers
+            .iter()
+            .chain(&response.authorities)
+            .any(|record| {
+                record.name == zone
+                    && (record.record_type() == RecordType::DS
+                        || response.authoritative
+                            && signature_over(record, RecordType::NS).is_some())
+            });
+        // Without a DS record, the proof of that is needed.
+        let ds = Query::query(zone.clone(), RecordType::DS);
+        foresight.questions.push_back(ds);
+        if is_signed {
+            let key = Query::query(zone.clone(), RecordType::DNSKEY);
+            foresight.questions.push_back(key);
+        } else {
+            foresight.insecure.push(zone.clone());
+        }
+        foresight.zones.push(zone);
+        self.foreseen.notify_one();
+    }
+
+    /// Notes that `question` was answered with a CNAME. That is asked for by itself
+    /// later on, and then where it leads.
+    fn foresee_alias(&self, question: &Query, target: &Name) {
+        let mut foresight = locked(&self.foresight);
+        let names = &mut foresight.names;
+        if !names.contains(question.name()) || names.contains(target) || names.len() > MAX_ALIASES {
+            return;
+        }
+        names.push(target.to_lowercase());
+        if question.query_type() != RecordType::CNAME {
+            let name = question.name().to_lowercase();
+            let alias = Query::query(name, RecordType::CNAME);
+            foresight.questions.push_back(alias);
+            self.foreseen.notify_one();
+        }
+    }
+
+    /// Waits for the next question that is going to be asked anyway.
+    pub(super) async fn next_foreseen(&self) -> Query {
+        loop {
+            let next = locked(&self.foresight).questions.pop_front();
+            if let Some(question) = next {
+                return question;
+            }
+            self.foreseen.notified().await;
+        }
     }
 
     /// The reply to a question about a zone's name servers, if we can tell without
@@ -383,6 +554,9 @@ impl Usage {
     fn settled(&self, question: &Query, memory: &Memory) -> Option<DnsResponse> {
         if question.query_type() != RecordType::NS {
             return None;
+        }
+        if locked(&self.plain_aliases).contains(question.name()) {
+            return DnsResponse::from_message(nothing(question)).ok();
         }
         let settled = locked(&self.walk).settled(question.name())?;
         match settled {
@@ -417,7 +591,7 @@ impl Usage {
         if self.exceeded.set(limit).is_ok() {
             count_one(&self.stats.limits_reached);
         }
-        self.stop.notify_one();
+        self.stop.notify_waiters();
         // Control has to get back to `track`. Others who share this request go on
         // with the error, which is not a transport error: asking more servers
         // cannot help, and they are not to blame.
@@ -439,6 +613,12 @@ impl Usage {
         if count(&response) > MAX_REPLY_RECORDS {
             return Err(self.exceed("records per reply").await);
         }
+        let size = size(&response);
+        if size > MAX_REPLY_BYTES {
+            return Err(self.exceed("bytes per reply").await);
+        }
+        // Not less for what is removed below: that was in memory as well.
+        (memory.passed_on).fetch_add(u64::try_from(size).unwrap_or(u64::MAX), Relaxed);
         if let Some(objection) = self.objection(question, &response) {
             if let Some(referral) = memory.referral(question) {
                 return Ok(referral);
@@ -455,14 +635,28 @@ impl Usage {
         }
         if question.query_type() == RecordType::NS {
             memory.learn(question.name(), &response);
+            let is_zone = |record: &Record| is_ns_of(record, question.name());
+            if response.all_sections().any(is_zone) {
+                self.foresee_proof(question.name(), &response);
+                memory.limit_own_word(question.name(), &mut response);
+            }
         }
-        let is_alias = |record: &Record| {
-            record.record_type() == RecordType::CNAME && record.name == *question.name()
-        };
-        if response.answers.iter().any(is_alias) {
+        let target = response
+            .answers
+            .iter()
+            .find_map(|record| match &record.data {
+                RData::CNAME(target) if record.name == *question.name() => Some(target),
+                _ => None,
+            });
+        if let Some(target) = target {
             locked(&self.aliases).push(question.name().clone());
+            if question.query_type() == RecordType::NS {
+                locked(&self.plain_aliases).push(question.name().clone());
+            }
+            self.foresee_alias(question, target);
         }
         prune(question, &mut response);
+        limit_outdated(&mut response);
         Ok(response)
     }
 
@@ -631,6 +825,13 @@ impl<P> Guard<P> {
             memory: Arc::default(),
         }
     }
+
+    /// Whether `budget` bytes of replies went to Hickory since this last said so.
+    pub(super) fn is_spent(&self, budget: u64) -> bool {
+        let passed_on = &self.memory.passed_on;
+        // The second look is for others who do the same right now.
+        passed_on.load(Relaxed) >= budget && passed_on.swap(0, Relaxed) >= budget
+    }
 }
 
 impl<P: ConnectionProvider> ConnectionProvider for Guard<P> {
@@ -759,6 +960,7 @@ impl<H: DnsHandle, R: RuntimeProvider> GuardedConnection<H, R> {
         let cut = locked(&usage.walk).learn(question.name(), &further, &response);
         if let Some(cut) = cut {
             self.memory.learn(&cut, &response);
+            usage.foresee_proof(&cut, &response);
         }
         Ok(true)
     }
@@ -836,5 +1038,45 @@ impl<H: DnsHandle, R: RuntimeProvider> GuardedConnection<H, R> {
         let accepts = connecting.await.is_ok();
         self.memory.remember_tcp(self.server, accepts);
         accepts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::time::Duration;
+
+    use hickory_proto::rr::rdata::NS;
+
+    use super::*;
+
+    fn servers_of(zone: &Name, ttl: u32) -> Vec<Record> {
+        let server = NS("ns.elsewhere.test.".parse().unwrap());
+        vec![Record::from_rdata(zone.clone(), ttl, RData::NS(server))]
+    }
+
+    #[test]
+    fn a_zone_cannot_extend_its_delegation() {
+        let zone: Name = "ghost.test.".parse().unwrap();
+        let mut referral = Message::query().into_response();
+        referral.authorities = servers_of(&zone, 60);
+        let mut own = Message::query().into_response();
+        own.metadata.authoritative = true;
+        own.answers = servers_of(&zone, 86_400);
+
+        for (age, expected) in [(None, 86_400), (Some(0), 60), (Some(45), 15), (Some(61), 0)] {
+            let memory = Memory::default();
+            if let Some(age) = age {
+                let since = Instant::now()
+                    .checked_sub(Duration::from_secs(age))
+                    .unwrap();
+                let referral = DnsResponse::from_message(referral.clone()).unwrap();
+                locked(&memory.referrals).insert(zone.clone(), (since, referral));
+            }
+            let mut response = DnsResponse::from_message(own.clone()).unwrap();
+            memory.limit_own_word(&"Ghost.test.".parse().unwrap(), &mut response);
+            assert_eq!(response.answers[0].ttl, expected, "{age:?}");
+        }
     }
 }

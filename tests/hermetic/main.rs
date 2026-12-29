@@ -40,6 +40,7 @@ mod events;
 mod hostile_lists;
 mod limits;
 mod listener;
+mod memory;
 mod metrics;
 mod query_log;
 mod recursion;

@@ -32,17 +32,24 @@ const TYPE_SET: usize = 3 * ALLOCATION;
 
 /// The estimate, in bytes. `u32::MAX` stands for anything too large to count.
 pub(super) fn weigh(question: &Question, reply: &Reply) -> u32 {
-    let mut total = ENTRY_OVERHEAD + name(&question.name);
+    let records = weigh_records(reply.answers.iter().chain(&reply.authorities));
+    let total = records.saturating_add(ENTRY_OVERHEAD + name(&question.name));
+    u32::try_from(total).unwrap_or(u32::MAX)
+}
+
+/// The same for records alone.
+pub(crate) fn weigh_records<'a>(records: impl Iterator<Item = &'a Record>) -> usize {
+    let mut total = 0;
     let mut wire = Vec::new();
-    for record in reply.answers.iter().chain(&reply.authorities) {
+    for record in records {
         // A new encoder each time, or name compression would hide repeated names.
         wire.clear();
         if record.data.emit(&mut BinEncoder::new(&mut wire)).is_err() {
-            return u32::MAX;
+            return usize::MAX;
         }
         total += size_of::<Record>() + name(&record.name) + wire.len() + small_parts(&record.data);
     }
-    u32::try_from(total).unwrap_or(u32::MAX)
+    total
 }
 
 /// A name keeps up to 32 bytes, and the ends of up to 24 labels, inside itself.
