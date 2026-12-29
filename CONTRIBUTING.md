@@ -23,6 +23,8 @@ Each milestone reaches `main` through one pull request, which the maintainer rev
 
 If you contribute from a fork, open your pull request against `main`.
 
+A fix for a released version starts from `main` and not from a milestone branch. [docs/releasing.md](docs/releasing.md) says how, also for a vulnerability that has to stay private at first.
+
 ## Before you open a pull request
 
 ```sh
