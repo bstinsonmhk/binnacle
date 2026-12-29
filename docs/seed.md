@@ -204,7 +204,7 @@ Binnacle answers reverse lookups for private networks itself: `10.0.0.0/8`, `172
 Binnacle reads the file every 2 seconds and uses a change when two readings in a row agree. A restart is needed only for `resolver`. The log says so then, and `binnacle_seed_restart_needed` is 1.
 
 - **All changes take effect together.** Each query is answered from the old file or the new one, never from a mix.
-- **Kubernetes:** mount the whole volume, not a single file with `subPath`, which is never updated. Kubernetes itself takes up to a minute or so to deliver a changed `ConfigMap`.
+- **Kubernetes:** mount the whole volume, not a single file with `subPath`, which is never updated. Kubernetes itself takes [one to two minutes](install.md#the-seed-file) to deliver a changed `ConfigMap`.
 - **For a plain file, write a new one and rename it over the old one.** Many editors do that. If a program writes the file slowly and stops at the end of a line for more than 2 seconds, the part that is there can be a valid file with records missing. The log shows how many entries of each kind there are and how many there were before.
 - **If you replace a blocklist, the old one keeps blocking until the new one has been downloaded.** If that never works, the old one blocks until the next restart. One warning in the log names the old list, and `binnacle_blocklist_names` shows both: the old list with its names, the new one with 0. After a restart, only the new list is used, so nothing is blocked by either until it can be downloaded. If you remove a list without adding another, it is gone at once.
 
