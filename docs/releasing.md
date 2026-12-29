@@ -21,17 +21,22 @@ Make a fix release if a released version has a vulnerability, gives wrong answer
 
 ## A vulnerability
 
-The fix stays private until it can be installed. Until the pull request in step 6, nothing public may point to it: no issue, comment, commit on a public branch, or branch name. That includes branches that only run CI.
+As a rule, the fix stays private until it can be installed. Until the pull request in step 6, nothing public may point to it: no issue, comment, commit on a public branch, or branch name. That includes branches that only run CI.
+
+**Agents cannot work in an advisory's private fork.** Their GitHub app could not be installed on it. So the maintainer chooses one of these before work on the fix starts:
+
+- **A private mirror.** A separate private repository with a copy of `main` and the app installed. It has to exist before it is needed. The table below applies, with the mirror in place of the fork. None exists yet.
+- **In the open.** The maintainer accepts that the fix can be read before it is released. The fix is developed on a public branch, with the usual checks and review, and released as in "A fix release": if it was made on the development branch, only the fix goes onto the branch from `main`. The draft advisory stays as the record and is published with the release (step 7). Public text says what changes, not how to misuse the fault. This is a decision for one fault, not a new default.
 
 | Step | Who |
 | --- | --- |
 | 1. Create a draft advisory: the repository's "Security" tab → Advisories → New draft security advisory. Fill in what is affected. A report through GitHub's form is already one. | Maintainer |
-| 2. In it, choose "Start a temporary private fork". | Maintainer |
-| 3. Make the fix as in steps 1 and 2 above, on top of `main`. Push it to the private fork, or hand it over as a patch file. Agents probably cannot reach the fork. | Author, maintainer |
-| 4. **Run everything by hand.** GitHub runs no checks in a private fork: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and a build of the image. | Coordinator, on a machine with nothing else to do |
+| 2. Bring the private mirror up to date with `main`. Without a mirror, and if a person makes the fix: choose "Start a temporary private fork" in the advisory. | Maintainer |
+| 3. Make the fix as in steps 1 and 2 above, on top of `main`. Push it to the mirror or the fork. | Author, maintainer |
+| 4. **Run everything by hand.** GitHub runs no checks in a private fork, and nobody has tried our workflows in a mirror: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and a build of the image. | Coordinator, on a machine with nothing else to do |
 | 5. Review it. The verdict is written in the advisory. Prepare the text of the pull request. | Security reviewer |
 | 6. **Release day.** Push the same commit to a branch of this repository and open the pull request. From now on the fix is public. Go on without a break: checks, squash, release. | Coordinator, maintainer |
-| 7. When the image can be downloaded, close the pull request in the private fork without merging it. Copy what is worth keeping. In the advisory, enter the affected versions and the first fixed one. Then **publish it**. | Maintainer |
+| 7. When the image can be downloaded, close any pull request in the mirror or the fork without merging it. Copy what is worth keeping. In the advisory, enter the affected versions and the first fixed one. Then **publish it**. | Maintainer |
 | 8. Bring the fix into the milestone branches, as above. | Coordinator |
 | 9. Open an issue for what was learned, if a test or a rule was missing. | Scrum master |
 
@@ -44,4 +49,5 @@ The fix stays private until it can be installed. Until the pull request in step 
 ## What was tried
 
 - The ways of versions 0.1.0 and 0.2.0, and the rules of the release script for a fix version, including the one that refuses a version without a pull request.
-- **Not tried:** a fix release from start to end, and everything about advisories. What GitHub does there is from its documentation, read in search results. Correct this page after the first time.
+- An advisory's private fork, once. The maintainer could create the draft and the fork, but not install the agents' app on the fork.
+- **Not tried:** a fix release from start to end, a private mirror, and publishing an advisory. What GitHub does there is from its documentation, read in search results. Correct this page after the first time.
