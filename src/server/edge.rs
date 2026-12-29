@@ -169,11 +169,20 @@ impl Edge {
             }
         };
 
-        let reply = match screen(&request) {
+        let answered = match screen(&request) {
             Ok(question) => {
-                let context =
-                    QueryContext::new(peer.ip(), transport, question, query_flags(&request));
-                let (reply, record) = self.pipeline.run(context).await;
+                let flags = query_flags(&request);
+                let context = QueryContext::new(peer.ip(), transport, question, flags);
+                if flags.recursion_desired {
+                    Ok(self.pipeline.run(context).await)
+                } else {
+                    self.pipeline.run_local(context).ok_or_else(no_recursion)
+                }
+            }
+            Err(rejected) => Err(rejected),
+        };
+        let reply = match answered {
+            Ok((reply, record)) => {
                 // Before sending, so that a client holding an answer can rely on
                 // the metrics including it.
                 self.metrics.observe(&record);
@@ -211,10 +220,9 @@ fn screen(request: &Message) -> Result<Question, (Rejection, Reply)> {
     if is_meta_type(query.query_type()) {
         return refuse(Rejection::RecordType, ExtendedError::NotSupported);
     }
-    // We only recurse, and what is in the cache is nobody's business. The local
-    // zone will have to be exempt from this in milestone 2.
-    if !request.metadata.recursion_desired {
-        return refuse(Rejection::NoRecursion, ExtendedError::NotAuthoritative);
+    // The same for every name, so a local one is no reason to look closer.
+    if query.query_type() == RecordType::ANY && !request.metadata.recursion_desired {
+        return Err(no_recursion());
     }
     if query.query_type() == RecordType::ANY {
         // RFC 8482 section 4.2: one made-up record that no other query returns.
@@ -232,6 +240,13 @@ fn screen(request: &Message) -> Result<Question, (Rejection, Reply)> {
         record_type: query.query_type(),
         class: query.query_class(),
     })
+}
+
+/// For other names than the local ones we only recurse, and what is in the cache is
+/// nobody's business.
+fn no_recursion() -> (Rejection, Reply) {
+    let reply = Reply::empty(ResponseCode::Refused).with_error(ExtendedError::NotAuthoritative);
+    (Rejection::NoRecursion, reply)
 }
 
 /// Types that are not data in a zone but requests to do something, such as a zone

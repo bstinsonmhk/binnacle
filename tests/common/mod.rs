@@ -433,14 +433,19 @@ remote-control:
 
     /// Fetches `/metrics` as text.
     pub fn metrics(&self) -> String {
+        let response = self.http_get("/metrics");
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        response
+    }
+
+    /// Asks the HTTP server for a path and returns all of the response.
+    pub fn http_get(&self, path: &str) -> String {
         let mut stream = TcpStream::connect_timeout(&self.http, patience()).unwrap();
         stream.set_read_timeout(Some(patience())).unwrap();
-        stream
-            .write_all(b"GET /metrics HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
-            .unwrap();
+        let request = format!("GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
         response
     }
 

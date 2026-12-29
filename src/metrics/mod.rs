@@ -26,7 +26,8 @@
 //! | `binnacle_upstream_refusals_total` | counter | |
 //! | `binnacle_upstream_servers_skipped_total` | counter | |
 //!
-//! The ones about blocking are in the module `blocking`.
+//! The ones about blocking are in the module `blocking`, and those about the seed file
+//! in `seed`.
 //!
 //! Every DNS request that arrives is counted once, in `queries_total` if it went
 //! through the pipeline and in `requests_rejected_total` if it did not.
@@ -40,6 +41,7 @@
 //! the name or the upstream server.
 
 mod blocking;
+mod seed;
 
 use std::sync::{Arc, atomic::Ordering::Relaxed};
 
@@ -57,6 +59,7 @@ use prometheus_client::{
     registry::Registry,
 };
 
+pub use self::seed::SeedMetrics;
 use crate::{
     PROJECT_NAME,
     block::Blocklists,
@@ -374,9 +377,14 @@ impl Metrics {
     }
 
     /// Reports on these blocklists too.
-    pub fn with_blocklists(mut self, lists: Arc<Blocklists>) -> Self {
+    pub fn with_blocklists(self, lists: Arc<Blocklists>) -> Self {
         self.blocking.watch(lists);
         self
+    }
+
+    /// Reports on these blocklists from now on, instead of those before.
+    pub fn watch_blocklists(&self, lists: Arc<Blocklists>) {
+        self.blocking.watch(lists);
     }
 
     /// For parts of the server that register metrics of their own at startup.

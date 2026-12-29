@@ -30,7 +30,7 @@ use binnacle_dns::{
     cache::CachingResolver,
     dns::{Question, Reply},
     metrics::Metrics,
-    pipeline::{Filter, Pipeline, QueryContext},
+    pipeline::{Filter, Pipeline, QueryContext, Stages},
     resolve::{ResolveError, ResolveStats, Resolver},
     server::{
         AccessList, DnsServer, DnsSockets, Edge,
@@ -764,8 +764,11 @@ impl InProcess {
     fn start() -> Self {
         let runtime = Runtime::new().unwrap();
         let answers = CachingResolver::new(Arc::new(Scripted));
-        let mut pipeline = Pipeline::new(answers.clone());
-        pipeline.local_zone = Box::new(PanicOnDemand);
+        let pipeline = Pipeline::new(answers.clone());
+        pipeline.replace(Stages {
+            local_zone: Box::new(PanicOnDemand),
+            ..Stages::default()
+        });
         let metrics = Arc::new(Metrics::new(answers));
         let access = AccessList::new(vec!["127.0.0.0/8".parse().unwrap()]);
         let edge = Edge::new(access, Arc::new(pipeline), Arc::clone(&metrics));

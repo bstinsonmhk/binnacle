@@ -119,7 +119,7 @@ To go back, put the old address into the DHCP settings.
 
 ## The seed file
 
-*(Needs the version after 0.2.0, which reads the file.)* The seed file holds local names, exceptions and blocklists. Keep it in Git. There are two ways to deliver it:
+*(Needs the version after 0.2.0, which reads the file.)* The [seed file](seed.md) holds local names, exceptions and blocklists. Keep it in Git. There are two ways to deliver it:
 
 - **With Helm:** `--set-file seed.content=seed.yaml` at every install and upgrade.
 - **With Flux or Kustomize:** a ConfigMap of your own in the namespace `binnacle`, with the key `seed.yaml`. Name it in `seed.existingConfigMap`. The chart then creates none.

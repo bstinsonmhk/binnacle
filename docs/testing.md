@@ -14,6 +14,13 @@ To check the suite itself, run it against Unbound. That needs `unbound` installe
 BINNACLE_TEST_SUBJECT=unbound cargo test --test hermetic
 ```
 
+To look for files that crash the reader of the [seed file](seed.md), let `cargo-fuzz` try random ones. This needs a nightly toolchain and does not run in GitHub Actions. Run it before an update of the YAML library:
+
+```sh
+cargo install cargo-fuzz
+cargo +nightly fuzz run seed -- -max_total_time=300
+```
+
 ## In GitHub Actions
 
 | Workflow | What it does | When |

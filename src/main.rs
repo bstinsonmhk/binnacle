@@ -1,11 +1,12 @@
 //! The `binnacle-dns` binary.
 #![forbid(unsafe_code)]
 
-use std::{env, io::Write, num::NonZeroUsize, process::ExitCode, thread};
+use std::{env, io::Write, num::NonZeroUsize, path::Path, process::ExitCode, thread};
 
 use binnacle_dns::{
     PROJECT_NAME, app,
     config::{self, Config, Invocation},
+    seed::watch,
 };
 use tokio::{
     runtime::{self, Handle, Runtime},
@@ -47,6 +48,7 @@ fn main() -> ExitCode {
     let invocation = config::load(env::args_os().skip(1), |name| env::var_os(name));
     match invocation {
         Ok(Invocation::Run(config)) => serve(config),
+        Ok(Invocation::CheckSeed(path)) => check_seed(&path),
         Ok(Invocation::Help) => print(config::USAGE),
         Ok(Invocation::Version) => print(&format!(
             "{PROJECT_NAME} ({} {})\n",
@@ -58,6 +60,33 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// Reports what is wrong with a seed file, or what a server would make of it.
+fn check_seed(path: &Path) -> ExitCode {
+    let seed = match watch::parse(&watch::read(path), path) {
+        Ok(seed) => seed,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(2);
+        }
+    };
+    for warning in seed.warnings() {
+        eprintln!("{}: warning: {warning}", path.display());
+    }
+    let mut rules = seed.rules().join("\n");
+    if !rules.is_empty() {
+        rules.push('\n');
+    }
+    print(&format!(
+        "{}: good, hash {}: {} zones, {} records, {} allows, {} blocklists\n{rules}",
+        path.display(),
+        seed.hash(),
+        seed.zones().len(),
+        seed.records(),
+        seed.allow().len(),
+        seed.blocklists().len(),
+    ))
 }
 
 fn print(text: &str) -> ExitCode {

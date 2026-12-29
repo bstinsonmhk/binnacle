@@ -1,0 +1,27 @@
+# Feeds random files to the reader of the seed file. Not part of the normal build and
+# never shipped. Needs a nightly toolchain and cargo-fuzz:
+#
+#   cargo +nightly fuzz run seed -- -max_total_time=300
+[workspace]
+
+[package]
+name = "binnacle-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+binnacle-dns = { path = ".." }
+hickory-proto = "=0.26.4"
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "seed"
+path = "fuzz_targets/seed.rs"
+test = false
+doc = false
+bench = false

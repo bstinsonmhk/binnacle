@@ -9,7 +9,9 @@ What the binary accepts, limits and reports today. For how to use it, start with
 | Flag | Meaning |
 | --- | --- |
 | `--allow-client NET` | Answer clients in this network, or at this one address. Repeatable. Replaces the default list. |
-| `--state-dir DIR` | Keep the last good copy of each blocklist here, and the [query log](#query-log) if it is on. Created if missing. Default: none, so lists are in memory only. |
+| `--state-dir DIR` | Keep the last good copy of each blocklist and of the [seed file](seed.md) here, and the [query log](#query-log) if it is on. Created if missing. Default: none, so lists are in memory only. |
+| `--seed FILE` | Read local names, blocklists, allows and a few settings from this YAML file, and again whenever it changes. See [Seed file](seed.md). |
+| `--check-seed FILE` | Report everything that is wrong with such a file, and exit: 0 if it is good, 2 if not |
 | `--blocklist [FORMAT=]URL` | Block the names in this list. Repeatable. See [Blocking](#blocking). |
 | `--allow NAME` | Never block this name. Repeatable. `*.example.com` stands for `example.com` and everything under it. |
 | `--block-response FORM` | `null` (default) or `nxdomain` |
@@ -41,15 +43,15 @@ A hidden flag, `--worker-threads N`, exists for benchmarks.
 
 Clients allowed by default: `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `::1/128`, `fc00::/7` and `fe80::/10`.
 
-These environment variables do the same as flags. `BINNACLE_BLOCKLISTS` and `BINNACLE_ALLOW` hold any number of entries, separated by spaces or commas, and add to those of the flags. (Write a comma inside a URL as `%2C`.) `BINNACLE_STATE_DIR`, `BINNACLE_INSTANCE_NAME`, `BINNACLE_SERVE_STALE` and those for the [cache](#cache) count only if their flag is not given. `BINNACLE_QUERY_LOG` and `BINNACLE_PREFETCH` are `true` or `false`, and `--query-log` and `--prefetch` win.
+These environment variables do the same as flags. `BINNACLE_BLOCKLISTS` and `BINNACLE_ALLOW` hold any number of entries, separated by spaces or commas, and add to those of the flags. (Write a comma inside a URL as `%2C`.) `BINNACLE_SEED`, `BINNACLE_STATE_DIR`, `BINNACLE_INSTANCE_NAME`, `BINNACLE_SERVE_STALE` and those for the [cache](#cache) count only if their flag is not given. `BINNACLE_QUERY_LOG` and `BINNACLE_PREFETCH` are `true` or `false`, and `--query-log` and `--prefetch` win.
 
 A misspelled environment variable is ignored without a message. The log shows at startup which addresses are in use.
 
-Exit codes: 0 after SIGTERM or Ctrl-C, 1 if it cannot start or keep running, 2 for a wrong flag or variable.
+Exit codes: 0 after SIGTERM or Ctrl-C, 1 if it cannot start or keep running, 2 for a wrong flag or variable. A broken seed file does not stop the server: see [If the file is broken](seed.md#if-the-file-is-broken).
 
 ## Blocking
 
-Nothing is blocked unless you name a list:
+Nothing is blocked unless you name a list, here or in the [seed file](seed.md):
 
 ```sh
 binnacle-dns --state-dir /var/lib/binnacle \
@@ -102,6 +104,23 @@ Include the query (`?...`) if there is one.
 The saved copies are in `blocklists` below the state directory. A file for a list that you no longer use stays there and can be deleted.
 
 **Memory:** a name takes its own length plus about 8 bytes, and nothing is shared between lists. Real lists come to about 28 bytes a name, so a million names take about 28 MB. During a refresh, the old names, the new names and the downloaded text are in memory together.
+
+## Local names
+
+Local names come from the [seed file](seed.md), which describes the format and the rules. Such an answer has the AA bit and never the AD bit.
+
+**What a client that validates DNSSEC itself sees.** Binnacle does not sign local answers.
+
+| Local zone | What such a client does |
+| --- | --- |
+| `home.arpa`, or below it | Accepts the answers. The public zone is unsigned on purpose, so that local names work ([RFC 8375](https://www.rfc-editor.org/rfc/rfc8375)). |
+| A name that does not exist publicly, such as `lan` or `internal` | Rejects them. The root zone is signed and proves that there is no such name. |
+| Your own domain, if its public zone is signed | Rejects them, because the signatures are missing. This includes "no such name" in lockdown. |
+| Your own domain, if its public zone is unsigned | Accepts them |
+
+Most devices do not validate and trust the resolver, so they accept all of these. With a signed domain, either delegate the local part publicly without a DS record (such as `home.example.com`), or use `home.arpa`.
+
+DS and DNSKEY queries for names in a local zone get the public answer, except in lockdown. A DS query for the zone's own name always does, because that record belongs to the zone above.
 
 ## Limits
 
@@ -265,7 +284,7 @@ If nobody reads stdout fast enough, events are dropped and counted. DNS does not
 | Query | Response |
 | --- | --- |
 | From a client that is not allowed | REFUSED on UDP; on TCP the connection is closed |
-| Without the "recursion desired" bit | REFUSED |
+| Without the "recursion desired" bit | REFUSED, except for [local names](#local-names). If a local alias leads to a public name, the answer is the alias alone. |
 | Zone transfers and other meta types, or a class other than IN | REFUSED |
 | ANY | One placeholder record, as [RFC 8482](https://www.rfc-editor.org/rfc/rfc8482) suggests |
 
@@ -307,6 +326,10 @@ Every DNS request that is read is counted once: in `binnacle_queries_total` if i
 | `binnacle_blocklist_doublings_total` | counter | `list` |
 | `binnacle_blocklist_fetches_total` | counter | `list`, `result`: `updated`, `not_modified`, `failed`, `refused` |
 | `binnacle_blocklist_last_fetch_success` | gauge | `list` |
+| `binnacle_seed_info` | gauge, always 1 | `version` of the format, `hash` of the content in use. Missing if no file could be loaded. |
+| `binnacle_seed_loads_total` | counter | `result`: `loaded`, `rejected` |
+| `binnacle_seed_last_load_success` | gauge | |
+| `binnacle_seed_restart_needed` | gauge | |
 | `binnacle_query_log_up` | gauge | |
 | `binnacle_query_log_rows_written_total` | counter | |
 | `binnacle_query_log_dropped_total` | counter | |
@@ -319,7 +342,7 @@ Every DNS request that is read is counted once: in `binnacle_queries_total` if i
 | `binnacle_query_events_dropped_total` | counter | |
 | `binnacle_query_events_write_errors_total` | counter | |
 
-A query for an allowed name has the outcome `answered` or `cached`, like any other. The query log and events call it `allowed`. The metrics of the query log and of events exist only while those are turned on.
+A query for an allowed name has the outcome `answered` or `cached`, like any other. The query log and events call it `allowed`. The metrics of the query log, of events and of the seed file exist only while those are turned on.
 
 `/metrics` itself explains each one. Some to watch:
 
@@ -328,4 +351,5 @@ A query for an allowed name has the outcome `answered` or `cached`, like any oth
 - `binnacle_resolutions_shed_over_share_total` grows if one client, or a forwarder, has used up its share of lookups.
 - `binnacle_cache_lookups_total{result="stale"}` grows if expired answers are in use because name servers fail or are slow. For all names at once, check the internet connection.
 - `binnacle_query_failures_total{reason="dnssec_bogus"}` grows if answers fail validation. A sudden jump for all names points to intercepted DNS.
+- `binnacle_seed_last_load_success` is 0 if the seed file as it is now is not in use, because something is wrong with it.
 - `binnacle_query_log_up` is 0 if the query log does not work, for example because the disk is full.

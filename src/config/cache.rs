@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use super::{ConfigError, DAY, MIB, blocking::number, env_name, invalid, parse_switch};
+use super::{
+    ConfigError, DAY, Given, GivenBy, MIB, blocking::number, env_name, invalid, parse_switch,
+};
 
 /// The settings that have a value: `--serve-stale` and `BINNACLE_SERVE_STALE`, and
 /// so on. The variable counts only if the flag is not given.
@@ -12,8 +14,10 @@ const WITH_VALUE: [&str; 6] = [
     "cache-max-ttl",
     "cache-max-negative-ttl",
     "cache-max-failure-ttl",
-    "serve-stale",
+    SERVE_STALE,
 ];
+
+const SERVE_STALE: &str = "serve-stale";
 
 /// How much the cache may hold, and for how long.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,17 +92,29 @@ impl CacheSettings {
     pub(super) fn finish(
         mut self,
         env: impl Fn(&str) -> Result<Option<String>, ConfigError>,
-    ) -> Result<CacheConfig, ConfigError> {
+    ) -> Result<(CacheConfig, Given), ConfigError> {
+        let mut variables = Vec::new();
         for setting in WITH_VALUE {
             let name = env_name(&setting.to_ascii_uppercase().replace('-', "_"));
             if let Some(value) = env(&name)?.filter(|value| !value.is_empty())
                 && !self.given.iter().any(|given| given == setting)
             {
                 self.config.set(setting, &name, &value)?;
+                variables.push(setting);
             }
         }
         let name = env_name("PREFETCH");
-        self.config.prefetch |= parse_switch(&name, env(&name)?.as_deref())?;
+        let variable = env(&name)?.filter(|value| !value.is_empty());
+        let by_flag = self.config.prefetch;
+        self.config.prefetch |= parse_switch(&name, variable.as_deref())?;
+        let given = Given {
+            serve_stale: GivenBy::either(
+                self.given.iter().any(|given| given == SERVE_STALE),
+                variables.contains(&SERVE_STALE),
+            ),
+            prefetch: GivenBy::either(by_flag, variable.is_some()),
+            ..Given::default()
+        };
 
         let CacheConfig {
             min_ttl, max_ttl, ..
@@ -108,7 +124,7 @@ impl CacheSettings {
             let reason = format!("it is more than --cache-max-ttl, {}", max_ttl.as_secs());
             return Err(invalid("--cache-min-ttl", &min, reason));
         }
-        Ok(self.config)
+        Ok((self.config, given))
     }
 }
 

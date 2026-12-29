@@ -247,8 +247,6 @@ has_file() {
 seed_with() {
     printf 'version: 1\nzones:\n  - name: home.arpa\n    records:\n      - {name: nas.home.arpa, type: A, value: %s}\n' "$1"
 }
-# TODO: remove this switch, and with it the skipping, once --seed is in the image (#60).
-if grep -q -- '--seed' <<<"$(docker run --rm "$image" --help 2>&1)"; then seed=yes; else seed=no; fi
 echo 'version: 1' >"$work/start.yaml"
 seed_with 192.0.2.1 >"$work/first.yaml"
 seed_with 192.0.2.2 >"$work/second.yaml"
@@ -262,35 +260,29 @@ for file in first second; do
     write_seed "$work/$file.yaml"
     is "the $file file is in every pod within $reload_limit s" within "$reload_limit" has_file "$work/$file.yaml"
     echo "      after $((SECONDS - before)) s"
-    if [ "$seed" = yes ]; then
-        wanted=$(sed -n 's/.*value: \([0-9.]*\)}/\1/p' "$work/$file.yaml")
-        is "its record resolves on every pod within $reload_limit s of the change" \
-            within "$((reload_limit - SECONDS + before))" every_pod "$wanted" nas.home.arpa
-        echo "      after $((SECONDS - before)) s"
-    fi
+    wanted=$(sed -n 's/.*value: \([0-9.]*\)}/\1/p' "$work/$file.yaml")
+    is "its record resolves on every pod within $reload_limit s of the change" \
+        within "$((reload_limit - SECONDS + before))" every_pod "$wanted" nas.home.arpa
+    echo "      after $((SECONDS - before)) s"
 done
-if [ "$seed" = yes ]; then
-    check_seed() {
-        docker run --rm --volume "$1:/seed.yaml:ro" "$image" --check-seed /seed.yaml >/dev/null 2>&1
-    }
-    chmod -R a+rX "$work"
-    is "--check-seed accepts the good file" check_seed "$work/second.yaml"
-    is "--check-seed refuses the broken file" [ "$(check_seed "$work/broken.yaml" && echo 0 || echo $?)" = 2 ]
-    seed_refused() {
-        for pod in "${pods[@]}"; do
-            [ "$(metric_of "$pod" binnacle_seed_last_load_success)" = 0 ] || return 1
-        done
-    }
-    write_seed "$work/broken.yaml"
-    is "every pod reports the broken file" within "$reload_limit" seed_refused
-    is "and still answers from the last good one" every_pod 192.0.2.2 nas.home.arpa
-    kube delete pods --selector app.kubernetes.io/name=binnacle-dns --wait=true >/dev/null
-    within 60 one_pod_on "${NODES[@]}" || bad "no new pods with a broken file"
-    is "also after a restart" within 30 every_pod 192.0.2.2 nas.home.arpa
-    write_seed "$work/second.yaml"
-else
-    annotate notice "Not tested yet: the seed file" "SKIPPED, because the image has no --seed: a changed record resolves on every pod, a broken file leaves the old settings in force (#58, #59, #60). That the changed file reaches every pod in time was tested."
-fi
+check_seed() {
+    docker run --rm --volume "$1:/seed.yaml:ro" "$image" --check-seed /seed.yaml >/dev/null 2>&1
+}
+chmod -R a+rX "$work"
+is "--check-seed accepts the good file" check_seed "$work/second.yaml"
+is "--check-seed refuses the broken file" [ "$(check_seed "$work/broken.yaml" && echo 0 || echo $?)" = 2 ]
+seed_refused() {
+    for pod in "${pods[@]}"; do
+        [ "$(metric_of "$pod" binnacle_seed_last_load_success)" = 0 ] || return 1
+    done
+}
+write_seed "$work/broken.yaml"
+is "every pod reports the broken file" within "$reload_limit" seed_refused
+is "and still answers from the last good one" every_pod 192.0.2.2 nas.home.arpa
+kube delete pods --selector app.kubernetes.io/name=binnacle-dns --wait=true >/dev/null
+within 60 one_pod_on "${NODES[@]}" || bad "no new pods with a broken file"
+is "also after a restart" within 30 every_pod 192.0.2.2 nas.home.arpa
+write_seed "$work/second.yaml"
 
 echo "== an upgrade on one node, to an image that cannot be fetched at first"
 # Two nodes would hide a gap on one of them.
@@ -338,12 +330,12 @@ is "the API does not answer" [ "$(kubectl --request-timeout=3s get nodes >/dev/n
 sleep 45
 is "every pod answers over UDP" every_pod 0.0.0.0 stopped-udp.canary.invalid
 is "every pod answers over TCP" every_pod 0.0.0.0 +tcp stopped-tcp.canary.invalid
-if [ "$seed" = yes ]; then is "with the local records" every_pod 192.0.2.2 nas.home.arpa; fi
+is "with the local records" every_pod 192.0.2.2 nas.home.arpa
 stop_probe "nobody had to wait longer than $gap_limit ms at the address"
 read -r node _ _ _ <<<"${pods[0]}"
 container=$(docker exec "$node" crictl ps --quiet --name '^binnacle-dns$')
 docker exec "$node" crictl stop --timeout 20 "$container" >/dev/null
 is "a container that ends is started again without the API" within 60 every_pod 0.0.0.0 restarted.canary.invalid
 
-echo "Kubernetes acceptance: $failed failed, seed file tested: $seed"
+echo "Kubernetes acceptance: $failed failed"
 [ "$failed" = 0 ]

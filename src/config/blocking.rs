@@ -1,7 +1,7 @@
 //! The settings for blocklists and allowed names.
 //!
-//! Lists and allows come from flags and environment variables until the seed file
-//! arrives in milestone 4. What is given in both places adds up.
+//! Lists and allows come from flags, environment variables and the seed file. What is
+//! given in several places adds up.
 
 use std::{collections::HashSet, time::Duration};
 
