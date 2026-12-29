@@ -2,7 +2,7 @@
 //!
 //! Reading goes on after an error, so that one attempt shows them all.
 
-use std::{collections::HashMap, fmt::Display, str::FromStr, time::Duration};
+use std::{collections::HashMap, fmt::Display, net::IpAddr, str::FromStr, time::Duration};
 
 use hickory_proto::rr::{LowerName, Name, RecordType};
 use ipnet::IpNet;
@@ -37,6 +37,11 @@ const MAX_VALUES: usize = 100;
 /// The most networks under `reverse`, each of which can become 128 zones, and the most
 /// blocklists, each of which is downloaded on its own.
 const MAX_FEW: usize = 100;
+
+/// The most names that a reverse lookup of one address can return, like the most values
+/// of an entry. More would make a small question expensive, and with many more the
+/// answer does not even fit into TCP.
+const MAX_NAMES: usize = 100;
 
 /// The longest name as text.
 const MAX_NAME: usize = 253;
@@ -123,10 +128,15 @@ pub fn read(root: Node, errors: &mut Errors) -> Option<Parts> {
     top.finish(errors);
 
     let aliases = check_zones(&zones, errors);
-    parts.zones = zones.into_iter().map(|located| located.zone).collect();
-    // Aliases can lead through wildcards and several zones, so the real thing has to
-    // say where they end.
-    if errors.is_empty() && !aliases.is_empty() {
+    let mut lines = Vec::new();
+    for located in zones {
+        parts.zones.push(located.zone);
+        lines.push(located.lines);
+    }
+    // Aliases can lead through wildcards and several zones, and not every address has
+    // generated names, so the real thing has to say.
+    let busy = busy_addresses(&parts.zones, &lines);
+    if errors.is_empty() && !(aliases.is_empty() && busy.is_empty()) {
         let built = Zones::build(&parts.zones, &parts.reverse, 0);
         for (line, name) in aliases {
             if built.is_endless(&name) {
@@ -137,8 +147,47 @@ pub fn read(root: Node, errors: &mut Errors) -> Option<Parts> {
                 errors.add(line, message);
             }
         }
+        for (line, address) in busy {
+            let names = built.names_of(address);
+            if names > MAX_NAMES {
+                let message = format!(
+                    "{address} has {names} names, and a reverse lookup can return {MAX_NAMES} at \
+                     most; add \"ptr: false\" to the records whose names it need not return"
+                );
+                errors.add(line, message);
+            }
+        }
     }
     Some(parts)
+}
+
+/// Addresses that may have more than [`MAX_NAMES`] names, with the line of the first
+/// one too many.
+fn busy_addresses(zones: &[Zone], lines: &[Vec<usize>]) -> Vec<(usize, IpAddr)> {
+    let mut names: HashMap<IpAddr, usize> = HashMap::new();
+    let mut busy = Vec::new();
+    for (zone, lines) in zones.iter().zip(lines) {
+        for (entry, line) in zone
+            .entries
+            .iter()
+            .zip(lines)
+            .filter(|(entry, _)| entry.ptr)
+        {
+            let addresses: Vec<IpAddr> = match &entry.data {
+                Data::A(all) => all.iter().copied().map(IpAddr::from).collect(),
+                Data::Aaaa(all) => all.iter().copied().map(IpAddr::from).collect(),
+                _ => continue,
+            };
+            for address in addresses {
+                let count = names.entry(address).or_default();
+                *count += 1;
+                if *count == MAX_NAMES + 1 {
+                    busy.push((*line, address));
+                }
+            }
+        }
+    }
+    busy
 }
 
 /// Keys that must be different, with the line of the first.

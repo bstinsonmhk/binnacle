@@ -25,13 +25,26 @@ fn ask(zones: &Zones, name: &str, record_type: RecordType) -> Answer {
     })
 }
 
-/// A file as large as allowed whose names all have the same address, so that one short
-/// question is about all of them.
-fn many_names_for_one_address() -> String {
+/// The most names that one address can have.
+const MOST: usize = 100;
+
+/// A file with this many names for one address, so that a short question is about all
+/// of them.
+fn names_for_one_address(count: usize) -> String {
     let mut text = "version: 1\nzones:\n- name: lan\n  lockdown: true\n  records:\n".to_owned();
-    for n in 0.. {
-        let line = format!("  - {{name: n{n}.lan, type: A, value: 10.0.0.1}}\n");
-        if text.len() + line.len() > MAX_BYTES {
+    for n in 0..count {
+        writeln!(text, "  - {{name: n{n}.lan, type: A, value: 10.0.0.1}}").unwrap();
+    }
+    text
+}
+
+/// A file of about this size, in which every name has an address of its own.
+fn large(size: usize) -> String {
+    let mut text = names_for_one_address(0);
+    for n in 0_u32.. {
+        let address = std::net::Ipv4Addr::from(0x0a00_0000 + n);
+        let line = format!("  - {{name: n{n}.lan, type: A, value: {address}}}\n");
+        if text.len() + line.len() > size {
             break;
         }
         text += &line;
@@ -43,8 +56,10 @@ fn many_names_for_one_address() -> String {
 #[test]
 fn a_reverse_lookup_of_a_busy_address_stays_cheap() {
     const ROUNDS: u32 = 200;
+    let error = parse(&names_for_one_address(MOST + 1)).unwrap_err();
+    assert!(error.contains("ptr: false"), "{error}");
     let files = Files::new();
-    let path = files.write("seed.yaml", &many_names_for_one_address());
+    let path = files.write("seed.yaml", &names_for_one_address(MOST));
     let Some(lab) = start(Settings::new().arg(format!("--seed={path}")).launch()) else {
         return;
     };
@@ -66,7 +81,9 @@ fn a_reverse_lookup_of_a_busy_address_stays_cheap() {
         .server
         .query_tcp("1.0.0.10.in-addr.arpa.", RecordType::PTR);
     assert!(
-        busy < std::time::Duration::from_millis(1) && !reply.metadata.truncation,
+        busy < std::time::Duration::from_millis(1)
+            && !reply.metadata.truncation
+            && reply.answers.len() == MOST,
         "{busy:?} for each lookup, {plain:?} for an ordinary one; over TCP: {} answers, \
          truncated: {}",
         reply.answers.len(),
@@ -77,10 +94,20 @@ fn a_reverse_lookup_of_a_busy_address_stays_cheap() {
 /// What is accepted can be exported, and the export can be used as a seed file.
 #[test]
 fn the_export_of_a_large_file_is_accepted() {
-    let seed = parse(&many_names_for_one_address()).unwrap();
-    let text = seed.to_yaml();
-    let again = parse(&text);
-    assert!(again.is_ok(), "{} bytes: {:?}", text.len(), again.err());
+    // The canonical form is longer than this one.
+    let error = parse(&large(MAX_BYTES)).unwrap_err();
+    assert!(error.contains("canonical form"), "{error}");
+    let mut largest = 0;
+    for part in 50..100 {
+        let Ok(seed) = parse(&large(MAX_BYTES / 100 * part)) else {
+            break;
+        };
+        let text = seed.to_yaml();
+        largest = text.len();
+        assert_eq!(parse(&text).as_ref(), Ok(&seed), "{largest} bytes");
+    }
+    // It came close to the limit.
+    assert!(largest > MAX_BYTES / 100 * 97, "{largest}");
 }
 
 const TYPES: [RecordType; 9] = [

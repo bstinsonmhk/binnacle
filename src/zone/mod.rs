@@ -213,7 +213,7 @@ impl Zones {
         for (address, mut names) in generated {
             let name = reverse::address_name(address);
             // The file wins.
-            if all.has_records(&name) {
+            if all.count_records(&name) > 0 {
                 continue;
             }
             // All records of one name and type have the same TTL (RFC 2181).
@@ -242,12 +242,17 @@ impl Zones {
         records.push(Record::from_rdata(name.clone(), ttl, data));
     }
 
-    fn has_records(&self, name: &Name) -> bool {
+    fn count_records(&self, name: &Name) -> usize {
         let wire = WireName::from(&LowerName::new(name));
         self.depth(&wire, 0)
             .and_then(|depth| self.zones.get(wire.parent(depth)))
             .and_then(|zone| zone.names.get(wire.as_bytes()))
-            .is_some_and(|records| !records.is_empty())
+            .map_or(0, |records| records.len())
+    }
+
+    /// How many records there are for a reverse lookup of this address.
+    pub(crate) fn names_of(&self, address: IpAddr) -> usize {
+        self.count_records(&reverse::address_name(address))
     }
 
     /// How many labels to leave out, at least `from`, to get from a name to its zone.

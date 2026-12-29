@@ -222,16 +222,35 @@ impl Seed {
             }
         };
         let root = yaml::parse(text, errors)?;
-        read::read(root, errors).map(Self::from_parts)
+        let parts = read::read(root, errors)?;
+        let seed = Self::from_parts(parts);
+        // After the errors, because a file is easier to correct than to shorten.
+        if errors.is_empty()
+            && let Err(size) = seed
+        {
+            errors.add(
+                1,
+                format!(
+                    "the file is too large: written out in its canonical form it has {size} \
+                     bytes, and {MAX_BYTES} are possible, so an export could not be loaded"
+                ),
+            );
+        }
+        seed.ok()
     }
 
-    fn from_parts(mut parts: Parts) -> Self {
+    /// Fails with the size of the canonical form if that is too large to be read again.
+    fn from_parts(mut parts: Parts) -> Result<Self, usize> {
         parts.sort();
-        let digest = digest(&SHA256, write::canonical(&parts).as_bytes());
+        let canonical = write::canonical(&parts);
+        if canonical.len() > MAX_BYTES {
+            return Err(canonical.len());
+        }
+        let digest = digest(&SHA256, canonical.as_bytes());
         let mut hash = HEXLOWER.encode(digest.as_ref());
         hash.truncate(HASH_DIGITS);
         let serial = digest.as_ref().first_chunk().copied().unwrap_or_default();
-        Self {
+        Ok(Self {
             zones: parts.zones,
             reverse: parts.reverse,
             allow: parts.allow,
@@ -240,7 +259,7 @@ impl Seed {
             resolver: parts.resolver,
             hash: hash.into(),
             serial: u32::from_be_bytes(serial),
-        }
+        })
     }
 
     /// The local zones.

@@ -63,6 +63,20 @@ pub struct Changes {
     handled: Reading,
     /// A different one that has been seen once.
     pending: Option<Reading>,
+    /// Whether two readings in a row were like `handled`.
+    confirmed: bool,
+}
+
+/// What a reading means.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Step<'a> {
+    /// There is nothing to do, or not yet.
+    Wait,
+    /// The reading at the start, which had to be used at once, was not half of a file:
+    /// the next one is the same. Comes at most once.
+    Confirmed(&'a Reading),
+    /// This is new.
+    Changed(&'a Reading),
 }
 
 impl Changes {
@@ -71,22 +85,28 @@ impl Changes {
         Self {
             handled,
             pending: None,
+            confirmed: false,
         }
     }
 
-    /// Takes the next reading. Returns it if it has to be dealt with now.
-    pub fn next(&mut self, reading: Reading) -> Option<&Reading> {
+    /// Takes the next reading.
+    pub fn next(&mut self, reading: Reading) -> Step<'_> {
         if reading == self.handled {
-            self.pending = None;
-            return None;
+            // If there was another one in between, somebody is writing.
+            if self.pending.take().is_some() || self.confirmed {
+                return Step::Wait;
+            }
+            self.confirmed = true;
+            return Step::Confirmed(&self.handled);
         }
         if self.pending.as_ref() != Some(&reading) {
             self.pending = Some(reading);
-            return None;
+            return Step::Wait;
         }
         self.pending = None;
+        self.confirmed = true;
         self.handled = reading;
-        Some(&self.handled)
+        Step::Changed(&self.handled)
     }
 }
 
@@ -178,21 +198,35 @@ mod tests {
         let good = |text: &str| Reading::Ok(text.as_bytes().to_vec());
         let gone = || Reading::Err("gone".to_owned());
         let mut changes = Changes::after(good("a"));
-        assert_eq!(changes.next(good("a")), None);
         // Still being written.
-        assert_eq!(changes.next(good("a b")), None);
-        assert_eq!(changes.next(good("a b c")), None);
-        assert_eq!(changes.next(good("a b c")), Some(&good("a b c")));
-        assert_eq!(changes.next(good("a b c")), None);
+        assert_eq!(changes.next(good("a b")), Step::Wait);
+        assert_eq!(changes.next(good("a b c")), Step::Wait);
+        assert_eq!(changes.next(good("a b c")), Step::Changed(&good("a b c")));
+        assert_eq!(changes.next(good("a b c")), Step::Wait);
         // Gone for a moment, as when an editor replaces the file.
-        assert_eq!(changes.next(gone()), None);
-        assert_eq!(changes.next(good("a b c")), None);
-        assert_eq!(changes.next(gone()), None);
-        assert_eq!(changes.next(gone()), Some(&gone()));
-        assert_eq!(changes.next(gone()), None);
+        assert_eq!(changes.next(gone()), Step::Wait);
+        assert_eq!(changes.next(good("a b c")), Step::Wait);
+        assert_eq!(changes.next(gone()), Step::Wait);
+        assert_eq!(changes.next(gone()), Step::Changed(&gone()));
+        assert_eq!(changes.next(gone()), Step::Wait);
         // Back to what it was is a change as well.
-        assert_eq!(changes.next(good("a b c")), None);
-        assert_eq!(changes.next(good("a b c")), Some(&good("a b c")));
+        assert_eq!(changes.next(good("a b c")), Step::Wait);
+        assert_eq!(changes.next(good("a b c")), Step::Changed(&good("a b c")));
+    }
+
+    #[test]
+    fn the_first_reading_is_confirmed_once_by_an_equal_one() {
+        let good = |text: &str| Reading::Ok(text.as_bytes().to_vec());
+        let mut changes = Changes::after(good("a"));
+        assert_eq!(changes.next(good("a b")), Step::Wait);
+        assert_eq!(changes.next(good("a")), Step::Wait);
+        assert_eq!(changes.next(good("a")), Step::Confirmed(&good("a")));
+        assert_eq!(changes.next(good("a")), Step::Wait);
+        // Half of a file at the start is never confirmed.
+        let mut changes = Changes::after(good("a"));
+        assert_eq!(changes.next(good("a b")), Step::Wait);
+        assert_eq!(changes.next(good("a b")), Step::Changed(&good("a b")));
+        assert_eq!(changes.next(good("a b")), Step::Wait);
     }
 
     #[test]

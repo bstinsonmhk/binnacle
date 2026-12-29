@@ -344,6 +344,29 @@ fn a_broken_file_changes_nothing_and_is_reported() {
     assert_eq!(logged(server, "the last good copy of it is"), 1);
 }
 
+/// Also if the file never changes while the server runs.
+#[test]
+fn a_good_file_is_kept_for_the_next_start() {
+    let files = Files::new();
+    let path = files.write("seed.yaml", &nas("10.0.0.1"));
+    let state = files.directory("state");
+    let settings = Settings::new()
+        .state_without_log(&state)
+        .arg(format!("--seed={path}"));
+    let Some(lab) = start(settings.clone().launch()) else {
+        return;
+    };
+    let copy = state.join("seed/last-good.yaml");
+    eventually("the copy is there", || match fs::read_to_string(&copy) {
+        Ok(text) if text == nas("10.0.0.1") => Ok(()),
+        other => Err(format!("{other:?}")),
+    });
+    drop(lab);
+    files.write("seed.yaml", "version: 1\nzones: [");
+    let lab = start(settings.launch()).unwrap();
+    check(&lab.server, "nas.home.arpa.", A, "NoError aa 10.0.0.1");
+}
+
 #[test]
 fn without_a_good_copy_the_server_starts_with_its_flags() {
     let files = Files::new();

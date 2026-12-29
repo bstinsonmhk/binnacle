@@ -83,7 +83,7 @@ Only `version` is required. Every entry of a list can have a `note` of up to 1,0
 - **One entry holds all values of one name and type.** A second entry for the same name and type is an error.
 - **Unknown keys, repeated keys and empty values are errors.** Switches are `true` or `false`; `yes` is an error.
 - **One error rejects the whole file.** Messages have the form `FILE:LINE: message`. Up to 100 are shown.
-- Anchors, aliases and tags of YAML are not supported, nor are several documents in one file. The file can have 1 MiB, and `reverse` and `blocklists` 100 entries each.
+- Anchors, aliases and tags of YAML are not supported, nor are several documents in one file. The file can have 1 MiB, both as you wrote it and in its canonical form, with one line for each key, which can be longer. `reverse` and `blocklists` can have 100 entries each.
 - A record belongs to the zone with the longest matching name. In any other it is an error.
 - A CNAME has one value and is the only record of its name. It cannot stand at the name of the zone. At most 12 local ones can follow each other.
 - NS and MX records are not supported. The SOA record is generated.
@@ -101,7 +101,9 @@ A name that is in no zone is looked up publicly, as always. For a name in a zone
 
 If public DNS says that a name does not exist, but it is in the file with another type, the answer is "no such record".
 
-**In a zone that also exists publicly, IPv6 can bypass a local address.** Example: `cloud.example.com` has a public A and a public AAAA record. The file has only an A record for it, with an address in your network. A device then gets your A record and the public AAAA record. If it prefers IPv6, it does not use your local address. Either add a local AAAA record, or set `whole_names: true` for the zone.
+**In a zone that also exists publicly, IPv6 can bypass a local address.** Example: `cloud.example.com` has a public A and a public AAAA record. The file has only an A record for it, with an address in your network. A device then gets your A record and the public AAAA record. If it prefers IPv6, it does not use your local address. A local AAAA record avoids that.
+
+**Public HTTPS records can do the same, for IPv4 too.** Browsers ask for this type as well, and the answer can contain addresses. A seed file cannot have such records, so local A and AAAA records do not help. `whole_names: true` for the zone does. **It is the safe choice whenever a name has to lead to your local address.**
 
 **Blocklists and local names:** a local answer is never blocked, and neither is what a local alias leads to. The types of a name that come from public DNS are blocked as usual.
 
@@ -149,7 +151,7 @@ Example: the zone `home.arpa` has only an A record for `nas.home.arpa`, and a de
 
 As soon as there is a seed file, Binnacle answers reverse lookups for `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` and `fc00::/7` itself, and for the networks under `reverse`. An address in them that is not in the file has no name. Such questions are never sent out.
 
-- Every A and AAAA record in these networks gives its address a name. If several names have the same address, a lookup returns all of them. Leave one out with `ptr: false`.
+- Every A and AAAA record in these networks gives its address a name. If several names have the same address, a lookup returns all of them. Leave one out with `ptr: false`. More than 100 names for one address are an error, unless you write a PTR record for it by hand.
 - To write a name by hand, add a PTR record. It replaces the generated ones for that address:
 
   ```yaml
@@ -180,7 +182,7 @@ Binnacle reads the file every 2 seconds and uses a change when two readings in a
 ### If the file is broken
 
 - **While running:** nothing changes. The log says what is wrong, once, and `binnacle_seed_last_load_success` is 0. The server stays ready.
-- **At the start:** the last good copy from the state directory is used, `seed/last-good.yaml`.
+- **At the start:** the last good copy from the state directory is used, `seed/last-good.yaml`. A file is copied there when two readings in a row agree, so about 2 seconds after the start or a change.
 - **At the start, without such a copy:** the server starts with its flags and variables alone, so without local names, and says so in the log. It does not stop, because Kubernetes would restart it again and again.
 
 In both cases it goes on as soon as the file is corrected.

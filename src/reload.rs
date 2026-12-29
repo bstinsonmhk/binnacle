@@ -9,7 +9,10 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-use tokio::{task::JoinSet, time::MissedTickBehavior};
+use tokio::{
+    task::JoinSet,
+    time::{Instant, MissedTickBehavior},
+};
 
 use crate::{
     block::{Blocklists, Fetcher, LiveLists},
@@ -18,7 +21,7 @@ use crate::{
     pipeline::{Allowlist, Blocklist, LocalZone, Pipeline, Stages},
     seed::{
         Seed,
-        watch::{self, Changes, INTERVAL, LastGood},
+        watch::{self, Changes, INTERVAL, LastGood, Step},
     },
     zone::Zones,
 };
@@ -39,7 +42,7 @@ struct File {
     saved: Option<LastGood>,
     changes: Changes,
     in_use: Option<Seed>,
-    /// Whether the file itself was good, not only the copy of an earlier one.
+    /// Whether the file itself was good at the start, not only the copy of an earlier one.
     good: bool,
 }
 
@@ -152,12 +155,9 @@ impl File {
         let reading = watch::read(path);
         let mut good = true;
         let in_use = match watch::parse(&reading, path) {
-            Ok(seed) => {
-                if let Ok(content) = &reading {
-                    save(saved.as_ref(), content);
-                }
-                Some(seed)
-            }
+            // It is saved when a second reading is the same. Until then it may be half of
+            // a file, which must not replace a better copy.
+            Ok(seed) => Some(seed),
             Err(error) => {
                 good = false;
                 report(&error);
@@ -215,7 +215,8 @@ struct Reloader {
 
 async fn watch(reloader: Reloader) {
     let reloader = Arc::new(Mutex::new(reloader));
-    let mut ticks = tokio::time::interval(INTERVAL);
+    // The first reading was just now.
+    let mut ticks = tokio::time::interval_at(Instant::now() + INTERVAL, INTERVAL);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         ticks.tick().await;
@@ -236,8 +237,17 @@ impl Reloader {
     fn look(&mut self) {
         self.lists.tidy();
         let path = &self.file.path;
-        let Some(reading) = self.file.changes.next(watch::read(path)) else {
-            return;
+        let reading = match self.file.changes.next(watch::read(path)) {
+            Step::Wait => return,
+            Step::Confirmed(reading) => {
+                if let Ok(content) = reading
+                    && self.file.good
+                {
+                    save(self.file.saved.as_ref(), content);
+                }
+                return;
+            }
+            Step::Changed(reading) => reading,
         };
         let seed = match watch::parse(reading, path) {
             Ok(seed) => seed,

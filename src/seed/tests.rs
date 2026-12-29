@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{fmt::Write as _, path::Path};
 
 use proptest::prelude::*;
 
@@ -607,6 +607,36 @@ fn whole_names_are_the_default_only_where_nothing_is_public() {
     );
 }
 
+#[test]
+fn an_address_has_at_most_a_hundred_names() {
+    let file = |count: usize, more: &str| {
+        let mut text = "version: 1\nzones:\n- name: lan\n  records:\n".to_owned();
+        for n in 0..count {
+            writeln!(text, "  - {{name: n{n}.lan, type: A, value: {more}}}").unwrap();
+        }
+        text
+    };
+    let busy = "[10.0.0.1, 198.51.100.1]";
+    seed(&file(100, busy));
+    let error = parse(&file(102, busy)).unwrap_err();
+    // The public address has no generated names, so it does not count.
+    assert_eq!(error.lines().count(), 1, "{error}");
+    assert!(
+        error.starts_with("seed.yaml:105: 10.0.0.1 has 102 names"),
+        "{error}"
+    );
+    assert!(error.contains("\"ptr: false\""), "{error}");
+    seed(&file(300, "10.0.0.1, ptr: false"));
+    // Listed under "reverse", it counts.
+    let reverse = "reverse: [{network: 198.51.100.0/24}]\n";
+    let error = parse(&(file(101, "198.51.100.1") + reverse)).unwrap_err();
+    assert!(error.contains("198.51.100.1 has 101 names"), "{error}");
+    // A handwritten record replaces the generated ones, however many there are.
+    let by_hand = "- name: 10.in-addr.arpa\n  records:\n  - {name: 1.0.0.10.in-addr.arpa, \
+                   type: PTR, value: n1.lan}\n";
+    seed(&(file(300, "10.0.0.1") + by_hand));
+}
+
 /// Text for notes and TXT records, with what YAML gives a meaning to.
 fn text() -> impl Strategy<Value = String> {
     prop_oneof![
@@ -667,7 +697,7 @@ fn random_seed() -> impl Strategy<Value = Option<Seed>> {
             zones: zones.collect(),
             ..Parts::default()
         };
-        parse(&Seed::from_parts(parts).to_yaml()).ok()
+        parse(&Seed::from_parts(parts).unwrap().to_yaml()).ok()
     })
 }
 

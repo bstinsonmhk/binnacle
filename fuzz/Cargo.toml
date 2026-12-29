@@ -16,6 +16,7 @@ cargo-fuzz = true
 
 [dependencies]
 binnacle-dns = { path = ".." }
+hickory-proto = "=0.26.4"
 libfuzzer-sys = "0.4"
 
 [[bin]]
