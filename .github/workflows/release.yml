@@ -52,7 +52,9 @@ jobs:
       - name: Is this a release?
         id: plan
         env:
-          DEVELOPMENT_BRANCH: claude/eloquent-goodall-l1un1i
+          # Patterns with a space between them. A pull request from one of these brings a
+          # milestone. Others in claude/ may be small, so they are not all listed.
+          MILESTONE_BRANCHES: claude/m[0-9]* claude/eloquent-goodall-l1un1i
         run: /usr/bin/python3 ci/release/release.py plan out
       # Issues that the merge will close are still open, and so not listed yet.
       - name: Preview the notes

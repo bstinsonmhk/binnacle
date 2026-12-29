@@ -4,7 +4,7 @@ name: Supply chain
 
 on:
   push:
-    branches: [main, claude/eloquent-goodall-l1un1i]
+    branches: [main, "claude/**", "agent/**", "fix/**"]
   # Also for the milestone pull request, although the push has run it: it takes less
   # than a minute, and a required check must not be skipped.
   pull_request:
