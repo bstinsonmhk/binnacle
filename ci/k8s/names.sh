@@ -3,6 +3,8 @@
 
 export NETWORK=binnacle-k8s
 export SUBNET=172.30.53.0/24
+# This machine in that network: the client whose address has to be in the query log.
+export GATEWAY=172.30.53.1
 # The one address that MetalLB has to give away.
 export DNS_ADDRESS=172.30.53.200
 export SERVER=binnacle-k8s-server

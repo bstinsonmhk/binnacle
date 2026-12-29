@@ -147,19 +147,18 @@ stop_probe() {
     is "$1" awk -F= -v limit="$gap_limit" '$NF > limit { bad = 1 } END { exit bad || NR != 2 }' "$work/probe"
 }
 
-gateway=$(docker network inspect --format '{{(index .IPAM.Config 0).Gateway}}' "$NETWORK")
 # Everything under it is blocked, so that each check can use a name of its own.
 mkdir "$work/web"
 echo 'canary.invalid' >"$work/web/list.txt"
-/usr/bin/python3 -m http.server --bind "$gateway" --directory "$work/web" 8953 >"$work/web.log" 2>&1 &
+/usr/bin/python3 -m http.server --bind "$GATEWAY" --directory "$work/web" 8953 >"$work/web.log" 2>&1 &
 web=$!
 cat >"$work/values.yaml" <<VALUES
 image: {repository: ${image%:*}, tag: ${image##*:}, pullPolicy: IfNotPresent}
 queryLog: {enabled: true}
 extraArgs:
   - --allow-http-blocklists
-  - --allow-blocklist-net=$gateway/32
-  - --blocklist=domains=http://$gateway:8953/list.txt
+  - --allow-blocklist-net=$GATEWAY/32
+  - --blocklist=domains=http://$GATEWAY:8953/list.txt
 VALUES
 
 echo "== installation with one command"
@@ -207,7 +206,7 @@ blocked ask +tcp client-tcp.canary.invalid || bad "no answer over TCP"
 for name in client-udp client-tcp; do
     is "$name is in a log" within 20 in_log "$name.canary.invalid"
     client=$(logged_anywhere "$name.canary.invalid" | cut -d' ' -f1)
-    is "with the real address of this client, $gateway (found: $client)" [ "$client" = "$gateway" ]
+    is "with the real address of this client, $GATEWAY (found: $client)" [ "$client" = "$GATEWAY" ]
 done
 
 echo "== a pod is replaced"

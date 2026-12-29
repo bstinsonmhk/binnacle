@@ -22,14 +22,12 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # Dependabot does not see any of these. The pause and CoreDNS images are those of this
 # version of k3s: scripts/airgap/image-list.txt in its repository.
-# Without a digest: MetalLB's images, because their registry could not be reached when
-# this was written. The first run in CI prints them.
 K3S=${K3S_IMAGE:-docker.io/rancher/k3s:v1.37.4-k3s1@sha256:df13d70f3ae9f8b4fc60516ef6c78d6f7da7367e41016611ed9a7f2e9b804f9a}
 SYSTEM_IMAGES=(
     docker.io/rancher/mirrored-pause:3.10.2@sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4
     docker.io/rancher/mirrored-coredns-coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26
-    quay.io/metallb/controller:v0.16.2
-    quay.io/metallb/speaker:v0.16.2
+    quay.io/metallb/controller:v0.16.2@sha256:34a6f107f29c4fc6e9d084a7f3bdb781aae7b5ee2b534195a2775ab68c09c503
+    quay.io/metallb/speaker:v0.16.2@sha256:01666518b091a6651d68891c802db84b2219495d7e0e41c2e61c46f9976be231
 )
 METALLB_URL=https://raw.githubusercontent.com/metallb/metallb/v0.16.2/config/manifests/metallb-native.yaml
 METALLB_SHA256=e5f7c268f114c446dc60aaad71b7cabf861f637743e033e354d7d48592807c6d
@@ -82,7 +80,7 @@ up() {
     echo "$METALLB_SHA256  $work/metallb.yaml" | sha256sum --check --quiet ||
         broken "MetalLB's manifest has changed"
 
-    docker network create --subnet "$SUBNET" "$NETWORK" >/dev/null
+    docker network create --subnet "$SUBNET" --gateway "$GATEWAY" "$NETWORK" >/dev/null
     local token
     token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
     # /run and /var/run as in k3s's own example for Docker Compose. The server reaches

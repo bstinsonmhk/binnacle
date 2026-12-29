@@ -152,6 +152,8 @@ class Chart(unittest.TestCase):
             self.daemonset["spec"]["updateStrategy"]["rollingUpdate"],
             {"maxSurge": 1, "maxUnavailable": 0},
         )
+        # The template says why.
+        self.assertNotIn("minReadySeconds", self.daemonset["spec"])
 
     def test_there_is_time_to_stop(self):
         # Stopping takes up to 9.5 seconds (src/app.rs).

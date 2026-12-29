@@ -17,7 +17,9 @@ spec:
     rollingUpdate:
       maxSurge: 1
       maxUnavailable: 0
-  minReadySeconds: 10
+  # No minReadySeconds: together with maxSurge, an upgrade that begins within that time of
+  # the last one never ends. Kubernetes (seen in 1.37.4) then forgets to look again, and
+  # both pods stay.
   template:
     metadata:
       # Never put a checksum of the seed file here. Pods reload by themselves, and keep an
