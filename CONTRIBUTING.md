@@ -21,6 +21,8 @@ Security problems are the exception. See [SECURITY.md](SECURITY.md).
 
 Each milestone reaches `main` through one pull request, which the maintainer reviews and merges. Use a merge commit: the development branch continues afterwards, and issues refer to its commits. Smaller pull requests are squashed. Rebase merges are not used. The "Release plan" check on a pull request to `main` says which one it needs.
 
+After such a merge, move the development branch to the merge commit on your machine, but push it only together with the next work. If it is pushed on its own, GitHub checks a second time what it has just checked on `main`.
+
 If you contribute from a fork, open your pull request against `main`.
 
 ## Before you open a pull request
@@ -48,6 +50,7 @@ Binnacle is built with AI coding agents, under the maintainer's review. Every pi
 
 - **A closed issue can still be missing from `main`.** The fix gets there with the milestone's pull request.
 - **A finding in somebody else's area becomes an issue for that owner,** not a remark in a report.
+- **Reports and comments are concise, in plain, standard technical English.** They give the result, the evidence and helpful background, not every step. The coordinator tells the maintainer about outcomes, decisions needed and risks.
 - **A vulnerability that is not fixed yet never becomes a public issue.** It goes to the coordinator, and [SECURITY.md](SECURITY.md) applies.
 
 Each milestone has a board, which its `tracking` issue links to. It is made from the labels, so change those and not the board:

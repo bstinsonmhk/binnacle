@@ -1,7 +1,14 @@
 //! The `binnacle-dns` binary.
 #![forbid(unsafe_code)]
 
-use std::{env, io::Write, num::NonZeroUsize, process::ExitCode, thread};
+use std::{
+    env,
+    io::Write,
+    num::NonZeroUsize,
+    panic::{self, PanicHookInfo},
+    process::ExitCode,
+    thread,
+};
 
 use binnacle_dns::{
     PROJECT_NAME, app,
@@ -68,6 +75,10 @@ fn print(text: &str) -> ExitCode {
 }
 
 fn serve(config: Config) -> ExitCode {
+    panic::set_hook(Box::new(|info| {
+        // Nothing can be done if that fails, and a panic in here would abort.
+        let _ = writeln!(std::io::stderr(), "{}", panic_report(info));
+    }));
     if let Err(error) = start_logging() {
         eprintln!("{error}");
         return ExitCode::from(2);
@@ -127,6 +138,17 @@ async fn run(config: Config, resolutions: Handle) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+/// What to print about a panic: where it was, and the message only if that is fixed
+/// text. One that was put together may contain the name that somebody looked up,
+/// which the log must not (see [`CRATES_THAT_LOG_NAMES`]).
+fn panic_report(info: &PanicHookInfo<'_>) -> String {
+    let message = info.payload().downcast_ref::<&'static str>();
+    let message = message.unwrap_or(&"(message withheld, it may contain a query name)");
+    let place = info.location().map(ToString::to_string);
+    let place = place.as_deref().unwrap_or("an unknown place");
+    format!("internal error, please report it: panic at {place}: {message}")
+}
+
 /// Logs to stderr. Stdout is reserved for the JSON event stream of milestone 2.
 fn start_logging() -> Result<(), String> {
     let filter = match env::var("RUST_LOG") {
@@ -163,11 +185,36 @@ fn log_filter(text: &str) -> Result<Targets, ParseError> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::panic)]
+
+    use std::sync::mpsc;
 
     use tracing::Level;
 
     use super::*;
+
+    #[test]
+    fn a_panic_does_not_print_query_names() {
+        let (sender, reports) = mpsc::channel();
+        let before = panic::take_hook();
+        let here = thread::current().id();
+        panic::set_hook(Box::new(move |info| {
+            if thread::current().id() == here {
+                sender.send(panic_report(info)).unwrap();
+            } else {
+                before(info);
+            }
+        }));
+        let name = "secret.example.com.";
+        panic::catch_unwind(|| panic!("no zone for {name}")).unwrap_err();
+        panic::catch_unwind(|| panic!("fixed text")).unwrap_err();
+        let _ = panic::take_hook();
+
+        let (put_together, fixed) = (reports.recv().unwrap(), reports.recv().unwrap());
+        assert!(!put_together.contains("secret"), "{put_together}");
+        assert!(put_together.contains("main.rs:"), "{put_together}");
+        assert!(fixed.ends_with(": fixed text"), "{fixed}");
+    }
 
     #[test]
     fn libraries_that_log_names_are_silent_unless_named() {

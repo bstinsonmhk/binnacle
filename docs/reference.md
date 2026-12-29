@@ -114,6 +114,7 @@ They are constants in the code. None of these can be configured yet. "One client
 | Time for one lookup | 5 seconds | SERVFAIL |
 | Queries to name servers for one lookup | 128 | SERVFAIL |
 | Records in one reply from a name server | 500 | SERVFAIL |
+| Size of one reply from a name server | 256 KiB in memory, by estimate | SERVFAIL |
 | Signed zones above one name | 10 | SERVFAIL |
 | Aliases (CNAME) in a chain | 12 | SERVFAIL |
 | UDP queries being answered | 4,096, and 512 for one client | dropped |
@@ -131,7 +132,7 @@ Answers are kept for as long as their TTL says, within these limits. Times are i
 | Setting | Default | Range | Why this default |
 | --- | --- | --- | --- |
 | `--cache-max-mib` | 32 MiB | 1 to 65,536 | Room for about 20,000 ordinary answers. In a simulation of a home with 100,000 queries a day, more room gained nothing. A quarter of it lost 2 points of hit rate. |
-| `--cache-min-ttl` | 0 | 0 to 3600 | Does what the owner of a name asked for. Short TTLs often mean that an address is about to move. Unbound has the same default. |
+| `--cache-min-ttl` | 0 | 0 to 300 | Does what the owner of a name asked for. Short TTLs often mean that an address is about to move, so more than five minutes is refused. Unbound has the same default. |
 | `--cache-max-ttl` | 86400, one day | 1 to 604,800 | A wrong answer that its owner has corrected is gone after a day. Unbound and PowerDNS have the same default, BIND a week. |
 | `--cache-max-negative-ttl` | 900, 15 minutes | 0 to 86,400 | For "does not exist". A home notices the wait more than the extra lookups. See [Names that do not exist](#names-that-do-not-exist). Unbound and PowerDNS allow an hour, BIND three. |
 | `--cache-max-failure-ttl` | 30 | 1 to 300 | Longest pause before a name that keeps failing is tried again. The first is 5 seconds (or this, if it is less), and each is twice the one before. |
@@ -153,7 +154,7 @@ These are fixed:
 - **The TTL that clients see counts down** and is at least 1 while an answer is fresh, unless it was 0 from the start.
 - **If the cache is full,** answers that are asked for often stay, and a name that was asked for once makes room. The TTL plays no part in that.
 
-**Memory:** the budget covers the answers, by estimate, and is never exceeded. Because freed memory is not always returned, allow twice the budget: with 32 MiB and hostile answers, the process grew by up to 59 MiB. The resolver's own caches come on top. They are limited by number of entries, not by bytes, so give the process a memory limit if untrusted devices can use it.
+**Memory:** the budget covers the answers, by estimate, and is never exceeded. Because freed memory is not always returned, allow twice the budget: with 32 MiB and hostile answers, the process grew by up to 59 MiB. The resolver's own caches come on top. They start again empty after 16 MiB of replies from name servers, by estimate, and answers that are in the cache stay there. One client can make the whole process take about 110 MiB, and several with 240 lookups in progress about 330 MiB.
 
 ### Names that do not exist
 

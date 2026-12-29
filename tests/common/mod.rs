@@ -23,7 +23,7 @@
 
 use std::{
     env,
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     process::{Child, ChildStdout, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, mpsc},
@@ -400,19 +400,24 @@ remote-control:
 
     /// Sends a request with any flags or EDNS options over UDP.
     pub fn send_udp(&self, request: &Message) -> Message {
+        let (request_bytes, limit) = (request.to_vec().unwrap(), patience());
         let response = self
-            .exchange(&request.to_vec().unwrap(), patience())
-            .expect("no response");
+            .try_exchange_from(self.loopback(), &request_bytes, limit)
+            // The kind tells a slow server from one that is gone.
+            .unwrap_or_else(|error| panic!("no response: {error} ({:?})", error.kind()));
         parse_response(request, &response)
     }
 
     /// Sends one datagram and returns the first that comes back, if any.
     pub fn exchange(&self, request: &[u8], timeout: Duration) -> Option<Vec<u8>> {
-        let local = match self.dns {
+        self.exchange_from(self.loopback(), request, timeout)
+    }
+
+    fn loopback(&self) -> IpAddr {
+        match self.dns {
             SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
             SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        };
-        self.exchange_from(local, request, timeout)
+        }
     }
 
     /// The same as a client with another address.
@@ -422,13 +427,30 @@ remote-control:
         request: &[u8],
         timeout: Duration,
     ) -> Option<Vec<u8>> {
+        self.try_exchange_from(client, request, timeout).ok()
+    }
+
+    fn try_exchange_from(
+        &self,
+        client: IpAddr,
+        request: &[u8],
+        timeout: Duration,
+    ) -> io::Result<Vec<u8>> {
         let socket = UdpSocket::bind((client, 0)).unwrap();
         socket.set_read_timeout(Some(timeout)).unwrap();
         socket.connect(self.dns).unwrap();
         socket.send(request).unwrap();
+        let end = Instant::now() + timeout;
         let mut buffer = [0; 65_535];
-        let length = socket.recv(&mut buffer).ok()?;
-        Some(buffer[..length].to_vec())
+        loop {
+            match socket.recv(&mut buffer) {
+                Ok(length) => return Ok(buffer[..length].to_vec()),
+                // Linux does that to a process that was paused, however briefly.
+                Err(error)
+                    if error.kind() == io::ErrorKind::Interrupted && Instant::now() < end => {}
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Fetches `/metrics` as text.

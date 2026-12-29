@@ -1,6 +1,13 @@
 //! Finding the right server, and coping with the wrong ones.
 
-use std::{collections::BTreeSet, fmt::Write, net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    fmt::Write,
+    net::Ipv4Addr,
+    sync::Arc,
+    thread::sleep,
+    time::{Duration, Instant},
+};
 
 use hickory_proto::{
     dnssec::rdata::DNSSECRData,
@@ -979,4 +986,137 @@ fn a_record_of_another_class_is_not_passed_on() {
         }
     }
     lab.check_control();
+}
+
+/// A server for a domain can keep saying that the domain is its own, but the
+/// parent has the last word ("ghost domains").
+#[test]
+fn h79_a_domain_ends_when_its_parent_drops_the_delegation() {
+    const KEPT_FOR: u32 = 2;
+    const GHOST: &str = "ghost.parent.test.";
+    let Some(lab) = lab(|plan| {
+        plan.zone("parent.test.", &[ip(20)], Denial::Unsigned, "");
+        plan.zone(GHOST, &[ip(21)], Denial::Unsigned, "* A 192.0.2.21");
+        // By its own account, the domain has a server elsewhere, which nobody drops.
+        plan.records("remote.lab.").add("ns9 A 127.66.0.21");
+        plan.records(GHOST).add("@ NS ns9.remote.lab.");
+    }) else {
+        return;
+    };
+    let glue = "ns1.ghost.parent.test.";
+    lab.net.edit("parent.test.", |zone, _| {
+        zone.set(GHOST, RecordType::NS).records[0].ttl = KEPT_FOR;
+        zone.set(glue, A).records[0].ttl = KEPT_FOR;
+    });
+    lab.net.edit(GHOST, |zone, _| {
+        for record in &mut zone.set(GHOST, RecordType::NS).records {
+            record.ttl = 86_400;
+        }
+        zone.set(glue, A).records[0].ttl = 86_400;
+    });
+    lab.check(
+        &format!("first.{GHOST}"),
+        A,
+        Want::Insecure(&["192.0.2.21"]),
+    );
+    lab.net.edit("parent.test.", |zone, _| {
+        let ghost = name(GHOST);
+        zone.sets.retain(|(owner, _), _| !ghost.zone_of(owner));
+    });
+
+    // What keeps such a domain alive elsewhere is to ask for it all the time. Which
+    // of the two lists is found when is a matter of milliseconds.
+    let end = Instant::now() + Duration::from_secs(u64::from(KEPT_FOR) + 20);
+    for attempt in 0.. {
+        lab.ask(GHOST, RecordType::NS);
+        let got = lab.ask(&format!("n{attempt}.{GHOST}"), A);
+        if got.code() == ResponseCode::NXDomain {
+            break;
+        }
+        assert!(Instant::now() < end, "still there: {}", got.message);
+        sleep(Duration::from_millis(100));
+    }
+    lab.check_control();
+}
+
+/// Binnacle varies the case of the letters in its questions at random. Somebody who
+/// guesses at a question cannot know it.
+#[test]
+fn h46_a_reply_with_the_letters_in_another_case_is_not_believed() {
+    if common::not_for_unbound("the case of letters, which it does not vary") {
+        return;
+    }
+    let Some(lab) = lab(|_| {}) else { return };
+    lab.net.behave(
+        PLAIN,
+        Arc::new(|seen: &Seen, mut reply: Message| {
+            if seen.kind == A && !seen.tcp {
+                let other = |letter: char| {
+                    if letter.is_ascii_lowercase() {
+                        letter.to_ascii_uppercase()
+                    } else {
+                        letter.to_ascii_lowercase()
+                    }
+                };
+                let other_case: String = seen.raw_name.chars().map(other).collect();
+                reply.queries[0].set_name(Name::from_ascii(other_case).unwrap());
+                reply.answers = vec![a_record(&seen.name, FORGED)];
+            }
+            vec![Act::Send(reply)]
+        }),
+    );
+    // Over TCP, where nobody can guess, the truth comes out.
+    lab.check("www.plain.test.", A, Want::Insecure(&["192.0.2.6"]));
+    let seen = lab.net.seen_by(PLAIN);
+    let over = |tcp| seen.iter().any(|seen| seen.kind == A && seen.tcp == tcp);
+    assert!(over(false) && over(true), "{}", lab.net.log());
+}
+
+/// Every zone on the way gets validated. Its keys are asked for while the way down
+/// is still being looked for, not after the answer, or slow links take too long.
+#[test]
+fn h40_keys_are_fetched_on_the_way_down() {
+    if common::not_for_unbound("the order of questions") {
+        return;
+    }
+    let Some(lab) = lab(|plan| {
+        plan.zone(
+            "one.test.",
+            &[ip(20)],
+            Denial::Nsec,
+            "go CNAME www.two.lab.",
+        );
+        plan.zone("two.lab.", &[ip(21)], Denial::Nsec, "www A 192.0.2.7");
+    }) else {
+        return;
+    };
+    for server in [ROOT, TEST, ip(3), ip(20), ip(21)] {
+        let slow = net::slow(Duration::from_millis(100));
+        lab.net.behave(server, slow);
+    }
+    lab.check("go.one.test.", A, Want::Secure(&["192.0.2.7"]));
+
+    let seen = lab.net.seen();
+    let position = |name: &str, kind| {
+        seen.iter()
+            .position(|seen| seen.name == name && seen.kind == kind)
+            .unwrap_or_else(|| panic!("no {name} {kind}\n{}", lab.net.log()))
+    };
+    for (question, first) in [
+        (("test.", RecordType::DS), "go.one.test."),
+        (("test.", RecordType::DNSKEY), "go.one.test."),
+        (("one.test.", RecordType::DNSKEY), "www.two.lab."),
+        (("go.one.test.", RecordType::CNAME), "www.two.lab."),
+        (("lab.", RecordType::DNSKEY), "www.two.lab."),
+        (("two.lab.", RecordType::DS), "www.two.lab."),
+    ] {
+        let (name, kind) = question;
+        let in_time = position(name, kind) < position(first, A);
+        assert!(in_time, "{name} {kind} too late\n{}", lab.net.log());
+    }
+    let mut questions: Vec<_> = seen.iter().map(|seen| (&seen.name, seen.kind)).collect();
+    questions.sort();
+    let all = questions.len();
+    questions.dedup();
+    assert_eq!(questions.len(), all, "asked twice\n{}", lab.net.log());
 }

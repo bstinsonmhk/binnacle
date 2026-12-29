@@ -90,7 +90,7 @@ Options:
 Options for the cache. Times are in seconds:
   --cache-max-mib N             Memory for answers, by estimate [default: 32]
   --cache-min-ttl SECONDS       Keep answers for at least this long, although their
-                                owner asked for less; at most 3600 [default: 0]
+                                owner asked for less; at most 300 [default: 0]
   --cache-max-ttl SECONDS       Keep answers for at most this long [default: 86400]
   --cache-max-negative-ttl SECONDS
                                 The same for \"does not exist\" [default: 900]

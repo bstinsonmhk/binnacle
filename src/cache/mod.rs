@@ -42,6 +42,8 @@ mod store;
 mod testing;
 mod weight;
 
+pub(crate) use weight::weigh_records;
+
 use std::time::Duration;
 
 pub use self::resolver::{Answer, AnswerError, CacheLookup, CachingResolver};

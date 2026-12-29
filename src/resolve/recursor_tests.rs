@@ -725,6 +725,25 @@ async fn a_server_without_the_zone_does_not_stop_the_next_one() {
     assert!(matches!(error, ResolveError::Unreachable(_)), "{error:?}");
 }
 
+/// As at powerdns.knot.delegations.wb.sidnlabs.nl: most of the listed servers answer
+/// the question for the zone's keys with a referral to the zone itself. Taking that
+/// for an answer means that there are no keys, and everything in the zone is bogus,
+/// also the next time.
+#[tokio::test]
+async fn a_referral_is_no_answer_to_a_question_for_keys() {
+    let lame = Mood::LameAbout(RecordType::DNSKEY);
+    for _ in 0..8 {
+        let moods = [lame.clone(), lame.clone(), lame.clone(), Mood::Healthy];
+        let lab = Lab::new([leaf(Zone::signed("keys.test.")).servers(&moods)]).await;
+        for (name, expected) in [
+            ("www.keys.test.", "Secure NoError 1"),
+            ("nope.keys.test.", "Secure NXDomain 0"),
+        ] {
+            assert_eq!(lab.verdict(name, A).await, expected, "{name}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_closed_port_costs_no_time() {
     for _ in 0..4 {
@@ -1484,11 +1503,30 @@ async fn cost_of_following_aliases_ourselves() {
         }
     }
     // Nine to start with. Each alias into another signed zone costs Hickory
-    // five queries and us two more: its own CNAME query, and asking for the target
-    // under its own name.
+    // five queries and us one more: its own CNAME query. Whether a zone begins at
+    // the alias is not asked again.
     for (aliases, ours, sent) in costs {
-        let expected = 9 + aliases * if ours { 7 } else { 5 };
+        let expected = 9 + aliases * if ours { 6 } else { 5 };
         assert_eq!(sent, expected, "{aliases} aliases, followed by us: {ours}");
         assert!(sent < MAX_UPSTREAM_QUERIES as usize);
+    }
+}
+
+/// Small on the wire, but not in memory.
+#[tokio::test]
+async fn a_reply_that_takes_too_much_memory_is_refused() {
+    let txt = |strings: usize| {
+        let strings = rdata::TXT::try_new((0..strings).map(|_| *b"x")).unwrap();
+        Record::from_rdata(name("www.big.test."), TTL, RData::TXT(strings))
+    };
+    for (strings, fits) in [(4_000, true), (28_000, false)] {
+        let lab = Lab::new([Zone::unsigned("big.test.").with(txt(strings))]).await;
+        let reply = lab.ask("www.big.test.", RecordType::TXT).await;
+        if fits {
+            assert_eq!(reply.unwrap().answers.len(), 1);
+        } else {
+            let limit = ResolveError::LimitExceeded("bytes per reply".into());
+            assert_eq!(reply.unwrap_err(), limit);
+        }
     }
 }

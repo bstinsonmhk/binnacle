@@ -1,9 +1,10 @@
 //! The [`Resolver`] that recurses from the root servers, built on Hickory.
 
-use std::{panic::AssertUnwindSafe, sync::Arc, time::Instant};
+use std::{convert::Infallible, panic::AssertUnwindSafe, sync::Arc, time::Instant};
 
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use futures_util::FutureExt;
+use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use hickory_proto::{
     op::{Message, Query},
     rr::{DNSClass, Name, RecordType},
@@ -36,6 +37,14 @@ const VALIDATION_CACHE_ENTRIES: usize = 8_192;
 /// Zones whose name servers are remembered, and name servers whose response times
 /// are.
 const NAME_SERVER_CACHE_ENTRIES: usize = 1_024;
+
+/// Bytes of replies, by estimate, after which Hickory gets new caches.
+///
+/// Its limits above count entries, whatever their size, and it keeps up to three
+/// copies of a reply. New caches cost a few more queries for the names that come
+/// next. Many small replies push everything out as well, so this gives nobody a new
+/// way to do harm.
+const REPLY_BUDGET: u64 = 16 * 1024 * 1024;
 
 /// Hickory spends one step per label when it looks for a zone's name servers. Its
 /// default of 24 is too few for the 34 labels of an IPv6 reverse name.
@@ -73,7 +82,10 @@ const ALSO_DENIED: [&str; 5] = [
 
 /// Recursion with DNSSEC validation, starting at the root servers.
 pub(super) struct HickoryResolver<P: ConnectionProvider = UpstreamPort> {
-    recursor: Recursor<Guard<P>>,
+    recursor: ArcSwap<Recursor<Guard<P>>>,
+    /// Makes one with empty caches.
+    fresh: Box<dyn Fn() -> Result<Recursor<Guard<P>>, BuildError> + Send + Sync>,
+    guard: Guard<P>,
 }
 
 impl HickoryResolver {
@@ -94,18 +106,28 @@ impl HickoryResolver {
         dnssec.nsec3_hard_iteration_limit = Some(NSEC3_HARD_ITERATIONS);
         dnssec.validation_cache_size = Some(VALIDATION_CACHE_ENTRIES);
 
-        let recursor = Recursor::new(
-            &servers,
-            DnssecPolicy::ValidateWithStaticKey(dnssec),
-            None,
-            options(config, leaf_ttl)?,
-            Guard::new(UpstreamPort::new(config.upstream_port)),
-        )
-        .map_err(|error| BuildError(error.to_string()))?;
-        if !recursor.is_validating() {
-            return Err(BuildError("DNSSEC validation is not active".to_owned()));
-        }
-        Ok(Self { recursor })
+        let options = options(config, leaf_ttl)?;
+        let guard = Guard::new(UpstreamPort::new(config.upstream_port));
+        let provider = guard.clone();
+        let fresh = move || {
+            let recursor = Recursor::new(
+                &servers,
+                DnssecPolicy::ValidateWithStaticKey(dnssec.clone()),
+                None,
+                options.clone(),
+                provider.clone(),
+            )
+            .map_err(|error| BuildError(error.to_string()))?;
+            if !recursor.is_validating() {
+                return Err(BuildError("DNSSEC validation is not active".to_owned()));
+            }
+            Ok(recursor)
+        };
+        Ok(Self {
+            recursor: ArcSwap::from_pointee(fresh()?),
+            fresh: Box::new(fresh),
+            guard,
+        })
     }
 }
 
@@ -141,10 +163,12 @@ fn options(config: &RecursionConfig, leaf_ttl: u32) -> Result<RecursorOptions, B
 /// Records that describe the DNS tree are kept, since every resolution needs
 /// them. Everything else expires quickly.
 ///
-/// The `RRSIG` entry governs something else as well: how long Hickory remembers
-/// that a record set validated (positive) or did not (negative). A failure can be
-/// the fault of a server that was slow for a moment, and it is remembered for
-/// everybody who needs the same key, so it is kept only briefly.
+/// The `RRSIG` entry is meant to govern something else as well: how long Hickory
+/// remembers that a record set validated (positive) or did not (negative). A failure
+/// is remembered for everybody who needs the same key, so it should be brief. But
+/// Hickory 0.26.4 forgets these limits when the size of that cache is set, as we do
+/// to bound memory. So a failure is remembered for up to 60 seconds, which is also
+/// what Unbound does by default.
 ///
 /// This goes through JSON because `TtlBounds` has no public constructor.
 fn cache_policy(leaf_ttl: u32) -> Result<TtlConfig, BuildError> {
@@ -160,6 +184,51 @@ fn cache_policy(leaf_ttl: u32) -> Result<TtlConfig, BuildError> {
 }
 
 impl<P: ConnectionProvider> HickoryResolver<P> {
+    /// Replaces Hickory's caches if they may have grown too large. Resolutions that
+    /// are in progress finish with the old ones.
+    fn limit_memory(&self) {
+        if !self.guard.is_spent(REPLY_BUDGET) {
+            return;
+        }
+        match (self.fresh)() {
+            Ok(recursor) => {
+                tracing::debug!("starting over with empty caches in the recursor");
+                self.recursor.store(Arc::new(recursor));
+            }
+            // It worked at the start with the same input.
+            Err(error) => tracing::warn!(%error, "cannot replace the recursor's caches"),
+        }
+    }
+
+    /// Asks some questions as soon as it is clear that they will come up.
+    ///
+    /// Hickory by itself only starts to validate when it has the answer, and we
+    /// only turn to an alias when Hickory is done with the name. All of that is one
+    /// question after the other. If the reply is in Hickory's cache by then, or at
+    /// least on its way, it takes next to no time. The questions are the same, and
+    /// so is what Hickory makes of the replies. What we get here is thrown away.
+    ///
+    /// Never returns.
+    async fn think_ahead(&self, usage: &Arc<Usage>) -> Infallible {
+        let asking = async {
+            let mut asking = FuturesUnordered::new();
+            loop {
+                tokio::select! {
+                    question = usage.next_foreseen() => {
+                        let recursor = self.recursor.load_full();
+                        asking.push(async move {
+                            recursor.resolve(question, Instant::now(), true).await
+                        });
+                    }
+                    Some(_) = asking.next() => {}
+                }
+            }
+        };
+        // If that ends in a panic or at a limit, there is just no more of it.
+        let _: Option<Result<(), _>> = usage.track(AssertUnwindSafe(asking).catch_unwind()).await;
+        std::future::pending().await
+    }
+
     /// Asks Hickory one question. All upstream traffic comes from here.
     pub(super) async fn ask(
         &self,
@@ -171,7 +240,8 @@ impl<P: ConnectionProvider> HickoryResolver<P> {
         let query = Query::query(name, record_type);
         // DNSSEC records are always asked for; the server removes them for
         // clients that did not.
-        let resolution = self.recursor.resolve(query, Instant::now(), true);
+        let recursor = self.recursor.load_full();
+        let resolution = recursor.resolve(query, Instant::now(), true);
         // Hickory has had panics that a packet could trigger. The caller may be
         // resolving for several clients at once, so do not take it down.
         usage
@@ -198,13 +268,22 @@ impl<P: ConnectionProvider> Resolver for HickoryResolver<P> {
         let mut name = Name::from(&question.name);
         name.set_fqdn(true);
 
+        self.limit_memory();
         let usage = Arc::new(Usage::new(Arc::clone(stats)));
         let ask = |name, kind| self.ask(name, kind, &usage);
-        let mut reply = chase::resolve(name.clone(), question.record_type, &usage, ask).await;
-        let failed = !matches!(&reply, Ok(reply) if reply.dnssec != DnssecStatus::Bogus);
-        if failed && usage.try_again() {
-            reply = chase::resolve(name, question.record_type, &usage, ask).await;
-        }
+        let resolution = async {
+            let reply = chase::resolve(name.clone(), question.record_type, &usage, ask).await;
+            let failed = !matches!(&reply, Ok(reply) if reply.dnssec != DnssecStatus::Bogus);
+            if failed && usage.try_again() {
+                return chase::resolve(name, question.record_type, &usage, ask).await;
+            }
+            reply
+        };
+        let reply = tokio::select! {
+            biased;
+            reply = resolution => reply,
+            never = self.think_ahead(&usage) => match never {},
+        };
         tracing::debug!(
             name = %question.name,
             record_type = %question.record_type,
