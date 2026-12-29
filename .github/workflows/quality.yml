@@ -4,7 +4,7 @@ name: Test quality
 
 on:
   push:
-    branches: [claude/eloquent-goodall-l1un1i]
+    branches: [claude/eloquent-goodall-l1un1i, "claude/m[0-9]*"]
     paths: [src/**, tests/**, Cargo.lock, ci/coverage.py, ci/mutants.sh, ci/install-tool.sh, .github/workflows/quality.yml]
   pull_request:
     paths: [src/**, tests/**, Cargo.lock, ci/coverage.py, ci/mutants.sh, ci/install-tool.sh, .github/workflows/quality.yml]
