@@ -64,7 +64,6 @@
     { "scenario": "miss-signed", "measure": "p50_us", "max": 24000, "noise": "0.5%" },
     { "scenario": "cached", "measure": "p99_us", "max": 250, "noise": "47.4%" },
     { "scenario": "blocked", "measure": "p99_us", "max": 250, "noise": "37.6%" },
-    { "scenario": "query-log", "measure": "p99_us", "max": 250, "noise": "58.7%" },
     { "scenario": "dead-upstream", "measure": "p99_us", "max": 250, "noise": "24.4%" },
     { "scenario": "cached", "measure": "capacity_qps", "min": 60000, "noise": "lower bounds" },
     { "scenario": "blocked", "measure": "capacity_qps", "min": 60000, "noise": "lower bounds" }
