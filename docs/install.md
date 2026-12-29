@@ -199,7 +199,7 @@ helm history binnacle-dns --namespace binnacle
 helm rollback binnacle-dns --namespace binnacle        # to the version before
 ```
 
-In one CI run, a single UDP query about two seconds after going back got no answer within 2 seconds. The cause is not known. Devices ask again by themselves.
+In one CI run, a single UDP query right after going back got no answer within 2 seconds. The cause is not known. Devices ask again by themselves.
 
 If a newer version has changed the format of the query log, an older one leaves the file alone and keeps no log until you move the file away.
 
