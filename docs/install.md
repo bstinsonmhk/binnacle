@@ -2,7 +2,7 @@
 
 From a k3s cluster to the first answer. The guide is written for a cluster of ordinary x86 mini PCs. Version 0.2.0 blocks and resolves; the seed file and local names need the next version, and the parts about them say so.
 
-**What was tried.** The test in [ci/k8s](../ci/k8s) installs the chart on k3s 1.37 with MetalLB 0.16.2 in layer 2 mode, with two nodes and with one. Steps marked *(not tried)* are from the documentation of the program concerned.
+**What was tried.** The test in [ci/k8s](../ci/k8s) runs in CI and installs the chart on k3s 1.37 with MetalLB 0.16.2 in layer 2 mode, with two nodes and with one. It covers installing, changing settings, the seed file, upgrading and going back. Removing was tried by hand. What is marked *(not tried)* comes from the documentation of the program concerned.
 
 ## Before you start
 
@@ -65,7 +65,7 @@ dig @192.168.1.53 example.com
 dig @192.168.1.53 +tcp example.com
 ```
 
-A pod runs on every node. With MetalLB's layer 2 mode, one node gets all queries and the others stand by. If it fails, another takes over the address.
+A pod runs on every node. With MetalLB's layer 2 mode, one node gets all queries and the others stand by. If that node fails, another takes over the address. When we switched one off by hand, that took 6 to 7 seconds, also with the Kubernetes API stopped.
 
 ## Settings
 
@@ -126,7 +126,7 @@ To go back, put the old address into the DHCP settings.
 
 Choose one. If you change the chart's own ConfigMap by hand, the next `helm upgrade` stops with a conflict, or undoes your change.
 
-**A change takes one to two minutes.** The kubelet brings it to each node, and in our tests that took 59 to 83 seconds. Pods are not restarted.
+**A change takes one to two minutes.** The kubelet brings it to each node, and in our tests that took 53 to 84 seconds. Pods are not restarted.
 
 **With Kustomize, turn off the name suffix.** `configMapGenerator` adds a hash to the name, so every change makes a new ConfigMap, and the pods restart in place of reloading *(not tried)*. A restart also gives up an old blocklist before its replacement has arrived:
 

@@ -270,6 +270,12 @@ for file in first second; do
     fi
 done
 if [ "$seed" = yes ]; then
+    check_seed() {
+        docker run --rm --volume "$1:/seed.yaml:ro" "$image" --check-seed /seed.yaml >/dev/null 2>&1
+    }
+    chmod -R a+rX "$work"
+    is "--check-seed accepts the good file" check_seed "$work/second.yaml"
+    is "--check-seed refuses the broken file" [ "$(check_seed "$work/broken.yaml" && echo 0 || echo $?)" = 2 ]
     seed_refused() {
         for pod in "${pods[@]}"; do
             [ "$(metric_of "$pod" binnacle_seed_last_load_success)" = 0 ] || return 1
@@ -319,6 +325,8 @@ deploy upgrade --wait --timeout 3m --set podAnnotations.restart=yes --set queryL
 kube rollout status "daemonset/$release" --timeout=180s >/dev/null
 stop_probe "nobody had to wait longer than $gap_limit ms during the upgrade"
 within 60 one_pod_on "${NODES[@]}" || bad "there is not one pod on each node"
+is "helm rollback goes back" helm rollback "$release" --namespace "$namespace" --wait --timeout 3m
+within 60 one_pod_on "${NODES[@]}" || bad "there is not one pod on each node after going back"
 is "UDP answers after the upgrades" blocked ask after-udp.canary.invalid
 is "TCP answers after the upgrades" blocked ask +tcp after-tcp.canary.invalid
 

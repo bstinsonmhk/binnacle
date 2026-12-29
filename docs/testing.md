@@ -42,7 +42,7 @@ ci/k8s/cluster.sh down
 
 If the cluster does not start, the exit code is 75, and the message says that Binnacle is not the cause. `python3 -m unittest discover -s ci/k8s/tests` checks what the chart renders and needs only Helm and PyYAML.
 
-**Not covered:** a real network with switches, a router and Wi-Fi; a node that fails; more than one k3s server; IPv6; arm64; SELinux; the Prometheus Operator.
+**Not covered:** a node that fails (tried by hand); a real network with switches, a router and Wi-Fi; more than one k3s server; IPv6; arm64; SELinux; the Prometheus Operator.
 
 ## The comparison with Unbound
 

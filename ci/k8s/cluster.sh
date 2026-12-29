@@ -14,6 +14,10 @@
 # close to a new installation as possible: --disable=servicelb is what docs/install.md
 # asks for, and the kubelet has its usual settings.
 #
+# For machines that are not like the runner: K3S_IMAGE and K3S_AGENT_ARGS replace the
+# image and add arguments for the nodes. With UNPINNED=yes, images that are here already
+# are used by their tag, whatever their digest.
+#
 # Exit codes: 0 pass, 75 the cluster did not start, which says nothing about Binnacle.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -62,6 +66,7 @@ load() {
 up() {
     local directory=$1 image
     shift
+    [ "${UNPINNED:-}" != yes ] || SYSTEM_IMAGES=("${SYSTEM_IMAGES[@]%@*}")
     mkdir -p "$directory"
     directory=$(cd "$directory" && pwd)
     # Query logs of an earlier cluster would answer for this one.
