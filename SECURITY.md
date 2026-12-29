@@ -22,6 +22,7 @@ Binnacle is at an early stage. Only the latest commit on the default branch is s
 - Use of the server to amplify attacks on others.
 - A blocklist server that can do more than choose which names are blocked, such as making Binnacle connect to your private network.
 - Listed names that are not blocked, or allowed names that are, against the [documented rules](docs/reference.md#blocking).
+- Public answers with a private address that reach a client although no exception covers the name, and names or addresses that [exist only at home](docs/reference.md#names-that-are-never-looked-up) that are sent to the internet, against the documented rules.
 - Client addresses or query names in the default log or in the metrics, and secrets from blocklist URLs in logs, metrics or events.
 - A query log that other users of the machine can read, or that is kept although nobody asked for it.
 - The container image, the build, and the GitHub Actions workflows.

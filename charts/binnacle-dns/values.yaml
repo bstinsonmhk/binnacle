@@ -12,8 +12,9 @@ image:
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 
-# The seed file: local zones, allowed names, blocklists. Binnacle 0.2.0 does not read
-# it yet. Pods reload it without a restart, one to two minutes after a change.
+# The seed file: local zones, allowed names, blocklists. docs/seed.md describes it.
+# Needs Binnacle 0.4.0 or later: an older image ignores it. Pods reload it without a
+# restart, one to two minutes after a change.
 seed:
   # The content of the file. Easiest with --set-file seed.content=seed.yaml
   content: |
@@ -60,7 +61,7 @@ state:
   hostPath: ""
 
 # More flags and variables for Binnacle, from docs/reference.md. Whoever can read the
-# DaemonSet can read them. Until the seed file works, blocklists go here:
+# DaemonSet can read them. Blocklists can be here or in the seed file:
 #   extraArgs: ["--blocklist=https://example.com/hosts", "--allow=example.org"]
 extraArgs: []
 extraEnv: []

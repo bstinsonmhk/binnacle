@@ -45,6 +45,8 @@ Clients allowed by default: `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.1
 
 These environment variables do the same as flags. `BINNACLE_BLOCKLISTS` and `BINNACLE_ALLOW` hold any number of entries, separated by spaces or commas, and add to those of the flags. (Write a comma inside a URL as `%2C`.) `BINNACLE_SEED`, `BINNACLE_STATE_DIR`, `BINNACLE_INSTANCE_NAME`, `BINNACLE_SERVE_STALE` and those for the [cache](#cache) count only if their flag is not given. `BINNACLE_QUERY_LOG` and `BINNACLE_PREFETCH` are `true` or `false`, and `--query-log` and `--prefetch` win.
 
+**The [seed file](seed.md) comes last.** Its blocklists and allowed names add to those of flags and variables. A single setting in it counts only if neither a flag nor a variable gives it. The log shows which values are in use and where each comes from. [More](seed.md#together-with-flags-and-variables)
+
 A misspelled environment variable is ignored without a message. The log shows at startup which addresses are in use.
 
 Exit codes: 0 after SIGTERM or Ctrl-C, 1 if it cannot start or keep running, 2 for a wrong flag or variable. A broken seed file does not stop the server: see [If the file is broken](seed.md#if-the-file-is-broken).
