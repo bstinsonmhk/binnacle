@@ -16,7 +16,8 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 directory=$1 image=$2
 export KUBECONFIG=$directory/kubeconfig
-chart=$here/../../charts/binnacle-dns
+# Another chart only for fault.sh.
+chart=${CHART:-$here/../../charts/binnacle-dns}
 namespace=binnacle
 release=binnacle-dns
 # The promise is two minutes from a change to the last pod.
@@ -196,6 +197,9 @@ for node in "${NODES[@]}"; do
     is "the directory on $node belongs to Binnacle alone" [ "$owner" = "65532 700" ]
 done
 read -r _ _ address _ <<<"${pods[1]}"
+# Otherwise the next check would pass without any network between the nodes.
+is "a pod answers DNS from another node" blocked on_node "${pods[0]%% *}" \
+    dig "@$address" -p 1053 +short +time=2 +tries=1 across.canary.invalid
 is "the metrics are out of reach from another node" [ \
     "$(on_node "${pods[0]%% *}" curl --silent --max-time 3 --output /dev/null --write-out '%{http_code}' \
         "http://$address:8080/metrics" || true)" = 000 ]
@@ -212,9 +216,13 @@ done
 echo "== a pod is replaced"
 victim=${pods[0]}
 read -r node pod _ _ <<<"$victim"
-# Within the 5 seconds that a query can wait for its batch.
-blocked ask_pod "$victim" last.canary.invalid || bad "no answer from $pod"
-kube delete pod "$pod" --wait=true >/dev/null
+# A query waits up to 5 seconds for its batch, and the pod goes on answering for 5 seconds
+# after the delete. Asked in the middle of those, only the stop itself can store it. Asked
+# before the delete, it would be stored even by a pod that is killed.
+kube delete pod "$pod" --wait=false >/dev/null
+sleep 2
+blocked ask_pod "$victim" last.canary.invalid || bad "no answer from $pod while it stops"
+kube wait --for=delete "pod/$pod" --timeout=60s >/dev/null
 is "a new pod runs" within 60 one_pod_on "${NODES[@]}"
 kube rollout status "daemonset/$release" --timeout=60s >/dev/null
 is "the last query before the stop is in the log" [ "$(logged "$node" last.canary.invalid | wc -l)" = 1 ]
