@@ -12,7 +12,7 @@ use hickory_proto::{
 use super::*;
 use crate::{
     cache::CachingResolver,
-    pipeline::Filter,
+    pipeline::{Filter, Stages},
     resolve::{ResolveError, ResolveStats, Resolver},
 };
 
@@ -35,8 +35,11 @@ fn edge(result: Result<Reply, ResolveError>) -> Edge {
 
 fn edge_with(result: Result<Reply, ResolveError>, notes: Notes) -> Edge {
     let answers = CachingResolver::new(Arc::new(Fixed(result)));
-    let mut pipeline = Pipeline::new(answers.clone());
-    pipeline.local_zone = Box::new(notes);
+    let pipeline = Pipeline::new(answers.clone());
+    pipeline.replace(Stages {
+        local_zone: Box::new(notes),
+        ..Stages::default()
+    });
     Edge::new(
         AccessList::new(vec!["192.168.0.0/16".parse().unwrap()]),
         Arc::new(pipeline),

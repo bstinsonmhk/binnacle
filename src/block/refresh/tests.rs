@@ -61,7 +61,7 @@ impl Lab {
                 lists: refresher.lists,
                 policy: refresher.policy,
                 saved: refresher.saved,
-                fetcher: fetcher(),
+                fetcher: Arc::new(fetcher()),
             }),
             known,
         }
@@ -188,7 +188,7 @@ async fn lists_are_refreshed_on_schedule_until_the_end() {
     lab.respond(Scripted::new("500 Oops", &[], b""));
     let refresher = lab.refresher(100);
     let lists = Arc::clone(&refresher.lists);
-    let tasks = refresher.start(fetcher());
+    let tasks = refresher.start(Arc::new(fetcher()));
     let eventually = async |condition: &dyn Fn() -> bool| {
         for _ in 0..500 {
             if condition() {

@@ -15,6 +15,7 @@ use crate::{
     },
     dns::{DnssecStatus, ExtendedError, QueryFlags, Question, Reply},
     resolve::ResolveError,
+    zone::Part,
 };
 
 /// How a query arrived. DNS over HTTPS joins these in milestone 5.
@@ -141,6 +142,8 @@ pub struct QueryContext {
     pub flags: QueryFlags,
     /// What the allowlist and blocklist stages found.
     pub(super) policy: PolicyMatch,
+    /// What the local zone has of an answer whose rest is public.
+    pub(super) local_part: Option<Box<Part>>,
     pub(super) cache: Option<CacheLookup>,
     pub(super) upstream: Option<Duration>,
     pub(super) error: Option<AnswerError>,
@@ -164,6 +167,7 @@ impl QueryContext {
             question,
             flags,
             policy: PolicyMatch::default(),
+            local_part: None,
             cache: None,
             upstream: None,
             error: None,

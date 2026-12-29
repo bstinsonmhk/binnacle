@@ -8,6 +8,7 @@
 mod address;
 mod allow;
 pub mod fetch;
+mod live;
 mod name;
 mod parse;
 mod refresh;
@@ -26,24 +27,21 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use data_encoding::HEXLOWER;
 use hickory_proto::rr::LowerName;
 use ring::digest::{SHA256, digest};
 use url::Url;
 
+pub(crate) use self::name::WireName;
 pub use self::{
     allow::{AllowRule, AllowRules, InvalidRule},
     fetch::{FetchPolicy, Fetcher},
+    live::LiveLists,
     parse::Format,
     refresh::{RefreshPolicy, Refresher},
 };
-use self::{
-    fetch::is_usable,
-    name::{Hashes, WireName},
-    parse::Parsed,
-    refresh::Smaller,
-};
+use self::{fetch::is_usable, name::Hashes, parse::Parsed, refresh::Smaller};
 
 /// How many digits of the hash a label has. Enough to tell apart the lists of one
 /// server.
@@ -174,7 +172,11 @@ pub struct ListStatus {
 
 /// All blocklists, as they are right now.
 pub struct Blocklists {
-    lists: Vec<List>,
+    lists: Vec<Arc<List>>,
+    /// Lists that the configuration no longer has, but that still block until all of
+    /// `awaited` have a copy. See [`LiveLists`].
+    kept: ArcSwap<Vec<Arc<List>>>,
+    awaited: Vec<Arc<List>>,
     /// Random keys for the hash tables, the same for every list so that a query
     /// is hashed only once.
     keys: RandomState,
@@ -183,35 +185,38 @@ pub struct Blocklists {
 impl Blocklists {
     /// Lists that are still empty.
     pub fn new(sources: Vec<Source>) -> Self {
-        let lists = sources
-            .into_iter()
-            .map(|source| List {
-                id: source.label().into(),
-                source,
-                current: ArcSwapOption::empty(),
-                confirmed: AtomicU64::new(0),
-                attempts: Default::default(),
-                last: AtomicU8::new(0),
-                doubled: AtomicU64::new(0),
-                smaller: Mutex::new(None),
-            })
-            .collect();
+        let lists = sources.into_iter().map(List::new).map(Arc::new).collect();
+        Self::with_lists(lists, RandomState::new())
+    }
+
+    fn with_lists(lists: Vec<Arc<List>>, keys: RandomState) -> Self {
         Self {
             lists,
-            keys: RandomState::new(),
+            kept: ArcSwap::default(),
+            awaited: Vec::new(),
+            keys,
         }
+    }
+
+    /// Every list that blocks now: first the configured ones, in their order.
+    fn active(&self) -> Vec<Arc<List>> {
+        let mut active = self.lists.clone();
+        active.extend(self.kept.load().iter().cloned());
+        active
     }
 
     /// The labels of all lists that match this name, in the order of the
     /// configuration. Never waits, whatever is being refreshed.
     pub fn matching(&self, name: &LowerName) -> Vec<Arc<str>> {
-        if self.lists.is_empty() {
+        let kept = self.kept.load();
+        if self.lists.is_empty() && kept.is_empty() {
             return Vec::new();
         }
         let name = WireName::from(name);
         let hashes = Hashes::new(&name, &self.keys);
         self.lists
             .iter()
+            .chain(kept.iter())
             .filter(|list| {
                 let current = list.current.load();
                 current
@@ -224,11 +229,25 @@ impl Blocklists {
 
     /// The state of every list.
     pub fn status(&self) -> Vec<ListStatus> {
-        self.lists.iter().map(List::status).collect()
+        self.active().iter().map(|list| list.status()).collect()
     }
 }
 
 impl List {
+    /// A list without a copy.
+    fn new(source: Source) -> Self {
+        Self {
+            id: source.label().into(),
+            source,
+            current: ArcSwapOption::empty(),
+            confirmed: AtomicU64::new(0),
+            attempts: Default::default(),
+            last: AtomicU8::new(0),
+            doubled: AtomicU64::new(0),
+            smaller: Mutex::new(None),
+        }
+    }
+
     /// Swaps in a new version. Queries see the old one or this one, never a mix.
     fn replace(&self, parsed: Parsed, confirmed: SystemTime) {
         self.current.store(Some(Arc::new(parsed)));

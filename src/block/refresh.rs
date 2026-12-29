@@ -194,7 +194,7 @@ impl Refresher {
 
     /// Downloads every list now and then on schedule, until the returned set is
     /// dropped.
-    pub fn start(self, fetcher: Fetcher) -> JoinSet<()> {
+    pub fn start(self, fetcher: Arc<Fetcher>) -> JoinSet<()> {
         let shared = Arc::new(Shared {
             lists: self.lists,
             policy: self.policy,
@@ -222,7 +222,7 @@ struct Shared {
     lists: Arc<Blocklists>,
     policy: RefreshPolicy,
     saved: Option<SavedCopies>,
-    fetcher: Fetcher,
+    fetcher: Arc<Fetcher>,
 }
 
 impl Shared {

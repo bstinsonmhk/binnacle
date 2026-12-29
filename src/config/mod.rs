@@ -14,11 +14,12 @@
 //!   visible in the process list and the pod spec, and cannot be inherited from a
 //!   parent environment by accident.
 //!
-//! The YAML seed file of milestone 4 will hold zones, blocklists, allows and the
-//! resolver mode.
+//! The [seed file](crate::seed) holds zones, blocklists, allows and a few settings.
+//! [`Effective`] is what it makes together with the flags and variables.
 
 mod blocking;
 mod cache;
+mod effective;
 
 use std::{
     ffi::OsString,
@@ -31,7 +32,11 @@ use std::{
 use ipnet::IpNet;
 
 use self::cache::CacheSettings;
-pub use self::{blocking::BlockingConfig, cache::CacheConfig};
+pub use self::{
+    blocking::BlockingConfig,
+    cache::CacheConfig,
+    effective::{Effective, Given, GivenBy},
+};
 use crate::{PROJECT_NAME, server::DEFAULT_ALLOWED};
 
 /// Usage text for `--help`.
@@ -47,6 +52,7 @@ Environment:
   BINNACLE_BLOCKLISTS    Blocklists, as for --blocklist, separated by spaces or
                          commas. Added to those of the flags.
   BINNACLE_ALLOW         Allowed names, as for --allow, likewise
+  BINNACLE_SEED          The same as --seed, which wins
   BINNACLE_STATE_DIR     The same as --state-dir, which wins
   BINNACLE_QUERY_LOG     true does the same as --query-log [default: false]
   BINNACLE_PREFETCH      true does the same as --prefetch [default: false]
@@ -65,8 +71,14 @@ Options:
                          global IPv6 addresses need this; name your private
                          networks too, because the default no longer applies.
 
-  --state-dir DIR        Keep the last good copy of each blocklist here, so that a
-                         restart without a network still blocks. The query log
+  --seed FILE            Read local zones, blocklists, allowed names and a few
+                         settings from this YAML file, and again whenever it
+                         changes. docs/seed.md describes it. A flag or variable
+                         wins over a setting in the file; lists and names add up.
+  --check-seed FILE      Report everything that is wrong with such a file, and exit
+  --state-dir DIR        Keep the last good copy of each blocklist and of the seed
+                         file here, so that a restart without a network still
+                         blocks. The query log
                          goes here too, if it is on. [default: none]
   --instance-name NAME   What to call this instance in the query log and in events
                          [default: the host name]
@@ -159,6 +171,10 @@ pub struct Config {
     pub blocking: BlockingConfig,
     /// Where to keep what should survive a restart. `None` keeps nothing.
     pub state_dir: Option<PathBuf>,
+    /// The seed file, if there is one.
+    pub seed: Option<PathBuf>,
+    /// Which of the settings that the seed file can hold were given in another way.
+    pub given: Given,
 }
 
 /// The query log, which needs [`Config::state_dir`], and the events on stdout,
@@ -221,6 +237,8 @@ pub struct RecursionConfig {
 pub enum Invocation {
     /// Run the server.
     Run(Config),
+    /// Check this seed file and exit.
+    CheckSeed(PathBuf),
     /// Print the usage text and exit.
     Help,
     /// Print the version and exit.
@@ -303,6 +321,8 @@ where
     let mut cache = CacheSettings::default();
     let mut blocking = BlockingConfig::default();
     let mut state_dir = None;
+    let mut seed = None;
+    let mut given = Given::default();
     // Before anything else, so that a bad argument is never taken for a missing
     // value.
     let args = args
@@ -393,13 +413,19 @@ where
                 recursion.allow_nameserver_nets.push(parse(&flag, &value)?);
             }
             "--state-dir" => state_dir = Some(value()?.into()),
+            "--seed" => seed = Some(value()?.into()),
+            "--check-seed" => return Ok(Invocation::CheckSeed(value()?.into())),
             "--allow-http-blocklists" => {
                 if let Some(value) = &inline {
                     return Err(invalid(&flag, value, "it takes no value"));
                 }
                 blocking.fetch.allow_http = true;
             }
-            _ if blocking.flag(&flag, &mut value)? => {}
+            _ if blocking.flag(&flag, &mut value)? => match flag.as_str() {
+                "--block-response" => given.block_response = Some(GivenBy::Flag),
+                "--block-ttl" => given.block_ttl = Some(GivenBy::Flag),
+                _ => {}
+            },
             _ if cache.flag(&flag, &mut value)? => {}
             // Perhaps the address of a list, which may contain a secret.
             _ if flag.contains("://") => {
@@ -410,11 +436,15 @@ where
     }
     recursion.validate()?;
     blocking.finish(env)?;
-    let cache = cache.finish(env)?;
-    if state_dir.is_none() {
-        state_dir = env(&env_name("STATE_DIR"))?
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from);
+    let (cache, given_for_cache) = cache.finish(env)?;
+    given.serve_stale = given_for_cache.serve_stale;
+    given.prefetch = given_for_cache.prefetch;
+    for (path, name) in [(&mut state_dir, "STATE_DIR"), (&mut seed, "SEED")] {
+        if path.is_none() {
+            *path = env(&env_name(name))?
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from);
+        }
     }
     let log_var = env_name("QUERY_LOG");
     query_log.enabled |= parse_switch(&log_var, env(&log_var)?.as_deref())?;
@@ -461,6 +491,8 @@ where
         recursion,
         blocking,
         state_dir,
+        seed,
+        given,
     }))
 }
 
