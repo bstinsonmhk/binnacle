@@ -9,12 +9,14 @@
       "max": {
         "AMD EPYC 7763 64-Core Processor": 2.14,
         "AMD EPYC 9V45 96-Core Processor": 1.73,
-        "AMD EPYC 9V74 80-Core Processor": 1.92
+        "AMD EPYC 9V74 80-Core Processor": 1.92,
+        "Intel(R) Xeon(R) 6975P-C": 1.88
       },
       "noise": {
         "AMD EPYC 7763 64-Core Processor": "1.1%",
-        "AMD EPYC 9V45 96-Core Processor": "1.6%",
-        "AMD EPYC 9V74 80-Core Processor": "1.8%"
+        "AMD EPYC 9V45 96-Core Processor": "1.5%",
+        "AMD EPYC 9V74 80-Core Processor": "1.8%",
+        "Intel(R) Xeon(R) 6975P-C": "4.1%"
       }
     },
     {
@@ -23,12 +25,14 @@
       "max": {
         "AMD EPYC 7763 64-Core Processor": 2.06,
         "AMD EPYC 9V45 96-Core Processor": 1.64,
-        "AMD EPYC 9V74 80-Core Processor": 1.8
+        "AMD EPYC 9V74 80-Core Processor": 1.8,
+        "Intel(R) Xeon(R) 6975P-C": 1.84
       },
       "noise": {
         "AMD EPYC 7763 64-Core Processor": "1.5%",
-        "AMD EPYC 9V45 96-Core Processor": "1.9%",
-        "AMD EPYC 9V74 80-Core Processor": "1.2%"
+        "AMD EPYC 9V45 96-Core Processor": "1.7%",
+        "AMD EPYC 9V74 80-Core Processor": "1.2%",
+        "Intel(R) Xeon(R) 6975P-C": "4.4%"
       }
     },
     {
@@ -37,23 +41,25 @@
       "max": {
         "AMD EPYC 7763 64-Core Processor": 3.34,
         "AMD EPYC 9V45 96-Core Processor": 2.84,
-        "AMD EPYC 9V74 80-Core Processor": 3.15
+        "AMD EPYC 9V74 80-Core Processor": 3.15,
+        "Intel(R) Xeon(R) 6975P-C": 2.67
       },
       "noise": {
         "AMD EPYC 7763 64-Core Processor": "0.6%",
-        "AMD EPYC 9V45 96-Core Processor": "2.1%",
-        "AMD EPYC 9V74 80-Core Processor": "1.6%"
+        "AMD EPYC 9V45 96-Core Processor": "3.2%",
+        "AMD EPYC 9V74 80-Core Processor": "1.6%",
+        "Intel(R) Xeon(R) 6975P-C": "3.5%"
       }
     },
-    { "scenario": "list-swap", "measure": "peak_rss_mib", "max": 150, "noise": "4.0%" },
+    { "scenario": "list-swap", "measure": "peak_rss_mib", "max": 150, "noise": "4.4%" },
     { "scenario": "miss", "measure": "upstream_queries_per_miss", "max": 2.2, "noise": "0.0%" },
     { "scenario": "miss", "measure": "p50_us", "max": 24000, "noise": "0.5%" },
     { "scenario": "miss-signed", "measure": "upstream_queries_per_miss", "max": 2.2, "noise": "0.0%" },
     { "scenario": "miss-signed", "measure": "p50_us", "max": 24000, "noise": "0.5%" },
-    { "scenario": "cached", "measure": "p99_us", "max": 250, "noise": "49.2%" },
-    { "scenario": "blocked", "measure": "p99_us", "max": 250, "noise": "42.4%" },
-    { "scenario": "query-log", "measure": "p99_us", "max": 250, "noise": "47.5%" },
-    { "scenario": "dead-upstream", "measure": "p99_us", "max": 250, "noise": "23.2%" },
+    { "scenario": "cached", "measure": "p99_us", "max": 250, "noise": "51.1%" },
+    { "scenario": "blocked", "measure": "p99_us", "max": 250, "noise": "41.3%" },
+    { "scenario": "query-log", "measure": "p99_us", "max": 250, "noise": "61.2%" },
+    { "scenario": "dead-upstream", "measure": "p99_us", "max": 250, "noise": "26.7%" },
     { "scenario": "cached", "measure": "capacity_qps", "min": 60000, "noise": "lower bounds" },
     { "scenario": "blocked", "measure": "capacity_qps", "min": 60000, "noise": "lower bounds" }
   ]

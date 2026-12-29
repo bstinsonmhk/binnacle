@@ -64,7 +64,7 @@ class Verdict(unittest.TestCase):
         self.assertEqual(self.code(found, limits(P99)), 0)
         found = result(scenario("cached", [window()] * 2 + [late] * 4))
         self.assertEqual(self.code(found, limits(P99)), judge.INCONCLUSIVE)
-        self.assertEqual(self.code(found, limits(P99, enforce=False)), 0)
+        self.assertEqual(self.code(found, limits(P99, enforce=False)), judge.INCONCLUSIVE)
 
     def test_failed_queries_fail_it_even_if_nothing_is_enforced(self):
         for bad in [window(lost=5), window(wrong=5), window(wrong=9, sound=False)]:
@@ -92,10 +92,24 @@ class Verdict(unittest.TestCase):
         limit = {"scenario": "cached", "measure": "p99_us", "max": {"Test": 199}}
         found = result(scenario("cached", [window()] * 3))
         self.assertEqual(self.code(found, limits(limit)), 1)
-        # Another one is let through, but not silently.
+        # On another one nothing has looked for a slowdown.
         found["machine"]["cpu"] = "New"
         code, lines = judge.verdict(found, limits(limit))
-        self.assertEqual((code, [level for level, _ in lines]), (0, ["warning"]))
+        self.assertEqual((code, [level for level, _ in lines]), (judge.INCONCLUSIVE, ["warning"]))
+
+    def test_several_runs_need_one_pass_and_no_failure(self):
+        good, slow, unclear = (
+            result(scenario("cached", windows))
+            for windows in ([window()] * 3, [window(p99_us=301)] * 3, [window()])
+        )
+        for runs, enforce, code in [
+            ([good, unclear], True, 0),
+            ([unclear, unclear], True, judge.INCONCLUSIVE),
+            ([unclear], False, judge.INCONCLUSIVE),
+            ([good, slow, unclear], True, 1),
+            ([good, slow], False, 0),
+        ]:
+            self.assertEqual(judge.together(runs, limits(P99, enforce=enforce)), code)
 
     def test_a_missing_scenario_or_limit_is_not_a_pass(self):
         self.assertEqual(self.code(result(), limits(P99)), 1)

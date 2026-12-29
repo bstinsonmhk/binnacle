@@ -231,20 +231,21 @@ Known limits:
 
 ## Speed
 
-**There is no target yet.** It will be set from at least 10 measurements on the machine below, and will read like this:
+**Target:** on a standard GitHub-hosted runner (`ubuntu-24.04`, 4 virtual processors, 16 GB), with a million blocked names loaded, Binnacle answers at least **60,000 cached queries per second** with at most 0.1% lost, and at 10,000 per second 99% of the answers take **less than 0.25 ms**.
 
-> On a standard GitHub-hosted runner (`ubuntu-24.04`, 4 virtual processors, 16 GB), with a million blocked names loaded, Binnacle answers *N* cached queries per second with at most 0.1% lost, and at 10,000 per second 99% of the answers take less than *X* ms.
+All 20 measurements so far meet it: each reached at least 90,000 per second, and the slowest had 99% of the answers within 0.18 ms. Missing the target does not fail a build yet. That is planned for January 2027.
 
 **What a home needs is far less.** We estimate that 50 devices ask about 5 questions a second on average, and a few hundred in the busiest second. Somebody who waits for a page notices tens of milliseconds, so a few for an answer from the cache are enough. The first question for a name takes longer, because name servers on the internet have to be asked.
 
-**How it is measured.** `ci/perf/run.sh` starts the release build and sends it queries from 50 addresses at fixed times, whether or not earlier ones are answered, so that a pause counts against every query that falls into it. Binnacle gets two of the four processors. The load and the fake name servers get the other two.
+**How it is measured.** `ci/perf/run.sh` starts the release build and sends it queries from 50 addresses at fixed times, whether or not earlier ones are answered, so that a pause counts against every query that falls into it. The runner's 4 virtual processors are two physical cores with two threads each. Binnacle gets one of the cores. The load and the fake name servers get the other.
 
 **What it does not cover:**
 
 - Your network. Everything runs on one machine, without a cable or Wi-Fi in between.
 - The internet. The fake name servers answer after a fixed time.
+- The speed of looking up names that are not in the cache, and of checking DNSSEC signatures. Both are measured, but the results vary too much to notice that this code became slower.
 - The container and k3s, which are not part of the measurement.
-- **The hardware it is meant for:** a k3s cluster of ordinary x86 mini PCs. We have not measured on one, and the runner is only a stand-in that everybody can use. There are no figures for small ARM boards such as the Raspberry Pi.
+- **The hardware it is meant for:** a k3s cluster of ordinary x86 mini PCs. We have not measured on one, and the runner is only a stand-in that everybody can use. We promise no speed for small ARM boards such as the Raspberry Pi.
 
 [docs/testing.md](docs/testing.md#performance) has the details.
 
