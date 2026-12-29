@@ -265,6 +265,8 @@ Milestones 1 and 2 exist. Everything below them is a plan and may change.
 | 9 | **Log export:** events to Graylog and other collectors | not built |
 | 10 | **Release:** install guide, published chart | not built |
 
+Milestone 11 has no features and is therefore not in the table. It checks the rest before version 1.0: a long run on a real cluster, a security review by outsiders, a fixed seed file format, and upgrades from every published version.
+
 Milestone 4 is planned to be the first with local names and a k3s install.
 
 [docs/decisions.md](docs/decisions.md) has the choices made so far.
