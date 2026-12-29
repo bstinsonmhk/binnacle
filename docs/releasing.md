@@ -28,6 +28,7 @@ As a rule, the fix stays private until it can be installed. Until the pull reque
 
 - **A private mirror.** A separate private repository with a copy of `main` and the app installed. It has to exist before it is needed. The table below applies, with the mirror in place of the fork. None exists yet.
 - **In the open.** The maintainer accepts that the fix can be read before it is released. The fix is developed on a public branch, with the usual checks and review, and released as in "A fix release": if it was made on the development branch, only the fix goes onto the branch from `main`. The draft advisory stays as the record and is published with the release (step 7). Public text says what changes, not how to misuse the fault. This is a decision for one fault, not a new default.
+- **Folded into the next milestone.** If the next milestone release is close, the maintainer may let the fix ride with it instead of a separate fix release. The hardening lands on the development branch like any other change; the milestone pull request's "Highlights" carry a neutral security entry that says what changes, not how to misuse the fault, and names no library; and the draft advisory is published when that release goes out, with the milestone version as the first fixed one, so the release and the advisory happen together. A decision for one fault, not a new default.
 
 | Step | Who |
 | --- | --- |
