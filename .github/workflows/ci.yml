@@ -99,6 +99,7 @@ jobs:
         run: |
           ci/live/install-packages.sh shellcheck yamllint
           ci/install-tool.sh actionlint
+          ci/install-tool.sh helm
       - run: actionlint
       - run: yamllint --strict .
       - run: shellcheck --external-sources ci/*.sh ci/*/*.sh
@@ -110,6 +111,9 @@ jobs:
         run: /usr/bin/python3 -m unittest discover -s ci/tests
       - name: Test the judge of the performance suite
         run: /usr/bin/python3 -m unittest discover -s ci/perf/tests
+      - run: helm lint --strict charts/binnacle-dns
+      - name: Test what the Helm chart renders
+        run: /usr/bin/python3 -m unittest discover -s ci/k8s/tests
 
   image:
     if: >-
@@ -203,11 +207,50 @@ jobs:
           image=$(awk '$2 == "linux/arm64" { print $1 }' out/image-digests.txt)
           ci/container/arm64_log.sh "${image:?}" 127.0.53.1 53 127.0.0.1:8080
 
+  # Milestone 4: the Helm chart on a k3s of three containers, with MetalLB. What it
+  # asks for does not depend on the internet. Fetching the images does.
+  kubernetes:
+    if: >-
+      github.event_name == 'push'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || github.head_ref != 'claude/eloquent-goodall-l1un1i'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the tools
+        run: |
+          ci/install-tool.sh helm
+          ci/install-tool.sh kubectl
+          command -v dig || { sudo apt-get update -qq; sudo apt-get install -y -qq bind9-dnsutils; }
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # The job "image" fills the cache.
+      - name: Build for amd64 and load it
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/amd64
+          load: true
+          tags: binnacle-dns:ci
+          build-args: REVISION=${{ github.sha }}
+          cache-from: type=gha
+      # k3s cannot load these from inside a container.
+      - name: Load kernel modules
+        run: sudo modprobe --all br_netfilter overlay vxlan ip_set xt_set
+      # If this step fails, it was not Binnacle's fault.
+      - name: Start the cluster
+        run: ci/k8s/cluster.sh up "$RUNNER_TEMP/cluster" binnacle-dns:ci
+      - name: Install the chart and test it
+        run: ci/k8s/acceptance.sh "$RUNNER_TEMP/cluster" binnacle-dns:ci
+
   # The check to require before a merge. GitHub counts a skipped job as passed, so
   # the jobs above cannot be required themselves. This one is never skipped.
   result:
     name: CI result
-    needs: [check, oldest-rust, scripts, image]
+    needs: [check, oldest-rust, scripts, image, kubernetes]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 70
@@ -221,12 +264,12 @@ jobs:
       - name: Judge
         env:
           GH_TOKEN: ${{ github.token }}
-          RESULTS: ${{ needs.check.result }} ${{ needs.oldest-rust.result }} ${{ needs.scripts.result }} ${{ needs.image.result }}
+          RESULTS: ${{ needs.check.result }} ${{ needs.oldest-rust.result }} ${{ needs.scripts.result }} ${{ needs.image.result }} ${{ needs.kubernetes.result }}
           PULL_REQUEST_TIP: ${{ github.event.pull_request.head.sha }}
         run: |
-          echo "check, oldest-rust, scripts, image: $RESULTS"
+          echo "check, oldest-rust, scripts, image, kubernetes: $RESULTS"
           case "$RESULTS" in
-            "success success success success") ;;
-            "skipped skipped skipped skipped") ci/wait-for-run.sh ci.yml 60 push "$PULL_REQUEST_TIP" ;;
+            "success success success success success") ;;
+            "skipped skipped skipped skipped skipped") ci/wait-for-run.sh ci.yml 60 push "$PULL_REQUEST_TIP" ;;
             *) exit 1 ;;
           esac

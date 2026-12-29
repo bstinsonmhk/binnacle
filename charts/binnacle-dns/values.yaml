@@ -1,0 +1,106 @@
+# Values for binnacle-dns. docs/install.md explains the ones that matter.
+
+# The project's name. Labels, the container and the paths on the node come from it.
+name: binnacle-dns
+
+image:
+  repository: ghcr.io/bstinsonmhk/binnacle-dns
+  # Default: the chart's appVersion.
+  tag: ""
+  # Optional, such as sha256:... Wins over the tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# The seed file: local zones, allowed names, blocklists. Binnacle 0.2.0 does not read
+# it yet. Pods reload it without a restart, one to two minutes after a change.
+seed:
+  # The content of the file. Easiest with --set-file seed.content=seed.yaml
+  content: |
+    version: 1
+  # Or the name of a ConfigMap that you manage, for example with Flux. Its key has to
+  # be seed.yaml, and its name must not change with its content.
+  existingConfigMap: ""
+
+service:
+  # The address that all your devices ask. It has to be in one of MetalLB's pools.
+  # If empty, MetalLB picks one, which may differ after a new installation.
+  # Two addresses (IPv4,IPv6) need ipFamilyPolicy and listenAddress below as well.
+  address: ""
+  # For example metallb.io/address-pool
+  annotations: {}
+  # Only if MetalLB was told to serve one class. It cannot be changed later.
+  loadBalancerClass: ""
+  # MetalLB does not need a port on every node.
+  allocateLoadBalancerNodePorts: false
+  # For IPv6: SingleStack, PreferDualStack or RequireDualStack
+  ipFamilyPolicy: ""
+  ipFamilies: []
+
+# What Binnacle binds to inside the pod. "[::]" takes IPv4 and IPv6.
+listenAddress: "0.0.0.0"
+
+# The log of who asked for what. Off by default. See "Logs and privacy" in the README.
+queryLog:
+  enabled: false
+  # Default 30
+  days: null
+  # Default 1024
+  maxMiB: null
+  # Shorten client addresses to their network.
+  anonymiseClients: false
+
+# Copies of blocklists, and the query log. Each node has its own.
+state:
+  # hostPath: a directory on the node, which survives upgrades.
+  # emptyDir: gone with the pod, so also after an upgrade.
+  type: hostPath
+  # Default: /var/lib/NAME/NAMESPACE/RELEASE. Created on every node that has none.
+  # Must be on a local disk, and belong to this release alone.
+  hostPath: ""
+
+# More flags and variables for Binnacle, from docs/reference.md. Whoever can read the
+# DaemonSet can read them. Until the seed file works, blocklists go here:
+#   extraArgs: ["--blocklist=https://example.com/hosts", "--allow=example.org"]
+extraArgs: []
+extraEnv: []
+
+# For RUST_LOG. With "debug", names and client addresses are logged.
+logLevel: info
+
+# The memory limit bounds what a device that floods Binnacle can use. Allow more for
+# more than about two million blocked names. There is no limit on processor time,
+# because that would slow down answers.
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+# A pod on every node. MetalLB can only use nodes that have one.
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Without it, a node that is short of memory may stop DNS for the whole home first.
+priorityClassName: system-cluster-critical
+
+podAnnotations: {}
+podLabels: {}
+
+# Limits who reaches the port for metrics and health, which asks for no password.
+# DNS stays open to everybody. Nodes always reach it, for the health checks.
+networkPolicy:
+  enabled: true
+  # "from" entries, as in a NetworkPolicy. For example Prometheus:
+  #   metricsFrom:
+  #     - namespaceSelector:
+  #         matchLabels: {kubernetes.io/metadata.name: monitoring}
+  metricsFrom: []
+
+# Needs the Prometheus Operator, and networkPolicy.metricsFrom.
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  labels: {}

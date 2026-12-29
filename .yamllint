@@ -13,3 +13,4 @@ rules:
 ignore: |
   target/
   .claude/
+  charts/*/templates/

@@ -1,0 +1,210 @@
+# Install Binnacle on k3s
+
+From a k3s cluster to the first answer. The guide is written for a cluster of ordinary x86 mini PCs. Version 0.2.0 blocks and resolves; the seed file and local names need the next version, and the parts about them say so.
+
+**What was tried.** The test in [ci/k8s](../ci/k8s) installs the chart on k3s 1.37 with MetalLB 0.16.2 in layer 2 mode, with two nodes and with one. Steps marked *(not tried)* are from the documentation of the program concerned.
+
+## Before you start
+
+**1. Give the nodes another DNS server.** A node must be able to look up names without Binnacle. Otherwise, after a power cut, it cannot find the registry with Binnacle's image, and nothing starts. The same goes for your router. Set a fixed DNS server in the network settings of each node, for example your provider's or a public one, and check that it is in use:
+
+```sh
+cat /etc/resolv.conf        # on each node; with systemd-resolved: resolvectl status
+```
+
+Nodes that get their DNS server by DHCP will get Binnacle as soon as your router hands it out. So do this first.
+
+**2. Turn off ServiceLB,** the load balancer that comes with k3s, and use [MetalLB](https://metallb.io) in its place. On every k3s *server*, add this to `/etc/rancher/k3s/config.yaml` and restart k3s (`sudo systemctl restart k3s`) *(the restart of an existing cluster was not tried)*:
+
+```yaml
+disable:
+  - servicelb
+```
+
+- **Traefik loses its address** until MetalLB gives it a new one, which will be a different one: up to now it was reached at the addresses of the nodes. Plan a second address for it, and change what points to it.
+- **If ServiceLB stays on,** both try to serve the same address. ServiceLB puts Binnacle on port 53 of every node, needs a node port that this chart does not ask for, and replaces the address in the Service with those of the nodes.
+
+**3. Install MetalLB** and give it some addresses. They must be in your home network, unused, and outside the range that your router hands out by DHCP:
+
+```sh
+kubectl apply -f https://raw.githubusercontent.com/metallb/metallb/v0.16.2/config/manifests/metallb-native.yaml
+kubectl -n metallb-system rollout status deployment/controller
+kubectl -n metallb-system rollout status daemonset/speaker
+kubectl apply -f - <<'EOF'
+apiVersion: metallb.io/v1beta1
+kind: IPAddressPool
+metadata: {name: lan, namespace: metallb-system}
+spec: {addresses: [192.168.1.53-192.168.1.59]}
+---
+apiVersion: metallb.io/v1beta1
+kind: L2Advertisement
+metadata: {name: lan, namespace: metallb-system}
+EOF
+```
+
+You also need [Helm](https://helm.sh) 3 or 4, and Kubernetes 1.30 or later. Leave CoreDNS as it is: it goes on serving the names inside the cluster.
+
+## Install
+
+The chart is not published yet, so get the repository first:
+
+```sh
+git clone https://github.com/bstinsonmhk/binnacle
+cd binnacle
+helm install binnacle-dns charts/binnacle-dns \
+  --namespace binnacle --create-namespace \
+  --set service.address=192.168.1.53
+```
+
+Then ask it, from a computer that is not part of the cluster:
+
+```sh
+kubectl -n binnacle rollout status daemonset/binnacle-dns
+kubectl -n binnacle get service binnacle-dns      # EXTERNAL-IP: 192.168.1.53
+dig @192.168.1.53 example.com
+dig @192.168.1.53 +tcp example.com
+```
+
+A pod runs on every node. With MetalLB's layer 2 mode, one node gets all queries and the others stand by. If it fails, another takes over the address.
+
+## Settings
+
+Keep yours in a file, and use it for every upgrade:
+
+```yaml
+# my-values.yaml
+service:
+  address: 192.168.1.53
+queryLog:
+  enabled: true
+  days: 14
+extraArgs:
+  - --blocklist=https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts
+  - --allow=www.googleadservices.com
+```
+
+| Value | Default | What it does |
+| --- | --- | --- |
+| `service.address` | none | The address for all your devices. Set it: without it, MetalLB picks one. |
+| `queryLog.enabled` | `false` | Records who looks up what. Read [Logs and privacy](../README.md#logs-and-privacy) first. |
+| `queryLog.days`, `queryLog.maxMiB` | 30, 1024 | How much to keep, on each node |
+| `state.type` | `hostPath` | `emptyDir` writes nothing outside the pod, and loses the log with it |
+| `state.hostPath` | `/var/lib/binnacle-dns/...` | Directory on each node for the log and copies of blocklists |
+| `seed.content`, `seed.existingConfigMap` | empty seed | The [seed file](#the-seed-file) |
+| `extraArgs` | none | Any other flag from the [reference](reference.md#flags) |
+| `resources.limits.memory` | `512Mi` | Allow more above about two million blocked names |
+| `networkPolicy.metricsFrom` | nobody | Who may read the metrics. DNS is open to all. |
+| `serviceMonitor.enabled` | `false` | For the Prometheus Operator *(not tried)* |
+
+[values.yaml](../charts/binnacle-dns/values.yaml) lists all of them. A misspelled value is an error.
+
+**The directory on the node** is created where it is missing, and belongs to user 65532 and nobody else. A short step that runs as root does that before Binnacle starts. If the directory cannot be used, DNS works all the same, but there is no query log and `binnacle_query_log_up` is 0. Two things to know:
+
+- A cluster that enforces the Pod Security Standards has to allow `privileged` in this namespace, because `baseline` forbids directories of the node. With `state.type: emptyDir`, `restricted` is enough *(not tried)*. k3s enforces nothing by default.
+- With SELinux, containers may not write there until you label it *(not tried)*: `sudo semanage fcontext -a -t container_file_t '/var/lib/binnacle-dns(/.*)?'`, then `sudo restorecon -R /var/lib/binnacle-dns`.
+
+To read the log, see [Logs and privacy](../README.md#logs-and-privacy). On a node, it is in `/var/lib/binnacle-dns/binnacle/binnacle-dns/query-log.sqlite3`. Each node has the queries that it answered.
+
+## Use it at home
+
+1. Try it on one device first: set its DNS server to `192.168.1.53` by hand, for a day.
+2. In your router's DHCP settings, set the DNS server to `192.168.1.53`. The field is often called "DNS server" or "Name server" and is under "LAN" or "DHCP", not under "WAN" or "Internet". Leave the router's own DNS server, on the "Internet" page, as it is.
+3. Do not enter a second, public DNS server beside it. Devices use both as they like, so ads come through and local names fail at random. The spare is the second node.
+4. If your router announces a DNS server over IPv6 too, turn that off, or devices go around Binnacle.
+5. Devices pick up the change when they renew their address, at the latest after the lease time. Reconnecting is faster.
+
+**Never forward port 53 from the internet to it.**
+
+To go back, put the old address into the DHCP settings.
+
+## The seed file
+
+*(Needs the version after 0.2.0, which reads the file.)* The seed file holds local names, exceptions and blocklists. Keep it in Git. There are two ways to deliver it:
+
+- **With Helm:** `--set-file seed.content=seed.yaml` at every install and upgrade.
+- **With Flux or Kustomize:** a ConfigMap of your own in the namespace `binnacle`, with the key `seed.yaml`. Name it in `seed.existingConfigMap`. The chart then creates none.
+
+Choose one. If you change the chart's own ConfigMap by hand, the next `helm upgrade` stops with a conflict, or undoes your change.
+
+**A change takes one to two minutes.** The kubelet brings it to each node, and in our tests that took 59 to 83 seconds. Pods are not restarted.
+
+**With Kustomize, turn off the name suffix.** `configMapGenerator` adds a hash to the name, so every change makes a new ConfigMap, and the pods restart in place of reloading *(not tried)*:
+
+```yaml
+configMapGenerator:
+  - name: binnacle-seed
+    files: [seed.yaml]
+generatorOptions:
+  disableNameSuffixHash: true
+```
+
+**Which version does each pod have?** The metric `binnacle_seed_info` has the hash of the file in use, and `binnacle_seed_last_load_success` is 0 if the newest file was refused. All pods should have the same hash two minutes after a change.
+
+**A broken file** changes nothing: pods go on with the last good one, and the log says what is wrong and in which line. Correct the file and deliver it again. To check before you commit:
+
+```sh
+binnacle-dns --check-seed seed.yaml
+```
+
+## CoreDNS and Binnacle
+
+Pods in the cluster ask CoreDNS. CoreDNS answers for the cluster and sends everything else to the DNS server of its node. Binnacle's pods ask neither: Binnacle looks names up itself, from the root servers.
+
+So there is no circle, whether or not CoreDNS sends its questions to Binnacle. If you want pods to have ad blocking or your local names, tell CoreDNS to ask Binnacle for a domain, in the ConfigMap that k3s reserves for that:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: coredns-custom, namespace: kube-system}
+data:
+  home.server: |
+    home.arpa:53 {
+        errors
+        cache 30
+        forward . 192.168.1.53
+    }
+```
+
+- **Never let the two send the same names to each other.** Later versions of Binnacle can forward a domain to another server. If CoreDNS then sends, say, `10.in-addr.arpa` to Binnacle and Binnacle sends it to CoreDNS, each such question goes round until it times out. Reverse zones are where this happens most easily.
+- CoreDNS counts as one client, with a client's [share of lookups](reference.md#limits).
+
+## Upgrade, go back, remove
+
+```sh
+git pull
+helm upgrade binnacle-dns charts/binnacle-dns --namespace binnacle --values my-values.yaml
+```
+
+On each node in turn, the new pod starts and has to work before the old one stops. In our tests no query was lost, also on a cluster with one node. If the new image cannot be fetched, the old pod goes on answering. For some seconds, two pods run on the node and use up to twice the memory.
+
+A pod that is deleted, or a node that restarts, does leave a gap. On a cluster with one node, DNS is off for that time.
+
+```sh
+helm history binnacle-dns --namespace binnacle
+helm rollback binnacle-dns --namespace binnacle        # to the version before
+```
+
+If a newer version has changed the format of the query log, an older one leaves the file alone and keeps no log until you move the file away.
+
+To remove Binnacle, first put another DNS server into your router's DHCP settings and wait for the lease time. Then:
+
+```sh
+helm uninstall binnacle-dns --namespace binnacle
+kubectl delete namespace binnacle
+sudo rm -r /var/lib/binnacle-dns       # on each node: the query logs and the copies of lists
+```
+
+## When Kubernetes is down
+
+Running pods do not need the Kubernetes API: they keep answering, and a container that crashes is started again on its node. Changes to the seed file do not arrive meanwhile. **A node that restarts while the API is down does not start Binnacle** until the API is back, because k3s learns from the API what to run *(not tried)*.
+
+## If something is wrong
+
+| What you see | Look at |
+| --- | --- |
+| `EXTERNAL-IP` is `<pending>` | MetalLB is missing, or no pool has the address: `kubectl -n binnacle describe service binnacle-dns` |
+| `EXTERNAL-IP` shows the nodes' addresses | ServiceLB is still on |
+| The address does not answer, but the pods are ready | From a node, the address can work although it does not from outside. Ask from another computer. Wi-Fi access points and switches that filter ARP can hide it *(not tried)*. |
+| `REFUSED` | The device's address is not in an allowed network, as with public IPv6 addresses: [Exposing it safely](../README.md#exposing-it-safely) |
+| All clients in the log have the same address | Something between them and Binnacle rewrites addresses. The Service must have `externalTrafficPolicy: Local`. |
+| Every name gives `SERVFAIL` | [Quick start](../README.md#quick-start) in the README has the usual causes |

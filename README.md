@@ -100,7 +100,7 @@ docker cp binnacle:/state/query-log.sqlite3 .
 docker start binnacle
 ```
 
-There is no Helm chart yet.
+To run it on k3s, use the Helm chart: [docs/install.md](docs/install.md).
 
 ## Settings
 

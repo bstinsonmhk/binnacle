@@ -1,0 +1,16 @@
+{{- /*
+The boundary. This ConfigMap is the seed: what you decided, from Git or from Helm. The
+changes that Binnacle makes while it runs will get a ConfigMap of their own in milestone
+6. This chart must never create, template or delete that one, not even empty: an upgrade
+would undo the changes. It may only grant the ServiceAccount the right to change it.
+*/ -}}
+{{- if not .Values.seed.existingConfigMap }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "binnacle.seedConfigMap" . }}
+  labels:
+    {{- include "binnacle.labels" . | nindent 4 }}
+data:
+  {{- dict "seed.yaml" .Values.seed.content | toYaml | nindent 2 }}
+{{- end }}

@@ -1,0 +1,28 @@
+{{ .Values.name }} {{ .Values.image.tag | default .Chart.AppVersion }} is being installed on every node{{ if .Values.nodeSelector }} that nodeSelector allows{{ end }}.
+
+1. Wait for the pods:
+     kubectl -n {{ .Release.Namespace }} rollout status daemonset/{{ include "binnacle.fullname" . }}
+
+2. Look at the address:
+     kubectl -n {{ .Release.Namespace }} get service {{ include "binnacle.fullname" . }}
+{{- if .Values.service.address }}
+   EXTERNAL-IP has to be {{ .Values.service.address }}. If it is "pending", MetalLB is missing
+   or has no pool with that address. If it shows the addresses of your nodes, k3s's
+   own ServiceLB took it, and has to be turned off.
+{{- else }}
+   service.address is not set, so MetalLB picks one. Set it before your router hands
+   it out, because it may change with a new installation.
+{{- end }}
+
+3. Ask it:
+     dig @{{ .Values.service.address | default "EXTERNAL-IP" | splitList "," | first }} example.com
+
+NODES MUST NOT USE BINNACLE AS THEIR ONLY DNS SERVER. A node that cannot look up names
+without Binnacle cannot fetch Binnacle's image either. Give the nodes another DNS
+server, in their own network settings, before your router hands out this address.
+{{- if .Values.queryLog.enabled }}
+
+The query log is on. It records which device looked up what, on each node.
+{{- end }}
+
+The guide is docs/install.md in the repository.

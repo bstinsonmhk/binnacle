@@ -29,6 +29,21 @@ BINNACLE_TEST_SUBJECT=unbound cargo test --test hermetic
 
 The arm64 image is tested less. It runs in an emulator, which only shows that it starts and can write a query log.
 
+## On Kubernetes
+
+The job `kubernetes` in CI starts k3s in three Docker containers, with MetalLB, and installs the Helm chart. It then checks from outside the cluster what the chart promises: both protocols, real client addresses in the query log, changes to the ConfigMap, upgrades without a gap, and answers while the Kubernetes API is stopped. With Docker, Helm, kubectl and `dig`:
+
+```sh
+docker build -f Containerfile -t binnacle-dns:ci .
+ci/k8s/cluster.sh up target/k8s binnacle-dns:ci      # the directory must be empty
+ci/k8s/acceptance.sh target/k8s binnacle-dns:ci      # takes about 7 minutes, needs sudo
+ci/k8s/cluster.sh down
+```
+
+If the cluster does not start, the exit code is 75, and the message says that Binnacle is not the cause. `python3 -m unittest discover -s ci/k8s/tests` checks what the chart renders and needs only Helm and PyYAML.
+
+**Not covered:** a real network with switches, a router and Wi-Fi; a node that fails; more than one k3s server; IPv6; arm64; SELinux; the Prometheus Operator.
+
 ## The comparison with Unbound
 
 The names are in `ci/live/names.yaml`: ordinary names, names that do not exist, unusual signature algorithms, and names that are broken on purpose. Rows marked `gate: true` can fail the run. The others are **advisory**: they are asked and reported, but a difference does not fail the run. A row starts as advisory if we know the name only from memory or undated documents. It is promoted by hand after it matched in three runs on different days.
