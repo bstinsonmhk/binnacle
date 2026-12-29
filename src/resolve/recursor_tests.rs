@@ -11,8 +11,8 @@ use std::{
 
 use hickory_proto::{
     dnssec::{
-        Proof,
-        rdata::{DNSSECRData, RRSIG},
+        Algorithm, Proof, PublicKeyBuf,
+        rdata::{DNSKEY, DNSSECRData, RRSIG},
     },
     op::{Message, Query, ResponseCode},
     rr::{DNSClass, Name, RData, Record, RecordType, rdata},
@@ -1528,5 +1528,46 @@ async fn a_reply_that_takes_too_much_memory_is_refused() {
             let limit = ResolveError::LimitExceeded("bytes per reply".into());
             assert_eq!(reply.unwrap_err(), limit);
         }
+    }
+}
+
+/// A reply that is too large for the recursor for small replies sends the lookup to
+/// the other one. Whoever waits for the same reply gets there as well, and nobody
+/// takes that for a zone that does not check out.
+#[tokio::test]
+async fn a_large_reply_costs_a_second_start_and_nothing_else() {
+    let key = |n: u8| {
+        let key = PublicKeyBuf::new(vec![n; 260], Algorithm::RSASHA256);
+        let key = DNSSECRData::DNSKEY(DNSKEY::new(true, false, false, key));
+        Record::from_rdata(name("big.test."), TTL, RData::DNSSEC(key))
+    };
+    let small = Lab::new([Zone::signed("big.test.").with(a("www.big.test.", 1))]).await;
+    let cost = small.counts("www.big.test.", PATIENT).await.queries;
+    for _ in 0..10 {
+        let mut zone = Zone::signed("big.test.");
+        for n in 1..=60 {
+            zone = zone.with(key(n)).with(a(&format!("w{n}.big.test."), 1));
+        }
+        let lab = Lab::new([zone]).await;
+        let all = (1..=20).map(|n| {
+            let stats: Arc<ResolveStats> = Arc::default();
+            let question = question(&format!("w{n}.big.test."), A);
+            let lab = &lab;
+            async move {
+                let reply = lab.resolver.resolve(&question, &stats).await.unwrap();
+                assert_eq!(reply.dnssec, DnssecStatus::Secure, "{question:?}");
+                assert!(reply.answers.iter().any(|record| record.record_type() == A));
+                stats.counts().queries
+            }
+        });
+        let costs = futures_util::future::join_all(all).await;
+        assert!(
+            costs.iter().all(|sent| *sent <= 2 * cost + 6),
+            "{costs:?}, {cost}"
+        );
+        // Not a second time, as the zone is known now.
+        let later = lab.counts("w50.big.test.", PATIENT).await;
+        assert!(later.queries <= 4, "{later:?}");
+        assert_eq!(lab.verdict("w51.big.test.", A).await, "Secure NoError 1");
     }
 }

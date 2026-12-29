@@ -213,7 +213,7 @@ There is no handling of local names yet. Names such as `nas.lan` are looked up o
 
 ### Memory
 
-Answers in the cache take at most 32 MiB by estimate. Allow twice that, because freed memory is not always returned. `--cache-max-mib` changes the budget. The resolver has caches of its own, for which another 100 MiB is enough unless hundreds of lookups with very large replies are in progress. Blocklists take about 28 MB for a million names, and more while a list is being refreshed. The rest of the process comes on top.
+Answers in the cache take at most 32 MiB by estimate. Allow twice that, because freed memory is not always returned. `--cache-max-mib` changes the budget. The resolver has caches of its own, for which another 100 MiB is enough. Blocklists take about 28 MB for a million names, and more while a list is being refreshed. The rest of the process comes on top.
 
 ## DNSSEC
 
