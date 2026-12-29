@@ -28,6 +28,7 @@ fn start(settings: Settings) -> Option<Lab> {
         zone.add("mixed A 192.0.2.50\n");
         zone.add("mixed A 127.0.0.1\n");
         zone.add("to-nas CNAME nas.plain.test.\n");
+        zone.add("*.home A 192.168.7.20\n");
         plan.records("nsec.test.").add("signed A 10.0.0.7\n");
     })
 }
@@ -167,13 +168,21 @@ fn an_exempt_name_resolves_and_only_while_it_is_exempt() {
     check_refused(server, "to-nas.plain.test.", A);
     check_refused(server, "mixed.plain.test.", A);
 
-    change(&seed("private_answers: [{name: '*.plain.test'}]\n"));
+    // As for an ingress controller at home, with one public record for all services.
+    check_refused(server, "grafana.home.plain.test.", A);
+    change(&seed("private_answers: [{name: '*.home.plain.test'}]\n"));
     loaded(3.0);
+    check_address(server, "grafana.home.plain.test.", "192.168.7.20");
+    check_address(server, "wiki.home.plain.test.", "192.168.7.20");
+    check_refused(server, "nas.plain.test.", A);
+
+    change(&seed("private_answers: [{name: '*.plain.test'}]\n"));
+    loaded(4.0);
     check_address(server, "to-nas.plain.test.", "192.168.7.7");
     check_refused(server, "signed.nsec.test.", A);
 
     change(&seed(""));
-    loaded(4.0);
+    loaded(5.0);
     check_refused(server, "nas.plain.test.", A);
     // All of it from the cache, except for the names that are new here.
     assert_eq!(lab.net.count("nas.plain.test.", A), 1, "{}", lab.net.log());

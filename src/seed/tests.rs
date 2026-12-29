@@ -3,7 +3,7 @@ use std::{fmt::Write as _, path::Path};
 use proptest::prelude::*;
 
 use super::*;
-use crate::zone::Zones;
+use crate::{block::AllowRules, zone::Zones};
 
 fn parse(text: &str) -> Result<Seed, String> {
     Seed::parse(text.as_bytes(), Path::new("seed.yaml")).map_err(|error| error.to_string())
@@ -116,6 +116,35 @@ fn the_example_in_the_documentation_is_good() {
     let (example, _) = rest.split_once("```").unwrap();
     let seed = seed(example);
     assert_eq!((seed.records(), seed.warnings().len()), (7, 0));
+}
+
+/// The usual reason for an exception: a public wildcard for an ingress controller.
+#[test]
+fn the_exception_in_the_documentation_covers_what_it_says() {
+    let text = include_str!("../../docs/seed.md");
+    let (_, rest) = text
+        .split_once("### Private addresses in public answers")
+        .unwrap();
+    let (_, rest) = rest.split_once("```yaml\n").unwrap();
+    let (example, _) = rest.split_once("```").unwrap();
+    let seed = seed(example);
+    let rules: AllowRules = seed
+        .private_answers()
+        .iter()
+        .map(|it| it.rule.clone())
+        .collect();
+    for (name, exempt) in [
+        ("grafana.home.example.com.", true),
+        ("a.b.home.example.com.", true),
+        ("home.example.com.", true),
+        ("example.com.", false),
+    ] {
+        assert_eq!(
+            rules.find(&name.parse().unwrap()).is_some(),
+            exempt,
+            "{name}"
+        );
+    }
 }
 
 #[test]

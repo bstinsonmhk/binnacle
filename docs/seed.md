@@ -40,7 +40,7 @@ allow:
   - {name: "*.example.org"}
 
 private_answers:
-  - {name: "*.lab.example.com", note: Public names of machines at home}
+  - {name: "*.home.example.com", note: "Public names, address of Traefik"}
 
 blocklists:
   - {url: "https://lists.example/hosts", format: hosts, note: Ads}
@@ -157,14 +157,20 @@ Example: the zone `lan` has only an A record for `nas.lan`. If a device asks for
 
 If a public name leads to an address like `192.168.1.10`, Binnacle refuses the answer. The [reference](reference.md#private-addresses-in-public-answers) says why, and which addresses count. The names of your local zones are not affected, because their records are not public.
 
-Some home networks do this on purpose: `nas.lab.example.com` is in public DNS with a private address. There are two ways to keep that:
+**Example: public names for an ingress controller at home.** The public DNS of your domain has one record for all your services, `*.home.example.com A 192.168.1.20`. That is the address of Traefik, or another ingress controller, in your network. Without an exception, `grafana.home.example.com` and all the others stop working. This line in the seed file is all it takes:
 
-- **Make an exception:** `private_answers: [{name: "*.lab.example.com"}]`. Only do this for a domain of your own. Whoever controls it can reach devices in your network through the browsers in it.
-- **List the name in a local zone** with its address. Then it is not looked up at all, and it also works without the internet.
+```yaml
+version: 1
+private_answers: [{name: "*.home.example.com", note: Traefik}]
+```
+
+It covers `home.example.com` and every name under it. It takes effect without a restart. Only do this for a domain of your own: whoever controls it can reach devices in your network through the browsers in it.
+
+**The alternative is a local zone.** List `*.home.example.com` there with the same address. Then the address is not looked up at all, and the names also work without the internet.
 
 What to know about exceptions:
 
-- **The name that a device asks for counts,** not the names that an alias leads to. If `www.example.net` is an alias for `nas.lab.example.com`, both need an exception.
+- **The name that a device asks for counts,** not the names that an alias leads to. If `www.example.net` is an alias for `nas.home.example.com`, both need an exception.
 - A local alias leads to a public name, so that public name needs the exception.
 - An entry under `allow` is only about blocklists. It is not an exception here.
 - Services that answer with addresses from `127.0.0.0/8` need one too, for example lists of spam senders that a mail server asks: `*.zen.spamhaus.org`.
