@@ -50,6 +50,7 @@ Binnacle is built with AI coding agents, under the maintainer's review. Every pi
 
 - **A closed issue can still be missing from `main`.** The fix gets there with the milestone's pull request.
 - **A finding in somebody else's area becomes an issue for that owner,** not a remark in a report.
+- **Reports and comments are concise, in plain, standard technical English.** They give the result, the evidence and helpful background, not every step. The coordinator tells the maintainer about outcomes, decisions needed and risks.
 - **A vulnerability that is not fixed yet never becomes a public issue.** It goes to the coordinator, and [SECURITY.md](SECURITY.md) applies.
 
 Each milestone has a board, which its `tracking` issue links to. It is made from the labels, so change those and not the board:
