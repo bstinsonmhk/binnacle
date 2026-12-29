@@ -3,6 +3,9 @@
 # If they agree one day the job goes red until the entry is deleted.
 #
 # Both were seen in every run of 2026-12-28 that got this far, for example 52332797201.
+#
+# P31 is not here on purpose. Now and then Unbound fails on it, but not in the same way
+# each time, and mostly both agree. The reason is next to the row in names.yaml.
 differences:
   - id: N08
     reason: >-

@@ -21,6 +21,8 @@ Security problems are the exception. See [SECURITY.md](SECURITY.md).
 
 Each milestone reaches `main` through one pull request, which the maintainer reviews and merges. Use a merge commit: the development branch continues afterwards, and issues refer to its commits. Smaller pull requests are squashed. Rebase merges are not used. The "Release plan" check on a pull request to `main` says which one it needs.
 
+After such a merge, move the development branch to the merge commit on your machine, but push it only together with the next work. If it is pushed on its own, GitHub checks a second time what it has just checked on `main`.
+
 If you contribute from a fork, open your pull request against `main`.
 
 ## Before you open a pull request
