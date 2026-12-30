@@ -10,7 +10,7 @@ use std::{
 };
 
 use hickory_proto::{
-    dnssec::rdata::DNSSECRData,
+    dnssec::rdata::{DNSSECRData, RRSIG},
     op::{Message, ResponseCode},
     rr::{DNSClass, Name, RData, Record, RecordType, rdata},
 };
@@ -1119,4 +1119,211 @@ fn h40_keys_are_fetched_on_the_way_down() {
     let all = questions.len();
     questions.dedup();
     assert_eq!(questions.len(), all, "asked twice\n{}", lab.net.log());
+}
+
+const ROOT_SERVERS: [&str; 13] = [
+    "a.root-servers.net.",
+    "b.root-servers.net.",
+    "c.root-servers.net.",
+    "d.root-servers.net.",
+    "e.root-servers.net.",
+    "f.root-servers.net.",
+    "g.root-servers.net.",
+    "h.root-servers.net.",
+    "i.root-servers.net.",
+    "j.root-servers.net.",
+    "k.root-servers.net.",
+    "l.root-servers.net.",
+    "m.root-servers.net.",
+];
+
+/// The root as it is: 13 servers with two addresses each, named in a zone that the
+/// same servers have and that is not signed. `net` proves that with two signed
+/// records, so that its referral is the largest that an ordinary lookup meets.
+///
+/// The addresses come with the list of servers, and each has to be proved unsigned.
+/// That is affordable only if what the names have in common is asked for once.
+#[test]
+fn h81_the_name_servers_of_the_root() {
+    let mut servers = vec![ROOT];
+    servers.extend((30..42).map(ip));
+    let list = |zone: &str| {
+        ROOT_SERVERS.iter().fold(String::new(), |mut text, server| {
+            writeln!(text, "{zone} NS {server}").unwrap();
+            text
+        })
+    };
+    let mut glue = String::new();
+    for (server, address) in ROOT_SERVERS.iter().zip(&servers) {
+        let six = address.to_ipv6_mapped().segments()[7];
+        writeln!(
+            glue,
+            "{server} A {address}\n{server} AAAA 2001:db8::{six:x}"
+        )
+        .unwrap();
+    }
+    let below = list("root-servers.net.") + &glue;
+
+    let Some(lab) = lab(|plan| {
+        let opt_out = Denial::Nsec3 {
+            iterations: 0,
+            opt_out: true,
+        };
+        plan.zone("net.", &[ip(20)], opt_out, "");
+        plan.zone("other.net.", &[ip(21)], Denial::Nsec, "");
+        plan.records("net.").add(&below);
+        plan.undelegated("root-servers.net.", &servers, &below);
+        plan.also_at(".", &servers[1..]);
+        let root = plan.records(".");
+        root.set(".", RecordType::NS).records.clear();
+        root.add(&list("."));
+    }) else {
+        return;
+    };
+    // They add the addresses to the answer, as the real ones do.
+    let addresses = Zone::parse("root-servers.net.", &glue);
+    let addresses: Vec<_> = (addresses.sets.values())
+        .flat_map(|set| set.records.clone())
+        .collect();
+    for server in servers {
+        let addresses = addresses.clone();
+        let add = move |seen: &Seen, reply: &mut Message| {
+            if seen.kind == RecordType::NS && !reply.answers.is_empty() {
+                reply.additionals.extend(addresses.clone());
+            }
+        };
+        lab.net.behave(server, net::altered(add));
+    }
+
+    let got = lab.check(".", RecordType::NS, Want::Secure(&ROOT_SERVERS));
+    assert!(got.took < PATIENCE, "{:?}", got.took);
+    let log = lab.net.log().to_string();
+    assert!(lab.net.total() <= 40, "{log}");
+    lab.check("a.root-servers.net.", A, Want::Insecure(&["127.66.0.1"]));
+}
+
+/// `arpa` as it is: every zone on the way to a reverse name has several servers,
+/// named in a signed zone of their own below `arpa`. Over TCP, the servers add the
+/// signatures of the addresses to a list of servers.
+#[test]
+fn h83_a_reverse_name_with_signed_addresses_of_servers() {
+    // Zone, zone of the names of its servers, how many, and the first address.
+    const ZONES: [(&str, &str, u8, u8); 3] = [
+        ("arpa.", "ns.arpa.", 12, 30),
+        ("in-addr.arpa.", "in-addr-servers.arpa.", 6, 50),
+        ("1.in-addr.arpa.", "apnic.test.", 4, 60),
+    ];
+    let list = |(zone, names, count, first): (&str, &str, u8, u8)| {
+        (0..count).fold((String::new(), String::new()), |(mut list, mut glue), n| {
+            writeln!(list, "{zone} NS s{n}.{names}").unwrap();
+            writeln!(
+                glue,
+                "s{n}.{names} A {}\ns{n}.{names} AAAA 2001:db8::{first}:{n}",
+                ip(first + n)
+            )
+            .unwrap();
+            (list, glue)
+        })
+    };
+    let Some(lab) = lab(|plan| {
+        for entry @ (zone, names, count, first) in ZONES {
+            let parent = zone.split_once('.').unwrap().1;
+            let parent = if parent.is_empty() { "." } else { parent };
+            let (servers, glue) = list(entry);
+            let soa = "@ SOA ns admin 1 3600 600 86400 300\n";
+            let all: Vec<_> = (first..first + count).map(ip).collect();
+            plan.records(parent).add(&servers);
+            if names.ends_with(parent) {
+                plan.records(parent).add(&glue);
+            }
+            plan.file(zone, all[0], Denial::Nsec, &format!("{soa}{servers}"));
+            plan.also_at(zone, &all[1..]);
+            let above = if names == "apnic.test." {
+                "test."
+            } else {
+                "arpa."
+            };
+            let own = servers.replace(&format!("{zone} NS"), &format!("{names} NS"));
+            plan.records(above).add(&format!("{own}{glue}"));
+            plan.file(names, all[0], Denial::Nsec, &format!("{soa}{own}{glue}"));
+            plan.also_at(names, &all[1..]);
+            if zone == "arpa." {
+                plan.also_at(zone, &[ROOT]);
+                plan.also_at(names, &[ROOT]);
+            }
+        }
+        plan.zone(
+            "1.1.1.in-addr.arpa.",
+            &[ip(22)],
+            Denial::Nsec,
+            "1 PTR one.one.one.one.\n2 PTR two.one.one.one.",
+        );
+    }) else {
+        return;
+    };
+    for (zone, names, count, first) in ZONES {
+        let own = lab.net.zone(names);
+        let signed: Vec<_> = (own.sets.iter())
+            .filter(|((owner, kind), _)| kind.is_ip_addr() && owner.to_ascii().starts_with('s'))
+            .flat_map(|(_, set)| set.all(true))
+            .map(|mut record| {
+                // As long as those of `arpa`: RSA with 2048 bits, 24 times.
+                if let RData::DNSSEC(DNSSECRData::RRSIG(signature)) = &mut record.data {
+                    *signature = RRSIG::from_sig(signature.input().clone(), vec![7; 256]);
+                }
+                record
+            })
+            .collect();
+        let root = (zone == "arpa.").then_some(ROOT);
+        for server in (first..first + count).map(ip).chain(root) {
+            let signed = signed.clone();
+            let add = move |seen: &Seen, reply: &mut Message| {
+                if seen.kind == RecordType::NS && seen.name == zone {
+                    reply.additionals.extend(signed.clone());
+                }
+            };
+            lab.net.behave(server, net::altered(add));
+        }
+    }
+    let question = "1.1.1.1.in-addr.arpa.";
+    let got = lab.check(
+        question,
+        RecordType::PTR,
+        Want::Secure(&["one.one.one.one."]),
+    );
+    assert!(got.took < PATIENCE, "{:?}", got.took);
+    // The way down is known now, so the next name costs next to nothing.
+    let first = lab.net.total();
+    let question = "2.1.1.1.in-addr.arpa.";
+    lab.check(
+        question,
+        RecordType::PTR,
+        Want::Secure(&["two.one.one.one."]),
+    );
+    let second = lab.net.total() - first;
+    assert!(second <= 2, "{second} queries\n{}", lab.net.log());
+}
+
+/// Keys that do not fit into a UDP reply, for a name that itself has a large answer.
+/// What a server sent over UDP is then incomplete, and must not stand in for the
+/// answer over TCP.
+#[test]
+fn h84_truncated_keys_of_a_zone_with_a_large_answer() {
+    let large = "www TXT".to_owned() + &" x".repeat(600);
+    let Some(lab) = lab(|plan| plan.zone("large.test.", &[ip(20)], Denial::Nsec, &large)) else {
+        return;
+    };
+    let truncate = |seen: &Seen, reply: &mut Message| {
+        if !seen.tcp && seen.kind == RecordType::DNSKEY {
+            // Some servers send what does fit.
+            let is_key = |record: &Record| record.record_type() == RecordType::DNSKEY;
+            reply.answers.retain(is_key);
+            reply.metadata.truncation = true;
+        }
+    };
+    lab.net.behave(ip(20), net::altered(truncate));
+    let got = lab.ask("www.large.test.", TXT);
+    assert_eq!(got.code(), ResponseCode::NoError, "{}", lab.net.log());
+    // With the large reply known, this goes the same way from the start.
+    lab.check("other.large.test.", A, Want::NxDomain(true));
 }
