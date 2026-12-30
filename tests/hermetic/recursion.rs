@@ -10,7 +10,7 @@ use std::{
 };
 
 use hickory_proto::{
-    dnssec::rdata::DNSSECRData,
+    dnssec::rdata::{DNSSECRData, RRSIG},
     op::{Message, ResponseCode},
     rr::{DNSClass, Name, RData, Record, RecordType, rdata},
 };
@@ -1266,6 +1266,13 @@ fn h83_a_reverse_name_with_signed_addresses_of_servers() {
         let signed: Vec<_> = (own.sets.iter())
             .filter(|((owner, kind), _)| kind.is_ip_addr() && owner.to_ascii().starts_with('s'))
             .flat_map(|(_, set)| set.all(true))
+            .map(|mut record| {
+                // As long as those of `arpa`: RSA with 2048 bits, 24 times.
+                if let RData::DNSSEC(DNSSECRData::RRSIG(signature)) = &mut record.data {
+                    *signature = RRSIG::from_sig(signature.input().clone(), vec![7; 256]);
+                }
+                record
+            })
             .collect();
         let root = (zone == "arpa.").then_some(ROOT);
         for server in (first..first + count).map(ip).chain(root) {
@@ -1295,4 +1302,28 @@ fn h83_a_reverse_name_with_signed_addresses_of_servers() {
     );
     let second = lab.net.total() - first;
     assert!(second <= 2, "{second} queries\n{}", lab.net.log());
+}
+
+/// Keys that do not fit into a UDP reply, for a name that itself has a large answer.
+/// What a server sent over UDP is then incomplete, and must not stand in for the
+/// answer over TCP.
+#[test]
+fn h84_truncated_keys_of_a_zone_with_a_large_answer() {
+    let large = "www TXT".to_owned() + &" x".repeat(600);
+    let Some(lab) = lab(|plan| plan.zone("large.test.", &[ip(20)], Denial::Nsec, &large)) else {
+        return;
+    };
+    let truncate = |seen: &Seen, reply: &mut Message| {
+        if !seen.tcp && seen.kind == RecordType::DNSKEY {
+            // Some servers send what does fit.
+            let is_key = |record: &Record| record.record_type() == RecordType::DNSKEY;
+            reply.answers.retain(is_key);
+            reply.metadata.truncation = true;
+        }
+    };
+    lab.net.behave(ip(20), net::altered(truncate));
+    let got = lab.ask("www.large.test.", TXT);
+    assert_eq!(got.code(), ResponseCode::NoError, "{}", lab.net.log());
+    // With the large reply known, this goes the same way from the start.
+    lab.check("other.large.test.", A, Want::NxDomain(true));
 }

@@ -239,7 +239,9 @@ impl Memory {
     }
 
     fn remember_keys(&self, question: &Query, response: &DnsResponse) {
-        if size(response) > SMALL_REPLY_BYTES {
+        // What does not fit into UDP is asked for again over TCP, and this must not
+        // be the answer to that.
+        if response.truncation || size(response) > SMALL_REPLY_BYTES {
             return;
         }
         let mut keys = locked(&self.keys);
@@ -444,11 +446,12 @@ fn limit_servers(zone: &Name, response: &mut DnsResponse) -> usize {
     }
     addresses.retain(|record| is_address(record) && servers.contains(&record.name.to_lowercase()));
     addresses.truncate(MAX_GLUE);
-    // What is left is measured and cached, so give back the rest.
-    addresses.shrink_to_fit();
-    message.answers.shrink_to_fit();
-    message.authorities.shrink_to_fit();
     message.additionals = addresses;
+    // A copy has room for what is left and no more, and so has its encoded form. Both
+    // are measured and kept. If this fails, the reply counts with its former size.
+    if let Ok(shorter) = DnsResponse::from_message(message.clone()) {
+        *response = shorter;
+    }
     servers.len()
 }
 
