@@ -41,6 +41,18 @@ case "$fault" in
         annotate error "Fault not noticed" "$fault: exit code $code instead of $INCONCLUSIVE"
         exit 1
         ;;
+    keep-servicelb)
+        # The switch to MetalLB without the step that turns ServiceLB off.
+        code=0
+        GITHUB_ACTIONS='' KEEP_SERVICELB=yes "$here/handover.sh" "$directory" 2>&1 |
+            tee "$work/log" || code=$?
+        if [ "$code" = 1 ] && grep -q "^FAIL  ServiceLB's svclb DaemonSet is gone" "$work/log"; then
+            echo "noticed: $fault"
+            exit 0
+        fi
+        annotate error "Fault not noticed" "$fault: exit code $code, or another check failed"
+        exit 1
+        ;;
     cluster-policy)
         change service.yaml 'externalTrafficPolicy: Local' 'externalTrafficPolicy: Cluster'
         wanted="with the real address of this client"

@@ -95,10 +95,16 @@ class Chart(unittest.TestCase):
         # No cluster test runs dual-stack; this checks the values reach the right places.
         # docs/install.md marks the live answer over both families as (not tried).
         objects = render(
-            "service.address=10.0.0.1",
+            r"service.address=192.0.2.53\,2001:db8::53",
             "service.ipFamilyPolicy=RequireDualStack",
             "listenAddress=[::]",
             "service.ipFamilies={IPv4,IPv6}",
+        )
+        self.assertEqual(
+            objects["Service", "binnacle-dns"]["metadata"]["annotations"][
+                "metallb.io/loadBalancerIPs"
+            ],
+            "192.0.2.53,2001:db8::53",
         )
         service = objects["Service", "binnacle-dns"]["spec"]
         self.assertEqual(service["ipFamilyPolicy"], "RequireDualStack")

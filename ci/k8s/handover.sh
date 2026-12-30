@@ -8,6 +8,7 @@
 # cluster with ServiceLB already off, which is the opposite of what this needs.
 #
 # Usage: handover.sh DIRECTORY   (an empty directory)
+# KEEP_SERVICELB=yes skips the change to k3s, which has to make it fail (see fault.sh).
 # Exit codes: 0 the hand-over works, 1 it does not, 75 the cluster did not start.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -59,13 +60,15 @@ for s in sys.argv[2:]:
 sys.exit(1)' "$@"; }
 node_ips() { kubectl get nodes --output 'jsonpath={.items[*].status.addresses[?(@.type=="InternalIP")].address}'; }
 # ServiceLB (klipper) runs a DaemonSet named after the Service; it goes once ServiceLB is off.
-svclb_runs() { kubectl --namespace kube-system get daemonset \
-    --selector svccontroller.k3s.cattle.io/svcname=traefik --no-headers 2>/dev/null | grep -q .; }
-svclb_gone() { ! svclb_runs; }
+# Both need an answer from the API, so that a failing kubectl is neither.
+svclb() { kubectl --namespace kube-system get daemonset \
+    --selector svccontroller.k3s.cattle.io/svcname=traefik --output name; }
+svclb_runs() { local found; found=$(svclb) && [ -n "$found" ]; }
+svclb_gone() { local found; found=$(svclb) && [ -z "$found" ]; }
 # Traefik has an address that is not the ServiceLB one it started on.
 traefik_moved() { local now; now=$(lb_ip kube-system traefik); [ -n "$now" ] && [ "$now" != "$servicelb_ip" ]; }
-reachable() { [ "$(curl --silent --max-time 3 --output /dev/null --write-out '%{http_code}' \
-    "http://$1:80")" != 000 ]; }
+# Any HTTP status will do: Traefik has no routes, so it says 404.
+reachable() { curl --silent --max-time 3 --output /dev/null "http://$1:80"; }
 
 # --- a cluster that already uses ServiceLB and Traefik -------------------------------
 [ "${UNPINNED:-}" != yes ] || SYSTEM_IMAGES=("${SYSTEM_IMAGES[@]%@*}")
@@ -116,10 +119,12 @@ echo "      Traefik is on $servicelb_ip"
 # shellcheck disable=SC2046 # node_ips is a list of words on purpose.
 is "the ServiceLB address is a node's own IP" in_set "$servicelb_ip" $(node_ips)
 is "ServiceLB's svclb DaemonSet runs" svclb_runs
+is "Traefik answers on the ServiceLB address" within 60 reachable "$servicelb_ip"
 
 echo "== turn ServiceLB off and install MetalLB, as the guide says"
 # The guide: add "disable: servicelb" to /etc/rancher/k3s/config.yaml and restart k3s.
-docker exec "$SERVER" sh -c \
+# KEEP_SERVICELB=yes leaves that out, for fault.sh.
+[ "${KEEP_SERVICELB:-}" = yes ] || docker exec "$SERVER" sh -c \
     'mkdir -p /etc/rancher/k3s && printf "disable:\n  - servicelb\n" >/etc/rancher/k3s/config.yaml'
 docker restart "$SERVER" >/dev/null
 within 150 kubectl get nodes || broken "the API did not come back after the restart"

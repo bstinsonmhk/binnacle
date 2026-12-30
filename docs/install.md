@@ -25,7 +25,7 @@ disable:
 ```
 
 - **Traefik loses its address** until MetalLB gives it a new one, which will be a different one: up to now it was reached at the addresses of the nodes. Plan a second address for it, and change what points to it.
-- **This switch is the one that changes a cluster already serving traffic,** so it is tested on its own. `ci/k8s/handover.sh` starts a stock k3s with ServiceLB and Traefik, confirms Traefik is on a node's address, makes the change above with a server restart, installs MetalLB, and confirms Traefik moves to a MetalLB address and still answers. It is a single-server cluster in Docker, so the restart of the one server stands for the whole control plane; a restart of each server in turn, and the few seconds the API is away on a real multi-server cluster, are *(not tried)*.
+- **This switch is the one that changes a cluster already serving traffic,** so it is tested on its own. `ci/k8s/handover.sh` starts a stock k3s with ServiceLB and Traefik, confirms Traefik answers on a node's address, makes the change above with a server restart, installs MetalLB, and confirms Traefik moves to a MetalLB address and still answers. It is a single-server cluster in Docker, so the restart of the one server stands for the whole control plane; a restart of each server in turn, and the few seconds the API is away on a real multi-server cluster, are *(not tried)*.
 - **If ServiceLB stays on,** both try to serve the same address. ServiceLB puts Binnacle on port 53 of every node, needs a node port that this chart does not ask for, and replaces the address in the Service with those of the nodes.
 
 **3. Install MetalLB** and give it some addresses. They must be in your home network, unused, and outside the range that your router hands out by DHCP:
@@ -110,7 +110,7 @@ extraArgs:
 
 - A cluster that enforces the Pod Security Standards has to allow `privileged` in this namespace, because `baseline` forbids directories of the node. With `state.type: emptyDir`, `restricted` is enough: the test installs it in a namespace that enforces `restricted` and the pods start and answer. k3s enforces nothing by default.
 - With SELinux, containers may not write there until you label it *(not tried)*: `sudo semanage fcontext -a -t container_file_t '/var/lib/binnacle-dns(/.*)?'`, then `sudo restorecon -R /var/lib/binnacle-dns`.
-- **To serve both IPv4 and IPv6,** set `service.ipFamilyPolicy: RequireDualStack`, `service.ipFamilies: [IPv4, IPv6]`, `listenAddress: "[::]"`, and give `service.address` a MetalLB address of each family. A render test checks these reach the Service and the listener. The live answer over both families is *(not tried)*: the CI cluster is single-stack, because dual-stack needs k3s started with IPv4 and IPv6 cluster and service CIDRs and a second MetalLB pool, which the hosted runners do not give reliable IPv6 for.
+- **To serve both IPv4 and IPv6,** set `service.ipFamilyPolicy: RequireDualStack`, `service.ipFamilies: [IPv4, IPv6]`, `listenAddress: "[::]"`, and give `service.address` a MetalLB address of each family. A test checks only that the chart puts these values into the Service and the pod. Whether Binnacle then answers over both is *(not tried)*, because the test cluster has IPv4 only.
 
 To read the log *(the test reads it with a script, not with the `sqlite3` tool)*, see [Logs and privacy](../README.md#logs-and-privacy). On a node, it is in `/var/lib/binnacle-dns/binnacle/binnacle-dns/query-log.sqlite3`. Each node has the queries that it answered.
 

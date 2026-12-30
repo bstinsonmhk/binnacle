@@ -324,7 +324,14 @@ metrics_pod() { # NAME LABELS: a throwaway pod with busybox wget
 }
 reaches_metrics() { kube exec "$1" -- wget --timeout=4 --quiet --output-document=/dev/null \
     "http://$metrics_target:8080/metrics"; }
-cannot_reach_metrics() { ! reaches_metrics "$1"; }
+# wget itself has to say that it got no connection: kubectl can fail as well.
+cannot_reach_metrics() {
+    local said
+    said=$(kube exec "$1" -- sh -c "wget --timeout=4 --output-document=/dev/null \
+        http://$metrics_target:8080/metrics 2>&1; echo exit=\$?") || return 1
+    echo "$said" | sed 's/^/      /'
+    [[ $said == *exit=1 && $said =~ refused|timed\ out ]]
+}
 metrics_pod metrics-reader role=metrics-reader || bad "the allowed pod did not start"
 metrics_pod metrics-stranger role=none || bad "the stranger pod did not start"
 is "a pod that metricsFrom allows reads the metrics" within 20 reaches_metrics metrics-reader
