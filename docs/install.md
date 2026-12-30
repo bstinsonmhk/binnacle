@@ -71,9 +71,7 @@ dig @192.168.1.53 +tcp example.com
 
 The test asks over UDP and TCP for names on its own list. That Binnacle finds real names is tested [without Kubernetes](testing.md).
 
-A pod runs on every node. With MetalLB's layer 2 mode, one node gets all queries and the others stand by. If that node fails, another takes over the address. The test kills the node that holds the address and measures the silence with `probe.py`: **with the Kubernetes API running** it was about 7 seconds in CI, and the build fails above 15 seconds.
-
-**With the Kubernetes API stopped, the address does not reliably move.** MetalLB takes over an address through a leader-election *Lease* that its speaker holds in the API, so a surviving speaker that cannot reach the API cannot take the Lease, and the address stays down until the API is back. The test reports this case but does not fail the build on it. So the spare node covers a node failure only while the control plane is up. The way to keep that gap small is to keep the API up: run three k3s servers so the control plane survives one going down, and do not put the only server on a node that fails together with the DNS pods. A second DNS server on your devices is not the answer — [Use it at home](#use-it-at-home) explains why devices must have Binnacle alone.
+A pod runs on every node. With MetalLB's layer 2 mode, one node gets all queries and the others stand by. If that node fails, another takes over the address. The test stops the node that has the address, once with the Kubernetes API running and once with it stopped: another node answered after about 7 seconds both times, and the build fails above 15. One limit: [a node that restarted while the API was down, or shortly before](#when-kubernetes-is-down), may not be able to take over.
 
 ## Settings
 
@@ -217,7 +215,7 @@ sudo rm -r /var/lib/binnacle-dns       # on each node: the query logs and the co
 
 ## When Kubernetes is down
 
-Running pods do not need the Kubernetes API: they keep answering, and a container that crashes is started again on its node. Changes to the seed file do not arrive meanwhile. **A node that restarts while the API is down does not start Binnacle** until the API is back, because k3s learns from the API what to run *(not tried)*.
+Running pods do not need the Kubernetes API: they keep answering, and a container that crashes is started again on its node. Changes to the seed file do not arrive meanwhile. **A node that restarts while the API is down does not start Binnacle** until the API is back, because k3s learns from the API what to run *(not tried)*. A node that restarted shortly before may run Binnacle and still not be able to take over the address, because MetalLB on it has not learned enough from the API. When we stopped the API a few seconds after a node was back, that happened in some runs and not in others *(by hand)*.
 
 ## If something is wrong
 

@@ -154,48 +154,39 @@ stop_probe() {
     is "$1" awk -F= -v limit="$limit" '$NF > limit { bad = 1 } END { exit bad || NR != 2 }' "$work/probe"
 }
 
-# The node that MetalLB announces the address from, found from this machine's neighbour
-# cache: whichever node's MAC answers ARP for it. Left in "last_holder".
-last_holder=
+# The node that MetalLB announces the address from: the one whose MAC answers ARP for it.
+# Left in "holder". The old entry goes first, because a node that no longer has the
+# address may still answer whoever remembers its MAC.
+holder=
 find_holder() {
-    ask holder.canary.invalid >/dev/null 2>&1 || true # reach it, so the entry is fresh
+    "${as_root[@]}" ip neigh flush to "$DNS_ADDRESS"
+    ask holder.canary.invalid >/dev/null || true
     local mac node
-    mac=$(ip neigh show "$DNS_ADDRESS" 2>/dev/null | awk '{print tolower($5); exit}')
-    last_holder=
+    mac=$(ip neigh show "$DNS_ADDRESS" | grep -oE '([0-9a-f]{2}:){5}[0-9a-f]{2}') || return 1
     for node in "${NODES[@]}"; do
+        holder=$node
         [ "$(docker inspect --format \
-            "{{(index .NetworkSettings.Networks \"$NETWORK\").MacAddress}}" "$node" |
-            tr '[:upper:]' '[:lower:]')" = "$mac" ] && { last_holder=$node; return; }
+            "{{(index .NetworkSettings.Networks \"$NETWORK\").MacAddress}}" "$node")" != "$mac" ] || return 0
     done
+    holder=
     return 1
 }
-# Stops the node that has the address and times how long until another one answers.
-# Mode "gate": the build fails if no node takes over within failover_limit. Mode
-# "report": the gap is only printed, because MetalLB does not fail over reliably without
-# the API (see the API-stopped section and docs/install.md).
-measure_failover() { # "suffix" gate|report
-    find_holder || { bad "cannot tell which node has the address $1"; return; }
-    echo "      the address is on $last_holder"
-    local window=30
-    [ "$2" = gate ] || window=60
+holder_is() { find_holder && [ "$holder" = "$1" ]; }
+holder_is_not() { find_holder && [ "$holder" != "$1" ]; }
+# Stops the node that has the address, and leaves its name in "stopped". A short silence
+# proves nothing if the wrong node was stopped, so there must be one, and a new holder.
+measure_failover() { # "with the API ..."
+    find_holder || { bad "one of the nodes has the address, $1"; return; }
+    stopped=$holder
+    echo "      the address is on $stopped"
     start_probe
-    docker stop --time 1 "$last_holder" >/dev/null
-    local took=no
-    within "$window" blocked ask "took-over${1//[^a-z]/}.canary.invalid" && took=yes
-    kill "$probe"
-    wait "$probe" || true
-    probe=
-    sed 's/^/      /' "$work/probe"
-    if [ "$2" = gate ]; then
-        [ "$took" = yes ] || bad "no node took over $1"
-        # shellcheck disable=SC2016 # For awk.
-        is "another node takes over the address $1" awk -F= -v limit="$failover_limit" \
-            '$NF > limit { bad = 1 } END { exit bad || NR != 2 }' "$work/probe"
-    elif [ "$took" = yes ]; then
-        echo "      $1 a node took over"
-    else
-        echo "      $1 no node took over within ${window}s; MetalLB needs the API for this (docs/install.md)"
-    fi
+    docker stop --time 1 "$stopped" >/dev/null
+    within 30 blocked ask "failover-$SECONDS.canary.invalid" || true
+    stop_probe "nobody had to wait longer than $failover_limit ms for another node, $1" "$failover_limit"
+    # shellcheck disable=SC2016 # For awk.
+    is "the address was silent in between, $1" awk -F'[= ]' \
+        '$5 == 0 { bad = 1 } END { exit bad || NR != 2 }' "$work/probe"
+    is "another node has the address, $1" holder_is_not "$stopped"
 }
 # Whether a node routes to its own Binnacle pod again. After an abrupt stop and a start,
 # flannel can take a minute or two to rebuild the route from the node to its pods, even
@@ -457,16 +448,19 @@ is "TCP answers after the upgrades" blocked ask +tcp after-tcp.canary.invalid
 
 echo "== another node takes over the address, with the API running"
 # The second node is the only spare the guide recommends, so this is what people rely on.
-measure_failover "(API up)" gate
-docker start "$last_holder" >/dev/null
-within 120 kubectl wait --for=condition=Ready "node/$last_holder" --timeout=5s ||
+measure_failover "with the API running"
+docker start "$stopped" >/dev/null
+within 120 kubectl wait --for=condition=Ready "node/$stopped" --timeout=5s ||
     bad "the node did not come back"
 kube rollout status "daemonset/$release" --timeout=120s >/dev/null || bad "the pod did not return"
 within 60 one_pod_on "${NODES[@]}" || bad "not one pod on each node after the node came back"
 # The rest of the test asks each pod from its node, so wait until the node that came
 # back can reach its own pod again, and until MetalLB settles on the address.
-within 180 node_serves_locally "$last_holder" || bad "the node's pod networking did not recover"
-within 30 blocked ask settled.canary.invalid || bad "the address did not settle"
+within 180 node_serves_locally "$stopped" || bad "the node's pod networking did not recover"
+# MetalLB picks the same one of two nodes each time, so the address goes back. That also
+# shows that MetalLB on this node has loaded the state of the cluster. Without this wait,
+# the API can stop before it has, and then this node cannot take over from the other.
+is "the address goes back to the node that returned" within 180 holder_is "$stopped"
 
 echo "== the Kubernetes API is stopped"
 start_probe
@@ -484,13 +478,8 @@ docker exec "$node" crictl stop --timeout 20 "$container" >/dev/null
 is "a container that ends is started again without the API" within 60 every_pod 0.0.0.0 restarted.canary.invalid
 
 echo "== another node takes over the address, with the API stopped"
-# The API is already stopped. This one only reports: MetalLB's speaker takes over an
-# address through a leader-election Lease it holds in the API, so with the API down the
-# survivor cannot take the Lease and does not take over. It can recover on a cluster
-# whose control plane has not been away (measured ~7 s by hand), but not reliably here,
-# so the build does not hang on it. docs/install.md states the limit. #81 notes it to
-# the security reviewer.
-measure_failover "(API stopped)" report
+# MetalLB's speakers notice a dead node by themselves, and know the rest from before.
+measure_failover "with the API stopped"
 
 echo "Kubernetes acceptance: $failed failed"
 [ "$failed" = 0 ]
