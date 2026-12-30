@@ -217,13 +217,12 @@ impl Memory {
     fn learn(&self, zone: &Name, response: &DnsResponse) {
         let is_referral = !response.authoritative
             && count(response) <= MAX_REFERRAL_RECORDS
-            && size(response) <= SMALL_REPLY_BYTES
             && (response.authorities.iter()).any(|record| is_ns_of(record, zone));
         if !is_referral {
             return;
         }
         let mut response = response.clone();
-        if limit_servers(zone, &mut response) > MAX_SERVERS {
+        if limit_servers(zone, &mut response) > MAX_SERVERS || size(&response) > SMALL_REPLY_BYTES {
             return;
         }
         let mut referrals = locked(&self.referrals);
@@ -445,6 +444,10 @@ fn limit_servers(zone: &Name, response: &mut DnsResponse) -> usize {
     }
     addresses.retain(|record| is_address(record) && servers.contains(&record.name.to_lowercase()));
     addresses.truncate(MAX_GLUE);
+    // What is left is measured and cached, so give back the rest.
+    addresses.shrink_to_fit();
+    message.answers.shrink_to_fit();
+    message.authorities.shrink_to_fit();
     message.additionals = addresses;
     servers.len()
 }
@@ -810,8 +813,7 @@ impl Usage {
         if count(&response) > MAX_REPLY_RECORDS {
             return Err(self.exceed("records per reply").await);
         }
-        let size = size(&response);
-        if size > MAX_REPLY_BYTES {
+        if size(&response) > MAX_REPLY_BYTES {
             return Err(self.exceed("bytes per reply").await);
         }
         let kind = question.query_type();
@@ -825,7 +827,9 @@ impl Usage {
             // For the lookup, this name server has no address.
             return Err(NetError::Message("a name server has too many addresses"));
         }
-        if size > room || (is_crowded && room < MAX_REPLY_BYTES) {
+        // Not before: servers add signatures to the addresses of name servers, which
+        // can take more room than all the rest, and those are gone now.
+        if size(&response) > room || (is_crowded && room < MAX_REPLY_BYTES) {
             memory.remember_large(question.name());
             *locked(&self.kept) = Some((question.clone(), response));
             self.outgrow();

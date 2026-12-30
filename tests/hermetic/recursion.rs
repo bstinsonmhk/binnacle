@@ -1201,3 +1201,98 @@ fn h81_the_name_servers_of_the_root() {
     assert!(lab.net.total() <= 40, "{log}");
     lab.check("a.root-servers.net.", A, Want::Insecure(&["127.66.0.1"]));
 }
+
+/// `arpa` as it is: every zone on the way to a reverse name has several servers,
+/// named in a signed zone of their own below `arpa`. Over TCP, the servers add the
+/// signatures of the addresses to a list of servers.
+#[test]
+fn h83_a_reverse_name_with_signed_addresses_of_servers() {
+    // Zone, zone of the names of its servers, how many, and the first address.
+    const ZONES: [(&str, &str, u8, u8); 3] = [
+        ("arpa.", "ns.arpa.", 12, 30),
+        ("in-addr.arpa.", "in-addr-servers.arpa.", 6, 50),
+        ("1.in-addr.arpa.", "apnic.test.", 4, 60),
+    ];
+    let list = |(zone, names, count, first): (&str, &str, u8, u8)| {
+        (0..count).fold((String::new(), String::new()), |(mut list, mut glue), n| {
+            writeln!(list, "{zone} NS s{n}.{names}").unwrap();
+            writeln!(
+                glue,
+                "s{n}.{names} A {}\ns{n}.{names} AAAA 2001:db8::{first}:{n}",
+                ip(first + n)
+            )
+            .unwrap();
+            (list, glue)
+        })
+    };
+    let Some(lab) = lab(|plan| {
+        for entry @ (zone, names, count, first) in ZONES {
+            let parent = zone.split_once('.').unwrap().1;
+            let parent = if parent.is_empty() { "." } else { parent };
+            let (servers, glue) = list(entry);
+            let soa = "@ SOA ns admin 1 3600 600 86400 300\n";
+            let all: Vec<_> = (first..first + count).map(ip).collect();
+            plan.records(parent).add(&servers);
+            if names.ends_with(parent) {
+                plan.records(parent).add(&glue);
+            }
+            plan.file(zone, all[0], Denial::Nsec, &format!("{soa}{servers}"));
+            plan.also_at(zone, &all[1..]);
+            let above = if names == "apnic.test." {
+                "test."
+            } else {
+                "arpa."
+            };
+            let own = servers.replace(&format!("{zone} NS"), &format!("{names} NS"));
+            plan.records(above).add(&format!("{own}{glue}"));
+            plan.file(names, all[0], Denial::Nsec, &format!("{soa}{own}{glue}"));
+            plan.also_at(names, &all[1..]);
+            if zone == "arpa." {
+                plan.also_at(zone, &[ROOT]);
+                plan.also_at(names, &[ROOT]);
+            }
+        }
+        plan.zone(
+            "1.1.1.in-addr.arpa.",
+            &[ip(22)],
+            Denial::Nsec,
+            "1 PTR one.one.one.one.\n2 PTR two.one.one.one.",
+        );
+    }) else {
+        return;
+    };
+    for (zone, names, count, first) in ZONES {
+        let own = lab.net.zone(names);
+        let signed: Vec<_> = (own.sets.iter())
+            .filter(|((owner, kind), _)| kind.is_ip_addr() && owner.to_ascii().starts_with('s'))
+            .flat_map(|(_, set)| set.all(true))
+            .collect();
+        let root = (zone == "arpa.").then_some(ROOT);
+        for server in (first..first + count).map(ip).chain(root) {
+            let signed = signed.clone();
+            let add = move |seen: &Seen, reply: &mut Message| {
+                if seen.kind == RecordType::NS && seen.name == zone {
+                    reply.additionals.extend(signed.clone());
+                }
+            };
+            lab.net.behave(server, net::altered(add));
+        }
+    }
+    let question = "1.1.1.1.in-addr.arpa.";
+    let got = lab.check(
+        question,
+        RecordType::PTR,
+        Want::Secure(&["one.one.one.one."]),
+    );
+    assert!(got.took < PATIENCE, "{:?}", got.took);
+    // The way down is known now, so the next name costs next to nothing.
+    let first = lab.net.total();
+    let question = "2.1.1.1.in-addr.arpa.";
+    lab.check(
+        question,
+        RecordType::PTR,
+        Want::Secure(&["two.one.one.one."]),
+    );
+    let second = lab.net.total() - first;
+    assert!(second <= 2, "{second} queries\n{}", lab.net.log());
+}
