@@ -37,5 +37,5 @@ Choices that shape the project. The first list describes the code today. **Every
 - **DNS over HTTPS in a cluster:** Traefik will handle TLS and speak plain HTTP/2 to the pod. The binary will also be able to serve TLS itself.
 - **DNS over TLS and DNS over QUIC:** not in the first version.
 - **Log export:** Graylog will be the tested target.
-- **Performance target:** enforced on the standard GitHub Actions runner.
+- **Performance target (decision 64):** measured on the standard GitHub Actions runner (ubuntu-24.04, 4 vCPU). At least 60,000 cached queries a second with no more than 0.1% lost, and p99 latency under 0.25 ms at 10,000 queries a second. The regression gate compares against a baseline for the same CPU model. It becomes a required check ("Performance result") once the gate is calibrated, and not before 2027-01-04; until then a miss is advisory.
 - **Helm chart:** it will be called `binnacle-dns`.
