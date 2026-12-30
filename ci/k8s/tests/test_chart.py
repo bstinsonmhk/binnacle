@@ -91,6 +91,26 @@ class Chart(unittest.TestCase):
             {"metallb.io/loadBalancerIPs": "192.168.1.53"},
         )
 
+    def test_two_address_families_reach_the_service_and_the_listener(self):
+        # No cluster test runs dual-stack; this checks the values reach the right places.
+        # docs/install.md marks the live answer over both families as (not tried).
+        objects = render(
+            "service.address=10.0.0.1",
+            "service.ipFamilyPolicy=RequireDualStack",
+            "listenAddress=[::]",
+            "service.ipFamilies={IPv4,IPv6}",
+        )
+        service = objects["Service", "binnacle-dns"]["spec"]
+        self.assertEqual(service["ipFamilyPolicy"], "RequireDualStack")
+        self.assertEqual(service["ipFamilies"], ["IPv4", "IPv6"])
+        env = {
+            var["name"]: var.get("value")
+            for var in pod_of(objects)["containers"][0]["env"]
+        }
+        # "[::]" binds both families inside the pod.
+        self.assertEqual(env["BINNACLE_DNS_LISTEN"], "[::]:1053")
+        self.assertEqual(env["BINNACLE_HTTP_LISTEN"], "[::]:8080")
+
     def test_the_seed_is_mounted_as_a_whole(self):
         [mount] = [m for m in self.container["volumeMounts"] if m["name"] == "seed"]
         self.assertEqual(

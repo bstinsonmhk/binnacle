@@ -17,7 +17,7 @@ cat /etc/resolv.conf        # on each node; with systemd-resolved: resolvectl st
 
 Nodes that get their DNS server by DHCP will get Binnacle as soon as your router hands it out. So do this first.
 
-**2. Turn off ServiceLB,** the load balancer that comes with k3s, and use [MetalLB](https://metallb.io) in its place. On every k3s *server*, add this to `/etc/rancher/k3s/config.yaml` and restart k3s (`sudo systemctl restart k3s`) *(not tried: the test starts a new cluster with `--disable=servicelb`)*:
+**2. Turn off ServiceLB,** the load balancer that comes with k3s, and use [MetalLB](https://metallb.io) in its place. On every k3s *server*, add this to `/etc/rancher/k3s/config.yaml` and restart k3s (`sudo systemctl restart k3s`):
 
 ```yaml
 disable:
@@ -25,6 +25,7 @@ disable:
 ```
 
 - **Traefik loses its address** until MetalLB gives it a new one, which will be a different one: up to now it was reached at the addresses of the nodes. Plan a second address for it, and change what points to it.
+- **This switch is the one that changes a cluster already serving traffic,** so it is tested on its own. `ci/k8s/handover.sh` starts a stock k3s with ServiceLB and Traefik, confirms Traefik is on a node's address, makes the change above with a server restart, installs MetalLB, and confirms Traefik moves to a MetalLB address and still answers. It is a single-server cluster in Docker, so the restart of the one server stands for the whole control plane; a restart of each server in turn, and the few seconds the API is away on a real multi-server cluster, are *(not tried)*.
 - **If ServiceLB stays on,** both try to serve the same address. ServiceLB puts Binnacle on port 53 of every node, needs a node port that this chart does not ask for, and replaces the address in the Service with those of the nodes.
 
 **3. Install MetalLB** and give it some addresses. They must be in your home network, unused, and outside the range that your router hands out by DHCP:
@@ -70,7 +71,9 @@ dig @192.168.1.53 +tcp example.com
 
 The test asks over UDP and TCP for names on its own list. That Binnacle finds real names is tested [without Kubernetes](testing.md).
 
-A pod runs on every node. With MetalLB's layer 2 mode, one node gets all queries and the others stand by. If that node fails, another takes over the address. When we switched one off, that took 6 to 7 seconds, also with the Kubernetes API stopped *(by hand)*.
+A pod runs on every node. With MetalLB's layer 2 mode, one node gets all queries and the others stand by. If that node fails, another takes over the address. The test kills the node that holds the address and measures the silence with `probe.py`: **with the Kubernetes API running** it was about 7 seconds in CI, and the build fails above 15 seconds.
+
+**With the Kubernetes API stopped, the address does not reliably move.** MetalLB takes over an address through a leader-election *Lease* that its speaker holds in the API, so a surviving speaker that cannot reach the API cannot take the Lease, and the address stays down until the API is back. The test reports this case but does not fail the build on it. So the spare node covers a node failure only while the control plane is up. The way to keep that gap small is to keep the API up: run three k3s servers so the control plane survives one going down, and do not put the only server on a node that fails together with the DNS pods. A second DNS server on your devices is not the answer — [Use it at home](#use-it-at-home) explains why devices must have Binnacle alone.
 
 ## Settings
 
@@ -93,7 +96,7 @@ extraArgs:
 | `service.address` | none | The address for all your devices. Set it: without it, MetalLB picks one. |
 | `queryLog.enabled` | `false` | Records who looks up what. Read [Logs and privacy](../README.md#logs-and-privacy) first. |
 | `queryLog.days`, `queryLog.maxMiB` | 30, 1024 | How much to keep, on each node |
-| `state.type` | `hostPath` | `emptyDir` writes nothing outside the pod, and loses the log with it *(not tried)* |
+| `state.type` | `hostPath` | `emptyDir` writes nothing outside the pod, and loses the log with it. The test runs it under a `restricted` namespace. |
 | `state.hostPath` | `/var/lib/binnacle-dns/...` | Directory on each node for the log and copies of blocklists |
 | `seed.content`, `seed.existingConfigMap` | empty seed | The [seed file](#the-seed-file) |
 | `extraArgs` | none | Any other flag from the [reference](reference.md#flags) |
@@ -105,8 +108,9 @@ extraArgs:
 
 **The directory on the node** is created where it is missing, and belongs to user 65532 and nobody else. A short step that runs as root does that before Binnacle starts. If the directory cannot be used, DNS works all the same, but there is no query log and `binnacle_query_log_up` is 0. Two things to know:
 
-- A cluster that enforces the Pod Security Standards has to allow `privileged` in this namespace, because `baseline` forbids directories of the node. With `state.type: emptyDir`, `restricted` is enough *(not tried)*. k3s enforces nothing by default.
+- A cluster that enforces the Pod Security Standards has to allow `privileged` in this namespace, because `baseline` forbids directories of the node. With `state.type: emptyDir`, `restricted` is enough: the test installs it in a namespace that enforces `restricted` and the pods start and answer. k3s enforces nothing by default.
 - With SELinux, containers may not write there until you label it *(not tried)*: `sudo semanage fcontext -a -t container_file_t '/var/lib/binnacle-dns(/.*)?'`, then `sudo restorecon -R /var/lib/binnacle-dns`.
+- **To serve both IPv4 and IPv6,** set `service.ipFamilyPolicy: RequireDualStack`, `service.ipFamilies: [IPv4, IPv6]`, `listenAddress: "[::]"`, and give `service.address` a MetalLB address of each family. A render test checks these reach the Service and the listener. The live answer over both families is *(not tried)*: the CI cluster is single-stack, because dual-stack needs k3s started with IPv4 and IPv6 cluster and service CIDRs and a second MetalLB pool, which the hosted runners do not give reliable IPv6 for.
 
 To read the log *(the test reads it with a script, not with the `sqlite3` tool)*, see [Logs and privacy](../README.md#logs-and-privacy). On a node, it is in `/var/lib/binnacle-dns/binnacle/binnacle-dns/query-log.sqlite3`. Each node has the queries that it answered.
 

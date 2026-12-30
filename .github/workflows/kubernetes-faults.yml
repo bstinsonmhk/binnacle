@@ -27,7 +27,8 @@ jobs:
       fail-fast: false
       matrix:
         # The names in ci/k8s/fault.sh.
-        fault: [no-nodes, cluster-policy, sub-path, no-surge, pod-name, killed, no-policy, api-token]
+        fault: [no-nodes, cluster-policy, sub-path, no-surge, pod-name, killed, no-policy, api-token,
+                metrics-open, edir-init]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

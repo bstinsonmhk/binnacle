@@ -73,6 +73,17 @@ case "$fault" in
         change daemonset.yaml 'automountServiceAccountToken: false' 'automountServiceAccountToken: true'
         wanted="has a token for the Kubernetes API"
         ;;
+    metrics-open)
+        # No "from": the metrics port is then open to every pod, allowed or not.
+        change networkpolicy.yaml $'      from:\n        {{- toYaml . | nindent 8 }}\n' ''
+        wanted="a pod that metricsFrom does not allow cannot"
+        ;;
+    edir-init)
+        # The init container runs as root, which 'restricted' forbids, even for emptyDir.
+        change daemonset.yaml $'{{- if eq .Values.state.type "hostPath" }}\n      initContainers:' \
+            $'{{- if true }}\n      initContainers:'
+        wanted="the pods start under 'restricted' with emptyDir"
+        ;;
     *) echo "unknown fault: $fault" >&2 && exit 2 ;;
 esac
 
