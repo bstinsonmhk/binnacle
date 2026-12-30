@@ -1,0 +1,37 @@
+# Whether the switch from k3s's ServiceLB to MetalLB works on a cluster that already
+# serves traffic, as docs/install.md tells it. Not part of "CI result", so it cannot
+# block a merge: it starts a stock k3s with ServiceLB and Traefik and leans on the nodes
+# fetching Traefik and klipper from the internet.
+name: Kubernetes handover
+
+on:
+  push:
+    branches: ["claude/**", "agent/**"]
+    paths: [ci/k8s/**, docs/install.md, .github/workflows/kubernetes-handover.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  handover:
+    name: ServiceLB to MetalLB
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the tools
+        run: |
+          ci/install-tool.sh helm
+          ci/install-tool.sh kubectl
+          command -v dig || { sudo apt-get update -qq; sudo apt-get install -y -qq bind9-dnsutils; }
+      # k3s cannot load these from inside a container.
+      - name: Load kernel modules
+        run: sudo modprobe --all br_netfilter overlay vxlan ip_set xt_set
+      - name: Switch a running cluster from ServiceLB to MetalLB
+        run: ci/k8s/handover.sh "$RUNNER_TEMP/handover"

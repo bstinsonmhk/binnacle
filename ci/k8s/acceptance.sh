@@ -24,6 +24,10 @@ release=binnacle-dns
 reload_limit=120
 # Longest silence during an upgrade. Clients ask again after a few seconds.
 gap_limit=2000
+# Longest silence when the node that holds the address fails and another takes over.
+# MetalLB's layer-2 failover is a memberlist timeout plus a gratuitous ARP; by hand it
+# was 6 to 7 seconds. The build fails above this. docs/install.md quotes what CI saw.
+failover_limit=15000
 failed=0
 work=$(mktemp -d)
 as_root=(sudo)
@@ -138,14 +142,65 @@ start_probe() {
     /usr/bin/python3 "$here/probe.py" "$DNS_ADDRESS" probe.canary.invalid 0.0.0.0 >"$work/probe" &
     probe=$!
 }
-# stop_probe "what": no silence longer than the limit since start_probe.
+# stop_probe "what" [LIMIT_MS]: no silence longer than the limit (default gap_limit)
+# since start_probe.
 stop_probe() {
+    local limit=${2:-$gap_limit}
     kill "$probe"
     wait "$probe" || true
     probe=
     sed 's/^/      /' "$work/probe"
     # shellcheck disable=SC2016 # For awk.
-    is "$1" awk -F= -v limit="$gap_limit" '$NF > limit { bad = 1 } END { exit bad || NR != 2 }' "$work/probe"
+    is "$1" awk -F= -v limit="$limit" '$NF > limit { bad = 1 } END { exit bad || NR != 2 }' "$work/probe"
+}
+
+# The node that MetalLB announces the address from: the one whose MAC answers ARP for it.
+# Left in "holder". The old entry goes first, because a node that no longer has the
+# address may still answer whoever remembers its MAC.
+holder=
+find_holder() {
+    "${as_root[@]}" ip neigh flush to "$DNS_ADDRESS"
+    ask holder.canary.invalid >/dev/null || true
+    local mac node
+    mac=$(ip neigh show "$DNS_ADDRESS" | grep -oE '([0-9a-f]{2}:){5}[0-9a-f]{2}') || return 1
+    for node in "${NODES[@]}"; do
+        holder=$node
+        [ "$(docker inspect --format \
+            "{{(index .NetworkSettings.Networks \"$NETWORK\").MacAddress}}" "$node")" != "$mac" ] || return 0
+    done
+    holder=
+    return 1
+}
+holder_is() { find_holder && [ "$holder" = "$1" ]; }
+holder_is_not() { find_holder && [ "$holder" != "$1" ]; }
+# Stops the node that has the address, and leaves its name in "stopped". A short silence
+# proves nothing if the wrong node was stopped, so there must be one, and a new holder.
+measure_failover() { # "with the API ..."
+    find_holder || { bad "one of the nodes has the address, $1"; return; }
+    stopped=$holder
+    echo "      the address is on $stopped"
+    start_probe
+    docker stop --time 1 "$stopped" >/dev/null
+    within 30 blocked ask "failover-$SECONDS.canary.invalid" || true
+    stop_probe "nobody had to wait longer than $failover_limit ms for another node, $1" "$failover_limit"
+    # shellcheck disable=SC2016 # For awk.
+    is "the address was silent in between, $1" awk -F'[= ]' \
+        '$5 == 0 { bad = 1 } END { exit bad || NR != 2 }' "$work/probe"
+    is "another node has the address, $1" holder_is_not "$stopped"
+}
+# Whether a node routes to its own Binnacle pod again. After an abrupt stop and a start,
+# flannel can take a minute or two to rebuild the route from the node to its pods, even
+# once the node is Ready. Waited for, so a later section does not ask a pod too early.
+node_serves_locally() { # NODE
+    find_pods
+    local pod n ip
+    for pod in "${pods[@]}"; do
+        read -r n _ ip _ <<<"$pod"
+        [ "$n" = "$1" ] || continue
+        [ "$(on_node "$1" dig "@$ip" -p 1053 +short +time=1 +tries=1 heal.canary.invalid \
+            2>/dev/null)" = 0.0.0.0 ] && return 0
+    done
+    return 1
 }
 
 # Everything under it is blocked, so that each check can use a name of its own.
@@ -212,6 +267,67 @@ for name in client-udp client-tcp; do
     client=$(logged_anywhere "$name.canary.invalid" | cut -d' ' -f1)
     is "with the real address of this client, $GATEWAY (found: $client)" [ "$client" = "$GATEWAY" ]
 done
+
+echo "== emptyDir state in a namespace that enforces 'restricted'"
+# A second release, so the main one is untouched. It gets no address: the pool holds
+# only the one the main release has, so its Service stays pending. The pods still run
+# and answer, which is the point. 'restricted' admits them because emptyDir needs no
+# directory of the node, and so no init container that runs as root.
+restricted_ns=binnacle-restricted
+restricted_release=binnacle-edir
+kubectl create namespace "$restricted_ns" >/dev/null
+kubectl label namespace "$restricted_ns" \
+    pod-security.kubernetes.io/enforce=restricted \
+    pod-security.kubernetes.io/enforce-version=latest >/dev/null
+restricted_install() {
+    helm install "$restricted_release" "$chart" --namespace "$restricted_ns" \
+        --set image.repository="${image%:*}" --set image.tag="${image##*:}" \
+        --set image.pullPolicy=IfNotPresent --set state.type=emptyDir \
+        --set-json 'extraArgs=["--allow-http-blocklists","--allow-blocklist-net='"$GATEWAY"'/32","--blocklist=domains=http://'"$GATEWAY":8953'/list.txt"]' \
+        --wait --timeout 2m >"$work/edir.log" 2>&1 || { cat "$work/edir.log" >&2; return 1; }
+}
+is "the pods start under 'restricted' with emptyDir" restricted_install
+mapfile -t edir_pods < <(kubectl --namespace "$restricted_ns" get pods \
+    --selector app.kubernetes.io/name=binnacle-dns --output \
+    'jsonpath={range .items[?(@.status.phase=="Running")]}{.spec.nodeName} {.status.podIP}{"\n"}{end}')
+is "one emptyDir pod runs on each node" [ "${#edir_pods[@]}" = "${#NODES[@]}" ]
+for line in "${edir_pods[@]}"; do
+    read -r enode eip <<<"$line"
+    is "the emptyDir pod on $enode answers" [ \
+        "$(on_node "$enode" dig "@$eip" -p 1053 +short +time=2 +tries=1 edir.canary.invalid)" = 0.0.0.0 ]
+done
+helm uninstall "$restricted_release" --namespace "$restricted_ns" --wait >/dev/null 2>&1 || true
+kubectl delete namespace "$restricted_ns" --wait=false >/dev/null 2>&1 || true
+
+echo "== metrics behind a NetworkPolicy (networkPolicy.metricsFrom)"
+# Allow one label, then ask the metrics port from a pod that has it and one that does
+# not. The policy is Ingress on the Binnacle pods, so a source pod needs no rights.
+deploy upgrade --wait --timeout 3m \
+    --set 'networkPolicy.metricsFrom[0].podSelector.matchLabels.role=metrics-reader' ||
+    bad "cannot set metricsFrom"
+find_pods
+read -r _ _ metrics_target _ <<<"${pods[0]}"
+k3s_image=$(cat "$directory/k3s-image")
+metrics_pod() { # NAME LABELS: a throwaway pod with busybox wget
+    kube run "$1" --image="$k3s_image" --image-pull-policy=IfNotPresent --restart=Never \
+        --labels="$2" --command -- sleep 600 >/dev/null
+    kube wait --for=condition=Ready "pod/$1" --timeout=90s >/dev/null
+}
+reaches_metrics() { kube exec "$1" -- wget --timeout=4 --quiet --output-document=/dev/null \
+    "http://$metrics_target:8080/metrics"; }
+# wget itself has to say that it got no connection: kubectl can fail as well.
+cannot_reach_metrics() {
+    local said
+    said=$(kube exec "$1" -- sh -c "wget --timeout=4 --output-document=/dev/null \
+        http://$metrics_target:8080/metrics 2>&1; echo exit=\$?") || return 1
+    echo "$said" | sed 's/^/      /'
+    [[ $said == *exit=1 && $said =~ refused|timed\ out ]]
+}
+metrics_pod metrics-reader role=metrics-reader || bad "the allowed pod did not start"
+metrics_pod metrics-stranger role=none || bad "the stranger pod did not start"
+is "a pod that metricsFrom allows reads the metrics" within 20 reaches_metrics metrics-reader
+is "a pod that metricsFrom does not allow cannot" cannot_reach_metrics metrics-stranger
+kube delete pod metrics-reader metrics-stranger --wait=false >/dev/null 2>&1 || true
 
 echo "== a pod is replaced"
 victim=${pods[0]}
@@ -330,6 +446,22 @@ within 60 one_pod_on "${NODES[@]}" || bad "there is not one pod on each node aft
 is "UDP answers after the upgrades" blocked ask after-udp.canary.invalid
 is "TCP answers after the upgrades" blocked ask +tcp after-tcp.canary.invalid
 
+echo "== another node takes over the address, with the API running"
+# The second node is the only spare the guide recommends, so this is what people rely on.
+measure_failover "with the API running"
+docker start "$stopped" >/dev/null
+within 120 kubectl wait --for=condition=Ready "node/$stopped" --timeout=5s ||
+    bad "the node did not come back"
+kube rollout status "daemonset/$release" --timeout=120s >/dev/null || bad "the pod did not return"
+within 60 one_pod_on "${NODES[@]}" || bad "not one pod on each node after the node came back"
+# The rest of the test asks each pod from its node, so wait until the node that came
+# back can reach its own pod again, and until MetalLB settles on the address.
+within 180 node_serves_locally "$stopped" || bad "the node's pod networking did not recover"
+# MetalLB picks the same one of two nodes each time, so the address goes back. That also
+# shows that MetalLB on this node has loaded the state of the cluster. Without this wait,
+# the API can stop before it has, and then this node cannot take over from the other.
+is "the address goes back to the node that returned" within 180 holder_is "$stopped"
+
 echo "== the Kubernetes API is stopped"
 start_probe
 docker stop --time 10 "$SERVER" >/dev/null
@@ -344,6 +476,10 @@ read -r node _ _ _ <<<"${pods[0]}"
 container=$(docker exec "$node" crictl ps --quiet --name '^binnacle-dns$')
 docker exec "$node" crictl stop --timeout 20 "$container" >/dev/null
 is "a container that ends is started again without the API" within 60 every_pod 0.0.0.0 restarted.canary.invalid
+
+echo "== another node takes over the address, with the API stopped"
+# MetalLB's speakers notice a dead node by themselves, and know the rest from before.
+measure_failover "with the API stopped"
 
 echo "Kubernetes acceptance: $failed failed"
 [ "$failed" = 0 ]
