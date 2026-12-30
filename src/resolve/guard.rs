@@ -84,9 +84,14 @@ pub(super) const MAX_REPLY_BYTES: usize = 256 * 1024;
 ///
 /// Hickory's caches count entries, whatever their size, and there is no way to take
 /// something out. So there are two recursors: one with room for many small replies,
-/// and one with room for a few large ones. The referral to `com`, with the addresses
-/// of 13 servers, takes about 10,000 bytes.
-pub(super) const SMALL_REPLY_BYTES: usize = 16 * 1024;
+/// and one with room for a few large ones.
+///
+/// The referrals that every lookup goes through have to fit in here, as the other
+/// recursor asks for them again each time. The one to `root-servers.net`, with two
+/// addresses for each of 13 servers and the proof that it is not signed, takes about
+/// 16,700 bytes. With less room than that, the root's own name servers cost more
+/// queries than a lookup may send.
+pub(super) const SMALL_REPLY_BYTES: usize = 20 * 1024;
 
 /// How long one server may take to accept a connection, and again to answer.
 pub(super) const SERVER_TIMEOUT: Duration = Duration::from_millis(1500);

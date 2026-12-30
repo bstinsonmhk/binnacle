@@ -1120,3 +1120,84 @@ fn h40_keys_are_fetched_on_the_way_down() {
     questions.dedup();
     assert_eq!(questions.len(), all, "asked twice\n{}", lab.net.log());
 }
+
+const ROOT_SERVERS: [&str; 13] = [
+    "a.root-servers.net.",
+    "b.root-servers.net.",
+    "c.root-servers.net.",
+    "d.root-servers.net.",
+    "e.root-servers.net.",
+    "f.root-servers.net.",
+    "g.root-servers.net.",
+    "h.root-servers.net.",
+    "i.root-servers.net.",
+    "j.root-servers.net.",
+    "k.root-servers.net.",
+    "l.root-servers.net.",
+    "m.root-servers.net.",
+];
+
+/// The root as it is: 13 servers with two addresses each, named in a zone that the
+/// same servers have and that is not signed. `net` proves that with two signed
+/// records, so that its referral is the largest that an ordinary lookup meets.
+///
+/// The addresses come with the list of servers, and each has to be proved unsigned.
+/// That is affordable only if what the names have in common is asked for once.
+#[test]
+fn h81_the_name_servers_of_the_root() {
+    let mut servers = vec![ROOT];
+    servers.extend((30..42).map(ip));
+    let list = |zone: &str| {
+        ROOT_SERVERS.iter().fold(String::new(), |mut text, server| {
+            writeln!(text, "{zone} NS {server}").unwrap();
+            text
+        })
+    };
+    let mut glue = String::new();
+    for (server, address) in ROOT_SERVERS.iter().zip(&servers) {
+        let six = address.to_ipv6_mapped().segments()[7];
+        writeln!(
+            glue,
+            "{server} A {address}\n{server} AAAA 2001:db8::{six:x}"
+        )
+        .unwrap();
+    }
+    let below = list("root-servers.net.") + &glue;
+
+    let Some(lab) = lab(|plan| {
+        let opt_out = Denial::Nsec3 {
+            iterations: 0,
+            opt_out: true,
+        };
+        plan.zone("net.", &[ip(20)], opt_out, "");
+        plan.zone("other.net.", &[ip(21)], Denial::Nsec, "");
+        plan.records("net.").add(&below);
+        plan.undelegated("root-servers.net.", &servers, &below);
+        plan.also_at(".", &servers[1..]);
+        let root = plan.records(".");
+        root.set(".", RecordType::NS).records.clear();
+        root.add(&list("."));
+    }) else {
+        return;
+    };
+    // They add the addresses to the answer, as the real ones do.
+    let addresses = Zone::parse("root-servers.net.", &glue);
+    let addresses: Vec<_> = (addresses.sets.values())
+        .flat_map(|set| set.records.clone())
+        .collect();
+    for server in servers {
+        let addresses = addresses.clone();
+        let add = move |seen: &Seen, reply: &mut Message| {
+            if seen.kind == RecordType::NS && !reply.answers.is_empty() {
+                reply.additionals.extend(addresses.clone());
+            }
+        };
+        lab.net.behave(server, net::altered(add));
+    }
+
+    let got = lab.check(".", RecordType::NS, Want::Secure(&ROOT_SERVERS));
+    assert!(got.took < PATIENCE, "{:?}", got.took);
+    let log = lab.net.log().to_string();
+    assert!(lab.net.total() <= 40, "{log}");
+    lab.check("a.root-servers.net.", A, Want::Insecure(&["127.66.0.1"]));
+}

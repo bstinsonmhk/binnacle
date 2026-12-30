@@ -306,7 +306,7 @@ fn x7_shapes_of_replies() {
     type Shape = fn(&Name, &mut Message, usize);
     let mixed: Shape = |name, reply, count| {
         let is_small = name.to_ascii().to_lowercase().contains('0');
-        reply.answers = vec![strings(name, if is_small { 280 } else { count })];
+        reply.answers = vec![strings(name, if is_small { 350 } else { count })];
     };
     let strings: Shape = |name, reply, count| reply.answers = vec![strings(name, count)];
     let nothing: Shape = |_, _, _| {};
@@ -348,7 +348,7 @@ fn x7_shapes_of_replies() {
             "strings",
             Denial::Unsigned,
             "* TXT x",
-            &[280, 4_500],
+            &[350, 4_500],
             None,
             strings,
         ),
@@ -357,7 +357,7 @@ fn x7_shapes_of_replies() {
             "aliases",
             Denial::Unsigned,
             "* TXT x",
-            &[25, 400],
+            &[31, 400],
             None,
             aliases,
         ),
@@ -373,7 +373,7 @@ fn x7_shapes_of_replies() {
             "types",
             Denial::Unsigned,
             "* TXT x",
-            &[900, 15_000],
+            &[1_125, 15_000],
             None,
             types,
         ),
@@ -381,7 +381,7 @@ fn x7_shapes_of_replies() {
             "signatures",
             Denial::Nsec,
             "* TXT x",
-            &[30, 400],
+            &[37, 400],
             None,
             signatures,
         ),
