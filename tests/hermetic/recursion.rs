@@ -1120,3 +1120,38 @@ fn h40_keys_are_fetched_on_the_way_down() {
     questions.dedup();
     assert_eq!(questions.len(), all, "asked twice\n{}", lab.net.log());
 }
+
+/// A real-shaped signed IPv4 reverse delegation, cold, through `in-addr.arpa`.
+/// `in-addr.arpa` is served by a full set of thirteen name servers, the most the
+/// recursor keeps per zone. This guards the memory hardening: an honest reverse
+/// chain whose zone sits exactly at the server limit must still resolve securely
+/// and stay inside the per-query budget. (Equivalent to the live `-x 1.1.1.1`
+/// smoke check, which needs real upstream; here it runs offline.)
+#[test]
+fn h43_a_signed_reverse_delegation_at_the_server_limit() {
+    let thirteen: Vec<_> = (20..33).map(ip).collect();
+    assert_eq!(thirteen.len(), 13, "the per-zone server limit");
+    let Some(lab) = lab(|plan| {
+        plan.zone("arpa.", &[ip(18)], Denial::Nsec, "");
+        plan.zone("in-addr.arpa.", &thirteen, Denial::Nsec, "");
+        plan.zone("1.in-addr.arpa.", &[ip(34)], Denial::Nsec, "");
+        plan.zone(
+            "1.1.1.in-addr.arpa.",
+            &[ip(35)],
+            Denial::Nsec,
+            "1 PTR one.one.one.one.",
+        );
+    }) else {
+        return;
+    };
+    let got = lab.ask("1.1.1.1.in-addr.arpa.", RecordType::PTR);
+    got.judge(Want::Secure(&["one.one.one.one."])).unwrap();
+    assert!(got.took < PATIENCE, "{:?}", got.took);
+    assert!(lab.net.total() <= QUERY_BUDGET, "{}", lab.net.log());
+    // The limit holds the other way: the referral really did carry all thirteen.
+    lab.check(
+        "1.1.1.1.in-addr.arpa.",
+        RecordType::PTR,
+        Want::Secure(&["one.one.one.one."]),
+    );
+}
