@@ -3,20 +3,69 @@
   "max_failed_share": 0.001,
   "min_sound_windows": 3,
   "limits": [
-    { "scenario": "cached", "measure": "p99_us", "max": null, "noise": null },
-    { "scenario": "cached", "measure": "capacity_qps", "min": null, "noise": null },
-    { "scenario": "cached", "measure": "cpu_vs_yardstick", "max": null, "noise": null },
-    { "scenario": "cached", "measure": "rss_mib", "max": null, "noise": null },
-    { "scenario": "blocked", "measure": "p99_us", "max": null, "noise": null },
-    { "scenario": "blocked", "measure": "capacity_qps", "min": null, "noise": null },
-    { "scenario": "blocked", "measure": "cpu_vs_yardstick", "max": null, "noise": null },
-    { "scenario": "query-log", "measure": "p99_us", "max": null, "noise": null },
-    { "scenario": "query-log", "measure": "cpu_vs_yardstick", "max": null, "noise": null },
-    { "scenario": "miss", "measure": "p99_us", "max": null, "noise": null },
-    { "scenario": "miss", "measure": "cpu_vs_yardstick", "max": null, "noise": null },
-    { "scenario": "miss-signed", "measure": "p99_us", "max": null, "noise": null },
-    { "scenario": "miss-signed", "measure": "cpu_vs_yardstick", "max": null, "noise": null },
-    { "scenario": "dead-upstream", "measure": "p99_us", "max": null, "noise": null },
-    { "scenario": "list-swap", "measure": "peak_rss_mib", "max": null, "noise": null }
+    {
+      "scenario": "cached",
+      "measure": "cpu_vs_yardstick",
+      "max": {
+        "AMD EPYC 7763 64-Core Processor": 2.14,
+        "AMD EPYC 9V45 96-Core Processor": 1.73,
+        "AMD EPYC 9V74 80-Core Processor": 1.92,
+        "Intel(R) Xeon(R) 6975P-C": 1.88,
+        "INTEL(R) XEON(R) PLATINUM 8573C": 1.93
+      },
+      "noise": {
+        "AMD EPYC 7763 64-Core Processor": "1.0%",
+        "AMD EPYC 9V45 96-Core Processor": "1.4%",
+        "AMD EPYC 9V74 80-Core Processor": "1.8%",
+        "Intel(R) Xeon(R) 6975P-C": "3.7%",
+        "INTEL(R) XEON(R) PLATINUM 8573C": "1.2%"
+      }
+    },
+    {
+      "scenario": "blocked",
+      "measure": "cpu_vs_yardstick",
+      "max": {
+        "AMD EPYC 7763 64-Core Processor": 2.06,
+        "AMD EPYC 9V45 96-Core Processor": 1.64,
+        "AMD EPYC 9V74 80-Core Processor": 1.8,
+        "Intel(R) Xeon(R) 6975P-C": 1.84,
+        "INTEL(R) XEON(R) PLATINUM 8573C": 1.93
+      },
+      "noise": {
+        "AMD EPYC 7763 64-Core Processor": "1.5%",
+        "AMD EPYC 9V45 96-Core Processor": "1.6%",
+        "AMD EPYC 9V74 80-Core Processor": "1.2%",
+        "Intel(R) Xeon(R) 6975P-C": "3.7%",
+        "INTEL(R) XEON(R) PLATINUM 8573C": "1.9%"
+      }
+    },
+    {
+      "scenario": "query-log",
+      "measure": "cpu_vs_yardstick",
+      "max": {
+        "AMD EPYC 7763 64-Core Processor": 3.34,
+        "AMD EPYC 9V45 96-Core Processor": 2.84,
+        "AMD EPYC 9V74 80-Core Processor": 3.15,
+        "Intel(R) Xeon(R) 6975P-C": 2.67,
+        "INTEL(R) XEON(R) PLATINUM 8573C": 3.24
+      },
+      "noise": {
+        "AMD EPYC 7763 64-Core Processor": "1.9%",
+        "AMD EPYC 9V45 96-Core Processor": "3.5%",
+        "AMD EPYC 9V74 80-Core Processor": "1.6%",
+        "Intel(R) Xeon(R) 6975P-C": "3.9%",
+        "INTEL(R) XEON(R) PLATINUM 8573C": "4.3%"
+      }
+    },
+    { "scenario": "list-swap", "measure": "peak_rss_mib", "max": 150, "noise": "4.7%" },
+    { "scenario": "miss", "measure": "upstream_queries_per_miss", "max": 2.2, "noise": "0.0%" },
+    { "scenario": "miss", "measure": "p50_us", "max": 24000, "noise": "0.5%" },
+    { "scenario": "miss-signed", "measure": "upstream_queries_per_miss", "max": 2.2, "noise": "0.0%" },
+    { "scenario": "miss-signed", "measure": "p50_us", "max": 24000, "noise": "0.5%" },
+    { "scenario": "cached", "measure": "p99_us", "max": 250, "noise": "47.4%" },
+    { "scenario": "blocked", "measure": "p99_us", "max": 250, "noise": "37.6%" },
+    { "scenario": "dead-upstream", "measure": "p99_us", "max": 250, "noise": "24.4%" },
+    { "scenario": "cached", "measure": "capacity_qps", "min": 60000, "noise": "lower bounds" },
+    { "scenario": "blocked", "measure": "capacity_qps", "min": 60000, "noise": "lower bounds" }
   ]
 }

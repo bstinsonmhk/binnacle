@@ -165,6 +165,8 @@ They are constants in the code. None of these can be configured yet. "One client
 | Time for one lookup | 5 seconds | SERVFAIL |
 | Queries to name servers for one lookup | 128 | SERVFAIL |
 | Records in one reply from a name server | 500 | SERVFAIL |
+| Size of one reply from a name server | 256 KiB in memory, by estimate (see below) | SERVFAIL |
+| Addresses of a name server that has to be looked up, for each of IPv4 and IPv6 | 8 | as if it had none; asking for the name itself still gives all of them |
 | Signed zones above one name | 10 | SERVFAIL |
 | Aliases (CNAME) in a chain | 12 | SERVFAIL |
 | UDP queries being answered | 4,096, and 512 for one client | dropped |
@@ -175,6 +177,12 @@ They are constants in the code. None of these can be configured yet. "One client
 
 Clients that ask the same question at the same time share one lookup. It counts for the client that started it.
 
+The size of a reply is what its records take in memory, not on the wire. For records made of very many tiny strings that is up to about 24 times as much. So a TXT record with thousands of one-letter strings can be refused, even if it is valid. Ordinary records stay far below the limit.
+
+A zone with more than 13 name servers still resolves, but looking it up can take a few more queries. Of the addresses that come with a list of name servers, the first 64 are used.
+
+A name server is treated differently from an ordinary name. If a name server's address has to be looked up on its own and the name has more than 8 addresses of a type, that name server is skipped, as if it had none. In the rare case where every name server of a zone has to be looked up and each has more than 8 addresses, the zone fails to resolve. The name itself can still be looked up and returns all its addresses; the limit applies only when the name is being used as a name server.
+
 ## Cache
 
 Answers are kept for as long as their TTL says, within these limits. Times are in seconds. Each flag has a variable with the same name, such as `BINNACLE_CACHE_MAX_TTL`, which counts only if the flag is not given.
@@ -182,7 +190,7 @@ Answers are kept for as long as their TTL says, within these limits. Times are i
 | Setting | Default | Range | Why this default |
 | --- | --- | --- | --- |
 | `--cache-max-mib` | 32 MiB | 1 to 65,536 | Room for about 20,000 ordinary answers. In a simulation of a home with 100,000 queries a day, more room gained nothing. A quarter of it lost 2 points of hit rate. |
-| `--cache-min-ttl` | 0 | 0 to 3600 | Does what the owner of a name asked for. Short TTLs often mean that an address is about to move. Unbound has the same default. |
+| `--cache-min-ttl` | 0 | 0 to 300 | Does what the owner of a name asked for. Short TTLs often mean that an address is about to move, so more than five minutes is refused. Unbound has the same default. |
 | `--cache-max-ttl` | 86400, one day | 1 to 604,800 | A wrong answer that its owner has corrected is gone after a day. Unbound and PowerDNS have the same default, BIND a week. |
 | `--cache-max-negative-ttl` | 900, 15 minutes | 0 to 86,400 | For "does not exist". A home notices the wait more than the extra lookups. See [Names that do not exist](#names-that-do-not-exist). Unbound and PowerDNS allow an hour, BIND three. |
 | `--cache-max-failure-ttl` | 30 | 1 to 300 | Longest pause before a name that keeps failing is tried again. The first is 5 seconds (or this, if it is less), and each is twice the one before. |
@@ -204,7 +212,7 @@ These are fixed:
 - **The TTL that clients see counts down** and is at least 1 while an answer is fresh, unless it was 0 from the start.
 - **If the cache is full,** answers that are asked for often stay, and a name that was asked for once makes room. The TTL plays no part in that.
 
-**Memory:** the budget covers the answers, by estimate, and is never exceeded. Because freed memory is not always returned, allow twice the budget: with 32 MiB and hostile answers, the process grew by up to 59 MiB. The resolver's own caches come on top. They are limited by number of entries, not by bytes, so give the process a memory limit if untrusted devices can use it.
+**Memory:** the budget covers the answers, by estimate, and is never exceeded. Because freed memory is not always returned, allow twice the budget: with 32 MiB and hostile answers, the process grew by up to 59 MiB. The resolver's own caches come on top. They hold a fixed number of replies: many small ones and, apart from those, a few large ones. In our tests with hostile name servers and up to 240 lookups in progress, from one client or from several, the whole process took at most about 260 MiB with the default budget and no blocklists. That is a measurement on x86-64, not a proven limit: if every cache were full of the largest entries that it accepts, all at once, it would be about 900 MiB by our arithmetic.
 
 ### Names that do not exist
 

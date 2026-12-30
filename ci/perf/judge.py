@@ -2,12 +2,14 @@
 """Reads what tests/perf measured. Needs only Python's standard library.
 
     judge.py judge RESULT.json      a table, and a verdict by thresholds.json
+    judge.py together RESULT.json...  one verdict for runs of the same binary
     judge.py noise RESULT.json...   how much several runs differ, and which limits
                                     would have passed all of them
 
-Exit codes of "judge": 0 passed, 1 failed, 75 inconclusive (the machine was too
-busy to say). Queries without a right answer always fail it. The speed limits only
-do if "enforce" is true in thresholds.json; until then a miss is a warning.
+Exit codes of the first two: 0 passed, 1 failed, 75 inconclusive (the machine was
+too busy to say, or there is no limit for its processor). Queries without a right
+answer always fail it. The speed limits only do if "enforce" is true in
+thresholds.json; until then a miss is a warning. Inconclusive is never 0.
 """
 import argparse
 import json
@@ -39,6 +41,19 @@ def failed_share(windows):
     return sum(window["lost"] + window["wrong"] for window in windows) / sent if sent else 0
 
 
+def is_lower_bound(scenario):
+    """Whether something other than the server ended a search for the capacity. Old
+    results do not say."""
+    return any(scenario.get("capacity_at_least", []))
+
+
+def for_machine(bound, result):
+    """A limit is one number, or one for each processor model it is known for."""
+    if isinstance(bound, dict):
+        return bound.get(result["machine"]["cpu"])
+    return bound
+
+
 def ratio(value, base):
     return value / base if value is not None and base else None
 
@@ -57,12 +72,13 @@ def measures(result):
             "capacity_qps": statistics.median(searches) if searches else None,
             "rss_mib": scenario.get("rss_mib"),
             "peak_rss_mib": scenario.get("peak_rss_mib"),
+            "upstream_queries_per_miss": scenario.get("upstream_queries_per_miss"),
         }
     base = found.get(YARDSTICK, {})
     for values in found.values():
-        # Most of the difference between two machines cancels out.
+        # Much of the difference between two machines cancels out, but not all of it:
+        # compare only machines with the same processor model.
         values["cpu_vs_yardstick"] = ratio(values["cpu_us"], base.get("cpu_us"))
-        values["capacity_vs_yardstick"] = ratio(values["capacity_qps"], base.get("capacity_qps"))
     return found
 
 
@@ -95,11 +111,12 @@ def table(result):
             continue
         p99 = [window["p99_us"] for window in windows]
         spread = f" ({number(min(p99))}-{number(max(p99))})" if p99 else ""
+        bound = "≥ " if value["capacity_qps"] and is_lower_bound(scenario) else ""
         lines.append(
             f"| {scenario['name']} | {number(scenario['windows'][0]['offered_qps'])} "
             f"| {failed_share(windows or scenario['windows']):.3%} | {number(value['p50_us'])} "
             f"| {number(value['p99_us'])}{spread} | {number(value['p999_us'])} "
-            f"| {number(value['capacity_qps'])} | {number(value['cpu_us'], 1)} "
+            f"| {bound}{number(value['capacity_qps'])} | {number(value['cpu_us'], 1)} "
             f"| {number(value['cpu_vs_yardstick'], 2)} | {number(value['rss_mib'])} "
             f"| {len(windows)} of {len(scenario['windows'])} |"
         )
@@ -122,6 +139,12 @@ def details(result):
                 f"- prefetch {'on' if row['prefetch'] else 'off'}, {row['qps']:.0f}/s: "
                 f"{row['waited_percent']}% waited, mean {row['mean_ms']} ms, "
                 f"p99 {row['p99_ms']} ms, {row['upstream_queries']:.0f} upstream queries"
+            )
+        for row in scenario.get("loads", []):
+            lines.append(
+                f"- 64 MiB list, {row['list']}: read {row['median_s']} s after the start, "
+                f"{row['median_cpu_s']} s of processor time, {row['names_accepted']:,.0f} names "
+                f"accepted, {row['peak_rss_mib']} MiB at the peak"
             )
         if "swaps" in scenario:
             lines.append(
@@ -147,8 +170,9 @@ def details(result):
 
 
 def check(result, thresholds):
-    """Returns (failures, misses of a limit, reasons why there is no verdict)."""
-    failures, missed, unclear = [], [], []
+    """Returns (failures, misses of a limit, reasons why there is no verdict, limits
+    that are not known for this processor)."""
+    failures, missed, unclear, unknown = [], [], [], []
     scenarios = {scenario["name"]: scenario for scenario in result["scenarios"]}
     values = measures(result)
     for name, scenario in scenarios.items():
@@ -175,27 +199,47 @@ def check(result, thresholds):
             if thresholds["enforce"]:
                 failures.append(f"{name} {measure}: enforced without a limit")
             continue
+        if isinstance(most, dict) or isinstance(least, dict):
+            most, least = for_machine(most, result), for_machine(least, result)
+            if most is None and least is None:
+                unknown.append(f"{name} {measure}: no limit for {result['machine']['cpu']}")
+                continue
         value = values[name][measure]
         if value is None:
             unclear.append(f"{name} {measure}: no value")
         elif most is not None and value > most:
             missed.append(f"{name} {measure}: {value:,.2f}, limit {most:,}")
         elif least is not None and value < least:
+            if measure == "capacity_qps" and is_lower_bound(scenarios[name]):
+                unclear.append(f"{name} {measure}: the generator stopped at {value:,.0f}")
+                continue
             missed.append(f"{name} {measure}: {value:,.2f}, at least {least:,} needed")
-    return failures, missed, unclear
+    return failures, missed, unclear, unknown
 
 
 def verdict(result, thresholds):
     """Returns an exit code and lines of (level, message)."""
-    failures, missed, unclear = check(result, thresholds)
+    failures, missed, unclear, unknown = check(result, thresholds)
     enforce = thresholds["enforce"]
     level = "error" if enforce else "warning"
     lines = [("error", text) for text in failures]
     lines += [(level, text) for text in missed]
     lines += [(level, f"INCONCLUSIVE: {text}") for text in unclear]
+    # Not the fault of the change: which machine one gets is chance. But nothing has
+    # looked for a slowdown either.
+    lines += [("warning", f"INCONCLUSIVE: {text}") for text in unknown]
     if failures or (missed and enforce):
         return 1, lines
-    return INCONCLUSIVE if unclear and enforce else 0, lines
+    return INCONCLUSIVE if unclear or unknown else 0, lines
+
+
+def together(results, thresholds):
+    """The exit code for several runs of one binary: one failure is enough to fail,
+    and otherwise one pass is enough to pass."""
+    codes = [verdict(result, thresholds)[0] for result in results]
+    if any(code not in (0, INCONCLUSIVE) for code in codes):
+        return 1
+    return 0 if 0 in codes else INCONCLUSIVE
 
 
 def proposal(values, higher_is_worse):
@@ -210,6 +254,29 @@ def proposal(values, higher_is_worse):
     return limit, sum(caught) / len(caught)
 
 
+def noise_row(results, name, measure, model, higher_is_worse):
+    """One line of the table: for one processor model, or for all of them."""
+    title = f"{name} | {measure}" + (f", {model}" if model else "")
+    chosen = [r for r in results if model in (None, r["machine"]["cpu"])]
+    found = [measures(result).get(name, {}).get(measure) for result in chosen]
+    found = [value for value in found if value is not None]
+    if not found:
+        return f"| {title} | 0 | - | - | - | - | - | - |"
+    bound, caught = proposal(found, higher_is_worse)
+    notices = f"{caught:.0%}"
+    if measure == "capacity_qps" and any(
+        is_lower_bound(s) for r in chosen for s in r["scenarios"] if s["name"] == name
+    ):
+        # Where the generator is the limit, a slower server may measure the same.
+        notices = "unknown, lower bounds"
+    spread = statistics.pstdev(found) / statistics.mean(found)
+    return (
+        f"| {title} | {len(found)} | {number(min(found), 2)} "
+        f"| {number(statistics.median(found), 2)} | {number(max(found), 2)} | {spread:.1%} "
+        f"| {number(bound, 2)} | {notices} |"
+    )
+
+
 def noise(results, thresholds):
     lines = [f"{len(results)} runs on:", ""]
     models = [result["machine"]["cpu"] for result in results]
@@ -219,23 +286,14 @@ def noise(results, thresholds):
         f"The limit passes every run with {MARGIN:.0%} to spare. The last column says in how "
         f"many of these runs it would notice a server that is {REGRESSION:.0%} worse.",
         "",
-        "| Scenario | Measure | Lowest | Median | Highest | Std. dev. | Limit | Notices |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Scenario | Measure | Runs | Lowest | Median | Highest | Std. dev. | Limit | Notices |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    all_values = [measures(result) for result in results]
     for limit in thresholds["limits"]:
         name, measure = limit["scenario"], limit["measure"]
-        found = [values.get(name, {}).get(measure) for values in all_values]
-        found = [value for value in found if value is not None]
-        if not found:
-            lines.append(f"| {name} | {measure} | - | - | - | - | - | - |")
-            continue
-        bound, caught = proposal(found, "max" in limit)
-        spread = statistics.pstdev(found) / statistics.mean(found)
-        lines.append(
-            f"| {name} | {measure} | {number(min(found), 2)} | {number(statistics.median(found), 2)} "
-            f"| {number(max(found), 2)} | {spread:.1%} | {number(bound, 2)} | {caught:.0%} |"
-        )
+        by_model = isinstance(limit.get("max", limit.get("min")), dict)
+        for model in sorted(set(models)) if by_model else [None]:
+            lines.append(noise_row(results, name, measure, model, "max" in limit))
     return "\n".join(lines)
 
 
@@ -248,7 +306,7 @@ def show(text):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=["judge", "noise"])
+    parser.add_argument("command", choices=["judge", "together", "noise"])
     parser.add_argument("results", nargs="+", type=pathlib.Path)
     parser.add_argument("--thresholds", type=pathlib.Path, default=THRESHOLDS)
     options = parser.parse_args()
@@ -257,6 +315,15 @@ def main():
     if options.command == "noise":
         show(noise(results, thresholds))
         return 0
+    if options.command == "together":
+        code = together(results, thresholds)
+        word = {0: "passed", 1: "FAILED"}.get(code, "INCONCLUSIVE")
+        show(f"**Performance: {word}**, from {len(results)} run(s).")
+        if code == INCONCLUSIVE:
+            show("No run could tell. Choose \"Re-run all jobs\" to try other machines.")
+        if not thresholds["enforce"]:
+            show("The limits on speed are not enforced yet.")
+        return code
     worst = 0
     for result in results:
         show(table(result))

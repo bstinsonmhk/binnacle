@@ -23,6 +23,8 @@ Security problems are the exception. See [SECURITY.md](SECURITY.md).
 
 Each milestone reaches `main` through one pull request, which the maintainer reviews and merges. Use a merge commit: issues refer to the commits of the milestone branch, and the next milestone may build on them. Smaller pull requests are squashed. Rebase merges are not used. The "Release plan" check on a pull request to `main` says which one it needs.
 
+After such a merge, move the development branch to the merge commit on your machine, but push it only together with the next work. If it is pushed on its own, GitHub checks a second time what it has just checked on `main`.
+
 If you contribute from a fork, open your pull request against `main`.
 
 A fix for a released version starts from `main` and not from a milestone branch. [docs/releasing.md](docs/releasing.md) says how, also for a vulnerability that has to stay private at first.
@@ -58,6 +60,7 @@ Binnacle is built with AI coding agents, under the maintainer's review. Every pi
 - **The verdict is a comment by the reviewer** with the line `**Verdict:** accepted` or `**Verdict:** changes needed`, the commit, and what was tried. The issue is not closed before the last verdict says accepted. If the change is altered afterwards, more than in wording, it needs a new one.
 - **A closed issue can still be missing from `main`.** The fix gets there with the milestone's pull request.
 - **A finding in somebody else's area becomes an issue for that owner,** not a remark in a report.
+- **Reports and comments are concise, in plain, standard technical English.** They give the result, the evidence and helpful background, not every step. The coordinator tells the maintainer about outcomes, decisions needed and risks.
 - **A vulnerability that is not fixed yet never becomes a public issue.** It goes to the coordinator, and [SECURITY.md](SECURITY.md) applies.
 
 ### Work is accepted on the result of CI

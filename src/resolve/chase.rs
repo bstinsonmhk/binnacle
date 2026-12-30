@@ -28,7 +28,7 @@ use crate::dns::{DnssecStatus, Reply};
 
 /// CNAMEs to follow for one question. Long chains at content networks have six or
 /// seven.
-const MAX_ALIASES: usize = 12;
+pub(super) const MAX_ALIASES: usize = 12;
 
 /// Zones above a bogus name to look at.
 const MAX_PARENTS: usize = 8;

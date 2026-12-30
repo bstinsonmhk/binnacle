@@ -64,7 +64,7 @@ class Verdict(unittest.TestCase):
         self.assertEqual(self.code(found, limits(P99)), 0)
         found = result(scenario("cached", [window()] * 2 + [late] * 4))
         self.assertEqual(self.code(found, limits(P99)), judge.INCONCLUSIVE)
-        self.assertEqual(self.code(found, limits(P99, enforce=False)), 0)
+        self.assertEqual(self.code(found, limits(P99, enforce=False)), judge.INCONCLUSIVE)
 
     def test_failed_queries_fail_it_even_if_nothing_is_enforced(self):
         for bad in [window(lost=5), window(wrong=5), window(wrong=9, sound=False)]:
@@ -81,6 +81,36 @@ class Verdict(unittest.TestCase):
             found = result(scenario("cached", [window()] * 3, [qps]))
             self.assertEqual(self.code(found, limits(least)), code, qps)
 
+    def test_a_generator_that_stopped_early_is_no_verdict(self):
+        least = {"scenario": "cached", "measure": "capacity_qps", "min": 50000}
+        for qps, code in [(49999, judge.INCONCLUSIVE), (50000, 0)]:
+            found = result(scenario("cached", [window()] * 3, [qps], capacity_at_least=[True]))
+            self.assertEqual(self.code(found, limits(least)), code, qps)
+            self.assertIn(f"≥ {qps:,}", judge.table(found))
+
+    def test_a_limit_for_each_processor(self):
+        limit = {"scenario": "cached", "measure": "p99_us", "max": {"Test": 199}}
+        found = result(scenario("cached", [window()] * 3))
+        self.assertEqual(self.code(found, limits(limit)), 1)
+        # On another one nothing has looked for a slowdown.
+        found["machine"]["cpu"] = "New"
+        code, lines = judge.verdict(found, limits(limit))
+        self.assertEqual((code, [level for level, _ in lines]), (judge.INCONCLUSIVE, ["warning"]))
+
+    def test_several_runs_need_one_pass_and_no_failure(self):
+        good, slow, unclear = (
+            result(scenario("cached", windows))
+            for windows in ([window()] * 3, [window(p99_us=301)] * 3, [window()])
+        )
+        for runs, enforce, code in [
+            ([good, unclear], True, 0),
+            ([unclear, unclear], True, judge.INCONCLUSIVE),
+            ([unclear], False, judge.INCONCLUSIVE),
+            ([good, slow, unclear], True, 1),
+            ([good, slow], False, 0),
+        ]:
+            self.assertEqual(judge.together(runs, limits(P99, enforce=enforce)), code)
+
     def test_a_missing_scenario_or_limit_is_not_a_pass(self):
         self.assertEqual(self.code(result(), limits(P99)), 1)
         found = result(scenario("cached", [window()] * 3))
@@ -94,7 +124,21 @@ class Values(unittest.TestCase):
             scenario("cached", [window()], [50000, 40000, 60000]),
         ))
         self.assertEqual(found["cached"]["cpu_vs_yardstick"], 4)
-        self.assertEqual(found["cached"]["capacity_vs_yardstick"], 0.5)
+        self.assertEqual(found["cached"]["capacity_qps"], 50000)
+
+    def test_the_noise_of_a_lower_bound_does_not_claim_to_notice_anything(self):
+        least = {"scenario": "cached", "measure": "capacity_qps", "min": 1}
+        for bound, claimed in [(True, False), (False, True)]:
+            found = result(scenario("cached", [window()], [9], capacity_at_least=[bound]))
+            self.assertEqual("100%" in judge.noise([found], limits(least)), claimed)
+
+    def test_the_noise_is_split_by_processor_where_the_limit_is(self):
+        limit = {"scenario": "cached", "measure": "p50_us", "max": {}}
+        found = [result(scenario("cached", [window(p50_us=n)])) for n in (40, 80)]
+        found[1]["machine"]["cpu"] = "New"
+        text = judge.noise(found, limits(limit))
+        self.assertIn("p50_us, New | 1 | 80.00", text)
+        self.assertIn("p50_us, Test | 1 | 40.00", text)
 
     def test_a_proposed_limit_passes_all_runs_and_says_what_it_misses(self):
         limit, caught = judge.proposal([100, 101, 102], True)
@@ -114,6 +158,9 @@ class Files(unittest.TestCase):
         for limit in thresholds["limits"]:
             self.assertIn(limit["measure"], known)
             self.assertEqual(len({"min", "max"} & limit.keys()), 1, limit)
+            bound = limit.get("max", limit.get("min"))
+            if isinstance(bound, dict):
+                self.assertEqual(bound.keys(), limit["noise"].keys(), limit)
             if thresholds["enforce"]:
                 self.assertIsNotNone(limit["noise"], limit)
         names = {limit["scenario"] for limit in thresholds["limits"]}

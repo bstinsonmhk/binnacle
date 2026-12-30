@@ -59,7 +59,7 @@ use machine::{Division, Meter, processor_time};
 
 /// Everything there is to measure, in the order in which it is done. The studies
 /// answer a question once and are too slow for every push.
-const SCENARIOS: [(&str, &str); 15] = [
+const SCENARIOS: [(&str, &str); 16] = [
     ("yardstick", "a program that only returns the packet"),
     ("cached", "answers from the cache"),
     ("blocked", "names on a list of a million"),
@@ -71,6 +71,7 @@ const SCENARIOS: [(&str, &str); 15] = [
     ("dead-upstream", "cached, while no name server answers"),
     ("stalled-log", "cached, while the query log cannot write"),
     ("list-swap", "cached, while the blocklist is replaced"),
+    ("list-load", "a list of 64 MiB, the largest allowed"),
     ("cold", "the first question after a start"),
     ("cross-check", "cached, measured by dnsperf"),
     ("prefetch", "study: names with a TTL of 60 seconds"),
@@ -165,7 +166,7 @@ struct Scenario {
     about: &'static str,
     windows: Vec<Value>,
     /// One per search.
-    capacity: Vec<f64>,
+    capacity: Vec<Capacity>,
     more: Map<String, Value>,
 }
 
@@ -185,7 +186,10 @@ impl Scenario {
         all.insert("name".into(), self.name.into());
         all.insert("about".into(), self.about.into());
         all.insert("windows".into(), self.windows.clone().into());
-        all.insert("capacity_qps".into(), self.capacity.clone().into());
+        let rates: Vec<_> = self.capacity.iter().map(|found| found.qps).collect();
+        let bounds: Vec<_> = self.capacity.iter().map(|found| found.at_least).collect();
+        all.insert("capacity_qps".into(), rates.into());
+        all.insert("capacity_at_least".into(), bounds.into());
         all.into()
     }
 
@@ -307,6 +311,9 @@ impl Suite {
         if self.wants("list-swap") {
             self.list_swap(&lab);
         }
+        if self.wants("list-load") {
+            self.list_load(&lab);
+        }
         if self.wants("cold") {
             self.cold(&lab);
         }
@@ -411,8 +418,8 @@ impl Suite {
         for _ in 0..self.rounds.div_ceil(2) {
             for (name, load, _) in &loads {
                 if self.wants(name) {
-                    let qps = capacity(name, load, 40_000.0);
-                    self.get(name).unwrap().capacity.push(qps);
+                    let found = capacity(name, load, 40_000.0);
+                    self.get(name).unwrap().capacity.push(found);
                 }
             }
         }
@@ -507,9 +514,9 @@ impl Suite {
                 .iter()
                 .filter(|query| query.name.starts_with(&last));
             let one: Vec<_> = one.map(|q| format!("{} {}", q.name, q.kind)).collect();
-            let qps = capacity_of_misses(name, load, &mut next, 1000.0);
+            let found = capacity_of_misses(name, load, &mut next, 1000.0);
             let scenario = self.get(name).unwrap();
-            scenario.capacity.push(qps);
+            scenario.capacity.push(found);
             scenario.note("upstream_queries_per_miss", rounded(upstream));
             scenario.note("upstream_questions_with_the_name", one);
             scenario.note_memory(&lab.server);
@@ -647,6 +654,53 @@ impl Suite {
         scenario.note("rss_before_mib", mib(first));
         scenario.note("rss_over_time_mib", memory);
         scenario.note_memory(&server);
+    }
+
+    /// How long a start takes until the largest list has been fetched, from this
+    /// machine, and read. One list is accepted. The other is made to be slow to read,
+    /// and refused.
+    fn list_load(&mut self, lab: &Lab) {
+        const SAMPLES: usize = 3;
+        let mut rows = Vec::new();
+        for (kind, text) in [
+            ("plain", world::largest_list()),
+            ("international", world::slowest_list()),
+        ] {
+            let list = lists::ListServer::with("/list", lists::Page::text(text));
+            let (mut took, mut busy, mut peak) = (Vec::new(), Vec::new(), 0);
+            let mut names = 0.0;
+            for _ in 0..SAMPLES {
+                let start = Instant::now();
+                let server = another(lab, self.launch(&list, &[]));
+                let fetches = || {
+                    let metric = "binnacle_blocklist_fetches_total";
+                    sum(&server.metrics(), metric, "")
+                };
+                while fetches() < 1.0 {
+                    assert!(start.elapsed() < 60 * SECOND, "the list was not read");
+                    thread::sleep(Duration::from_millis(20));
+                }
+                took.push(start.elapsed().as_secs_f64());
+                let process = server.process_id().to_string();
+                busy.push(processor_time(&process).as_secs_f64());
+                peak = peak.max(server.memory().1);
+                names = sum(&server.metrics(), "binnacle_blocklist_names", "");
+            }
+            took.sort_by(f64::total_cmp);
+            busy.sort_by(f64::total_cmp);
+            let row = json!({
+                "list": kind,
+                "samples": SAMPLES,
+                "names_accepted": names,
+                "median_s": (took[SAMPLES / 2] * 100.0).round() / 100.0,
+                "worst_s": (took[SAMPLES - 1] * 100.0).round() / 100.0,
+                "median_cpu_s": (busy[SAMPLES / 2] * 100.0).round() / 100.0,
+                "peak_rss_mib": mib(peak),
+            });
+            println!("list-load: {row}");
+            rows.push(row);
+        }
+        self.get("list-load").unwrap().note("loads", rows);
     }
 
     /// The first question to a server that knows only the root, at several
@@ -863,7 +917,16 @@ impl Supply {
 }
 
 /// The highest rate that the server keeps up with, to 5%. 0 if there was none.
-fn capacity(name: &str, load: &Load, guess: f64) -> f64 {
+#[derive(Clone, Copy)]
+struct Capacity {
+    qps: f64,
+    /// The search ended before any rate was too much for the server, because the
+    /// generator could do no more or there were no more names or time. The true value
+    /// may be far higher.
+    at_least: bool,
+}
+
+fn capacity(name: &str, load: &Load, guess: f64) -> Capacity {
     search(name, guess, CAPACITY_P99_US, |rate| {
         let load = Load {
             rate,
@@ -875,7 +938,7 @@ fn capacity(name: &str, load: &Load, guess: f64) -> f64 {
 }
 
 /// The same for names that can be asked for only once.
-fn capacity_of_misses(name: &str, mut load: Load, supply: &mut Supply, guess: f64) -> f64 {
+fn capacity_of_misses(name: &str, mut load: Load, supply: &mut Supply, guess: f64) -> Capacity {
     load.length = 2 * SECOND;
     load.patience = 2 * SECOND;
     let limit = CAPACITY_P99_US + CAPACITY_MISS_US;
@@ -886,7 +949,12 @@ fn capacity_of_misses(name: &str, mut load: Load, supply: &mut Supply, guess: f6
 }
 
 /// `run` returns nothing when it has run out of names.
-fn search(name: &str, guess: f64, limit: f64, mut run: impl FnMut(f64) -> Option<Outcome>) -> f64 {
+fn search(
+    name: &str,
+    guess: f64,
+    limit: f64,
+    mut run: impl FnMut(f64) -> Option<Outcome>,
+) -> Capacity {
     let mut keeps_up = |rate: f64| {
         // Twice, because one hiccup of the machine is not the server's limit. If the
         // generator was late, that says nothing about the server.
@@ -932,7 +1000,13 @@ fn search(name: &str, guess: f64, limit: f64, mut run: impl FnMut(f64) -> Option
             break;
         }
     }
-    good.round()
+    let found = Capacity {
+        qps: good.round(),
+        at_least: bad.is_infinite(),
+    };
+    let bound = if found.at_least { "at least " } else { "" };
+    println!("{name}: capacity {bound}{}/s", found.qps);
+    found
 }
 
 /// Looks up everything hot, so that it is in the cache.

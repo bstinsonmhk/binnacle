@@ -110,6 +110,8 @@ jobs:
         run: /usr/bin/python3 -m unittest discover -s ci/tests
       - name: Test the judge of the performance suite
         run: /usr/bin/python3 -m unittest discover -s ci/perf/tests
+      - name: Test the board of the milestone
+        run: /usr/bin/python3 -m unittest discover -s tools/tests
       - run: helm lint --strict charts/binnacle-dns
       - name: Test what the Helm chart renders
         run: /usr/bin/python3 -m unittest discover -s ci/k8s/tests
