@@ -1327,3 +1327,49 @@ fn h84_truncated_keys_of_a_zone_with_a_large_answer() {
     // With the large reply known, this goes the same way from the start.
     lab.check("other.large.test.", A, Want::NxDomain(true));
 }
+
+/// How long a first lookup may take, whatever the distance: five round trips one
+/// after another for a signed name three zones deep. With every server at two
+/// distances, the difference shows how often the lookup waits. What it computes
+/// takes the same time at both and cancels out.
+///
+/// Questions asked side by side count once here, so there are more queries than
+/// round trips.
+#[test]
+fn h82_round_trips_of_a_cold_lookup() {
+    const NEAR: Duration = Duration::from_millis(50);
+    const FURTHER: Duration = Duration::from_millis(200);
+    if common::not_for_unbound("it is not judged on time") {
+        return;
+    }
+    let look_up = |question: &str, delay| {
+        let lab = lab(|plan| {
+            plan.zone("one.test.", &[ip(20)], Denial::Nsec, "www A 192.0.2.20");
+            plan.zone("two.one.test.", &[ip(21)], Denial::Nsec, "www A 192.0.2.20");
+        })?;
+        for server in [ROOT, TEST, ip(20), ip(21)] {
+            lab.net.behave(server, net::slow(delay));
+        }
+        let got = lab.check(question, A, Want::Secure(&["192.0.2.20"]));
+        Some((got.took, lab.net.total(), lab.net.log().to_string()))
+    };
+    // Three zones with the root, as the performance suite has it, and without.
+    for (question, queries) in [("www.one.test.", 9), ("www.two.one.test.", 12)] {
+        let mut lines = Vec::new();
+        // A busy machine can only make it look slower.
+        let is_met = (0..3).any(|_| {
+            let Some((near, _, _)) = look_up(question, NEAR) else {
+                return true;
+            };
+            let (far, total, log) = look_up(question, NEAR + FURTHER).unwrap();
+            assert_eq!(total, queries, "{question}\n{log}");
+            let trips = far.saturating_sub(near).as_secs_f64() / FURTHER.as_secs_f64();
+            lines.push(format!(
+                "{question} {trips:.2} round trips, {total} queries"
+            ));
+            eprintln!("{}", lines.last().unwrap());
+            trips < 5.5
+        });
+        assert!(is_met, "{}", lines.join("\n"));
+    }
+}
