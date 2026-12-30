@@ -71,7 +71,7 @@ dig @192.168.1.53 +tcp example.com
 
 The test asks over UDP and TCP for names on its own list. That Binnacle finds real names is tested [without Kubernetes](testing.md).
 
-A pod runs on every node. With MetalLB's layer 2 mode, one node gets all queries and the others stand by. If that node fails, another takes over the address. The test stops the node that has the address, once with the Kubernetes API running and once with it stopped: another node answered after about 7 seconds both times, and the build fails above 15. One limit: [a node that restarted while the API was down, or shortly before](#when-kubernetes-is-down), may not be able to take over.
+A pod runs on every node. With MetalLB's layer 2 mode, one node gets all queries and the others stand by. If that node fails, another takes over the address. The test stops the node that has the address, once with the Kubernetes API running and once with it stopped: in CI, another node answered after 5 to 7 seconds in both cases, and the build fails above 15. One limit: [a node that restarted while the API was down, or shortly before](#when-kubernetes-is-down), may not be able to take over.
 
 ## Settings
 
