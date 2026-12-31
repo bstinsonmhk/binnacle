@@ -4,7 +4,7 @@ Binnacle (`binnacle-dns`) is a DNS server written in Rust. Today it is a caching
 
 **Why another one?** Most homelab DNS servers are built around one primary. To run two, you copy the primary's settings to a replica, with a built-in feature or a separate tool. Binnacle is meant to run as several equal instances that use one shared store of records, with no primary.
 
-**That shared part is not built yet.** Milestones 1 and 2 of 9 are done: the resolver, and blocking with the query log. An instance today knows nothing about any other instance and serves no local names.
+**That shared part is not built yet.** Milestones 1 to 3 of 11 are built: the resolver, blocking with the query log, and settings for the cache with a speed target. An instance today knows nothing about any other instance and serves no local names.
 
 ## Should you use it?
 
@@ -233,7 +233,7 @@ Known limits:
 
 **Target:** on a standard GitHub-hosted runner (`ubuntu-24.04`, 4 virtual processors, 16 GB), with a million blocked names loaded, Binnacle answers at least **60,000 cached queries per second** with at most 0.1% lost, and at 10,000 per second 99% of the answers take **less than 0.25 ms**.
 
-All 25 measurements so far meet it: each reached at least 90,000 per second, and the slowest had 99% of the answers within 0.18 ms. Missing the target does not fail a build yet. That is planned for January 2027.
+The first 25 measurements all met it: each reached at least 90,000 per second, and the slowest had 99% of the answers within 0.18 ms. Missing the target does not fail a build yet. That is planned for January 2027.
 
 **What a home needs is far less.** We estimate that 50 devices ask about 5 questions a second on average, and a few hundred in the busiest second. Somebody who waits for a page notices tens of milliseconds, so a few for an answer from the cache are enough. The first question for a name takes longer, because name servers on the internet have to be asked.
 
@@ -251,19 +251,21 @@ All 25 measurements so far meet it: each reached at least 90,000 per second, and
 
 ## Roadmap
 
-Milestones 1 and 2 exist. Everything below them is a plan and may change.
+Milestones 1 to 3 exist. Everything below them is a plan and may change.
 
 | | Milestone | State |
 | --- | --- | --- |
 | 1 | **Resolver core:** recursion, DNSSEC, cache, metrics | done |
 | 2 | **Blocking and query log:** blocklists, allowlist, a log of queries | done |
-| 3 | **Caching and performance:** tuned defaults and an enforced speed target | not built |
+| 3 | **Caching and performance:** tuned defaults and an enforced speed target | built, but missing the target does not fail a build yet |
 | 4 | **Local zone and deployment:** a configuration file kept in Git ("seed file"), local names, Helm chart for k3s | not built |
 | 5 | **Encrypted transport:** DNS over HTTPS for clients, and forwarding to other resolvers over it | not built |
-| 6 | **Web interface:** query log, allowing a blocked name, local records | not built |
-| 7 | **MCP server:** lets AI agents read statistics and make limited, attributed changes | not built |
-| 8 | **Log export:** events to Graylog and other collectors | not built |
-| 9 | **Release:** install guide, published chart | not built |
+| 6 | **Runtime layer and JSON API:** allow a blocked name for a time or add a local record on every instance, and export the changes for Git | not built |
+| 7 | **Web interface:** the same in a browser, with the query log | not built |
+| 8 | **MCP server:** lets AI agents read statistics and make limited, attributed changes | not built |
+| 9 | **Log export:** events to Graylog and other collectors | not built |
+| 10 | **Release:** install guide, published chart | not built |
+| 11 | **1.0 readiness:** no new features, but a long run on a real cluster and other checks before version 1.0 | not built |
 
 Milestone 4 is planned to be the first with local names and a k3s install.
 
