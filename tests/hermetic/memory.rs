@@ -11,6 +11,7 @@ use hickory_proto::rr::RecordType;
 use crate::{
     common,
     fake::{Denial, ip, lab},
+    memory_attacks,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -87,6 +88,7 @@ fn m6_replies_take_a_bounded_amount_of_memory() {
     if common::not_for_unbound("our bound on memory") {
         return;
     }
+    let _turn = memory_attacks::turn();
     for (names, answer) in [
         (2_000, Answer::Records(400)),
         (300, Answer::Strings(28_000, 1)),
