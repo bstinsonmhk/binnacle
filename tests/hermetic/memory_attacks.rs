@@ -2,7 +2,7 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     },
     thread,
@@ -30,6 +30,14 @@ use crate::{
 const MIB: u64 = 1024 * 1024;
 /// What the reference promises, and some room.
 const LIMIT: u64 = 256;
+
+/// Floods take turns. Each keeps a processor or more busy, here and in the binary.
+/// Several at once on a small machine delay replies by more than a second, and then
+/// a lookup fails because of the other tests and not because of the attack.
+pub fn turn() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn strings(name: &Name, count: usize) -> Record {
     let text = TXT::try_new((0..count).map(|_| *b"x")).unwrap();
@@ -87,6 +95,7 @@ fn flood(
 /// EDNS options are kept with the reply, and nobody weighs them.
 #[test]
 fn x1_edns_options_are_counted() {
+    let _turn = turn();
     let Some(lab) = world(altered(|seen, reply| {
         if seen.kind == RecordType::TXT {
             let options = &mut reply.edns.as_mut().unwrap().options_mut().options;
@@ -108,6 +117,7 @@ fn x1_edns_options_are_counted() {
 /// Slow lookups must not keep anything that is not needed any more.
 #[test]
 fn x2_slow_lookups_do_not_keep_old_caches() {
+    let _turn = turn();
     let Some(lab) = world(Arc::new(|seen: &Seen, mut reply: Message| {
         if seen.name.contains("slow") {
             return vec![Act::Wait(Duration::from_millis(1_100)), Act::Send(reply)];
@@ -146,6 +156,7 @@ fn x5_slow_lookups_of_several_clients_do_not_keep_old_caches() {
     if common::not_for_unbound("our bound on memory") {
         return;
     }
+    let _turn = turn();
     let Some(lab) = lab(|plan| {
         plan.zone("many.test.", &[ip(20)], Denial::Unsigned, "* TXT \"x\"\n");
         plan.zone("mine.test.", &[ip(21)], Denial::Unsigned, "* TXT \"x\"\n");
@@ -226,6 +237,7 @@ fn x5_slow_lookups_of_several_clients_do_not_keep_old_caches() {
 /// A lookup can take many replies.
 #[test]
 fn x3_one_lookup_does_not_take_many_large_replies() {
+    let _turn = turn();
     let Some(lab) = world(altered(|seen, reply| {
         if seen.name.contains("deep") {
             let name = reply.queries[0].name().clone();
@@ -306,7 +318,7 @@ fn x7_shapes_of_replies() {
     type Shape = fn(&Name, &mut Message, usize);
     let mixed: Shape = |name, reply, count| {
         let is_small = name.to_ascii().to_lowercase().contains('0');
-        reply.answers = vec![strings(name, if is_small { 280 } else { count })];
+        reply.answers = vec![strings(name, if is_small { 350 } else { count })];
     };
     let strings: Shape = |name, reply, count| reply.answers = vec![strings(name, count)];
     let nothing: Shape = |_, _, _| {};
@@ -348,7 +360,7 @@ fn x7_shapes_of_replies() {
             "strings",
             Denial::Unsigned,
             "* TXT x",
-            &[280, 4_500],
+            &[350, 4_500],
             None,
             strings,
         ),
@@ -357,7 +369,7 @@ fn x7_shapes_of_replies() {
             "aliases",
             Denial::Unsigned,
             "* TXT x",
-            &[25, 400],
+            &[31, 400],
             None,
             aliases,
         ),
@@ -373,7 +385,7 @@ fn x7_shapes_of_replies() {
             "types",
             Denial::Unsigned,
             "* TXT x",
-            &[900, 15_000],
+            &[1_125, 15_000],
             None,
             types,
         ),
@@ -381,7 +393,7 @@ fn x7_shapes_of_replies() {
             "signatures",
             Denial::Nsec,
             "* TXT x",
-            &[30, 400],
+            &[37, 400],
             None,
             signatures,
         ),
