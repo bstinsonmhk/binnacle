@@ -8,7 +8,7 @@ Choices that shape the project. The first list describes the code today. **Every
 - **First target:** a k3s cluster of ordinary x86 mini PCs. The arm64 image is built as well, and gets a short test in an emulator. No speed is promised for small boards such as the Raspberry Pi.
 - **Recursion:** Hickory DNS, behind an interface of our own so that it can be replaced. Its recursive resolver is labelled experimental.
 - **DNSSEC cryptography:** `ring` rather than `aws-lc-rs`. It cross-compiles to arm64 with only a C compiler. It is also smaller: a minimal validating resolver was 2.8 MB with `ring` and 5.0 MB with `aws-lc-rs` (amd64, December 2026).
-- **Settings:** environment variables hold listen addresses, the instance name and the log filter. Flags hold the client list, everything about blocking, what the query log keeps, and test options. Blocklists, allowed names, the state directory and the switch of the query log can be given either way until the seed file exists.
+- **Settings:** environment variables hold listen addresses, the instance name and the log filter. Flags hold the client list, everything about blocking, what the query log keeps, and test options. Blocklists, allowed names, the state directory, the switch of the query log and the settings of the cache can be given either way until the seed file exists.
 - **Blocking:** hosts files match exact names. Plain lists of domains match the name and everything under it, because their authors leave subdomains out. Each list can override this. Allows are exact, or cover everything under a name if written `*.example.com`, and always win. Alias targets are not checked.
 - **Blocked answers:** the null address for A and AAAA and an empty answer for other types, or NXDOMAIN if configured, with a TTL of 2 seconds. DS and DNSKEY queries are answered normally, so that clients which validate can check names that are not blocked in the same zone. Negative ones carry an SOA record, or clients would not keep them at all.
 - **How long answers are kept:** as long as their TTL says, but at most a day, so that a mistake which its owner has corrected does not stay longer. There is no minimum unless you set one, and it cannot be more than 5 minutes: names that move on purpose, for failover or with a dynamic address, have short TTLs, and a longer minimum would keep a home on a dead address. It never applies to names that do not exist.
@@ -23,6 +23,7 @@ Choices that shape the project. The first list describes the code today. **Every
 - **`Containerfile` and `.containerignore`,** the names that do not belong to one tool. Docker does not read the second, so `.dockerignore` is a link to it.
 - **Rust comes from rustup,** not from Red Hat's packages, so that the image is built with the version that CI tests. Dependabot does not see that version, so it is raised by hand, in the Containerfile and in `ci.yml` together.
 - **Tests:** whatever needs the internet or a container runtime runs in GitHub Actions. Everything else runs anywhere.
+- **Performance target (decision 64):** measured on the standard GitHub Actions runner (ubuntu-24.04, 4 vCPU). At least 60,000 cached queries a second with no more than 0.1% lost, and p99 latency under 0.25 ms at 10,000 queries a second. The regression gate compares against a baseline for the same CPU model. It becomes a required check ("Performance result") once the gate is calibrated, and not before 2027-01-04; until then a miss is advisory.
 - **Licence:** MIT.
 
 ## Planned
@@ -37,5 +38,4 @@ Choices that shape the project. The first list describes the code today. **Every
 - **DNS over HTTPS in a cluster:** Traefik will handle TLS and speak plain HTTP/2 to the pod. The binary will also be able to serve TLS itself.
 - **DNS over TLS and DNS over QUIC:** not in the first version.
 - **Log export:** Graylog will be the tested target.
-- **Performance target (decision 64):** measured on the standard GitHub Actions runner (ubuntu-24.04, 4 vCPU). At least 60,000 cached queries a second with no more than 0.1% lost, and p99 latency under 0.25 ms at 10,000 queries a second. The regression gate compares against a baseline for the same CPU model. It becomes a required check ("Performance result") once the gate is calibrated, and not before 2027-01-04; until then a miss is advisory.
 - **Helm chart:** it will be called `binnacle-dns`.
