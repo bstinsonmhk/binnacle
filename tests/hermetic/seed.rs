@@ -514,6 +514,64 @@ fn a_broken_file_changes_nothing_and_is_reported() {
     assert_eq!(logged(server, "the last good copy of it is"), 1);
 }
 
+/// As when somebody deletes the `ConfigMap`, or a mount goes away.
+#[test]
+fn a_file_that_is_gone_changes_nothing() {
+    let files = Files::new();
+    let path = files.write("seed.yaml", &nas("10.0.0.1"));
+    let state = files.directory("state");
+    let settings = Settings::new()
+        .state_without_log(&state)
+        .arg(format!("--seed={path}"));
+    let Some(lab) = start(settings.clone().launch()) else {
+        return;
+    };
+    let copy = state.join("seed/last-good.yaml");
+    eventually("the copy is there", || {
+        copy.exists().then_some(()).ok_or(String::new())
+    });
+    fs::remove_file(&path).unwrap();
+    wait_for(&lab.server, "rejected", 1.0);
+    check(&lab.server, "nas.home.arpa.", A, "NoError aa 10.0.0.1");
+    drop(lab);
+
+    // It is still gone at the next start.
+    let lab = start(settings.launch()).unwrap();
+    let server = &lab.server;
+    check(server, "nas.home.arpa.", A, "NoError aa 10.0.0.1");
+    assert_eq!(logged(server, "the last good copy of it is"), 1);
+    files.write("seed.yaml", &nas("10.0.0.2"));
+    wait_for(server, "loaded", 1.0);
+    check(server, "nas.home.arpa.", A, "NoError aa 10.0.0.2");
+}
+
+/// Local names say what is in the home, so they are for the same clients as the rest.
+#[test]
+fn strangers_do_not_get_local_names() {
+    let files = Files::new();
+    let path = files.write("seed.yaml", SEED);
+    let settings = Settings::new().arg(format!("--seed={path}"));
+    // The question comes from 127.0.0.1.
+    for (client, wanted) in [("127.0.0.1", "NoError aa"), ("127.0.0.3", "Refused")] {
+        let settings = settings.clone().arg(format!("--allow-client={client}"));
+        let Some(lab) = start(settings.launch()) else {
+            return;
+        };
+        for (name, kind) in [
+            ("nas.home.arpa.", A),
+            ("10.1.168.192.in-addr.arpa.", RecordType::PTR),
+        ] {
+            for desired in [true, false] {
+                let mut request = common::question(name, kind);
+                request.metadata.recursion_desired = desired;
+                let found = summary(&lab.server.send_udp(&request));
+                assert!(found.starts_with(wanted), "{client} {name}: {found}");
+                assert_eq!(found == wanted, wanted == "Refused", "{found}");
+            }
+        }
+    }
+}
+
 /// Also if the file never changes while the server runs.
 #[test]
 fn a_good_file_is_kept_for_the_next_start() {

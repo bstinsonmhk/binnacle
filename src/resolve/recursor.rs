@@ -44,8 +44,8 @@ struct Entries {
 /// A zone's name servers take more room than the reply that lists them, so there are
 /// fewer of those. One that had to make room is put together again from that reply.
 const MANY: Entries = Entries {
-    responses: 2_048,
-    validations: 4_096,
+    responses: 1_600,
+    validations: 3_200,
     name_servers: 256,
 };
 
