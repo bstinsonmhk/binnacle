@@ -29,6 +29,7 @@ What the binary accepts, limits and reports today. For how to use it, start with
 | `--anonymise-clients` | Shorten client addresses in the log and in events to their network: `/24` for IPv4, `/48` for IPv6 |
 | `--serve-stale SECONDS` | How long after it expires an answer may still be used if there is no fresh one. 0 never does. Default: 86400, one day. See [Expired answers](#expired-answers). |
 | `--prefetch` | Look up a name again when it is asked for shortly before its answer expires. Off by default. See [Refreshing early](#refreshing-early). |
+| `--cache-max-mib N`, `--cache-min-ttl SECONDS`, `--cache-max-ttl SECONDS`, `--cache-max-negative-ttl SECONDS`, `--cache-max-failure-ttl SECONDS` | How much the cache holds, and for how long. See [Cache](#cache). |
 | `--root-hints FILE` | Testing: zone file with the addresses of the root servers to start from |
 | `--trust-anchor FILE` | Testing: DNSKEY records to trust instead of the built-in root keys |
 | `--upstream-port PORT` | Testing: port of every authoritative server. Needs both flags above. |
@@ -40,7 +41,7 @@ A hidden flag, `--worker-threads N`, exists for benchmarks.
 
 Clients allowed by default: `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `::1/128`, `fc00::/7` and `fe80::/10`.
 
-Seven environment variables do the same as flags. `BINNACLE_BLOCKLISTS` and `BINNACLE_ALLOW` hold any number of entries, separated by spaces or commas, and add to those of the flags. (Write a comma inside a URL as `%2C`.) `BINNACLE_STATE_DIR`, `BINNACLE_INSTANCE_NAME` and `BINNACLE_SERVE_STALE` count only if their flag is not given. `BINNACLE_QUERY_LOG` and `BINNACLE_PREFETCH` are `true` or `false`, and `--query-log` and `--prefetch` win.
+These environment variables do the same as flags. `BINNACLE_BLOCKLISTS` and `BINNACLE_ALLOW` hold any number of entries, separated by spaces or commas, and add to those of the flags. (Write a comma inside a URL as `%2C`.) `BINNACLE_STATE_DIR`, `BINNACLE_INSTANCE_NAME`, `BINNACLE_SERVE_STALE` and those for the [cache](#cache) count only if their flag is not given. `BINNACLE_QUERY_LOG` and `BINNACLE_PREFETCH` are `true` or `false`, and `--query-log` and `--prefetch` win.
 
 A misspelled environment variable is ignored without a message. The log shows at startup which addresses are in use.
 
@@ -104,7 +105,7 @@ The saved copies are in `blocklists` below the state directory. A file for a lis
 
 ## Limits
 
-They are constants in the code. None can be configured yet. "One client" means one IPv4 address, or one IPv6 `/64` network.
+They are constants in the code. None of these can be configured yet. "One client" means one IPv4 address, or one IPv6 `/64` network.
 
 | Limit | Value | Beyond it |
 | --- | --- | --- |
@@ -113,6 +114,8 @@ They are constants in the code. None can be configured yet. "One client" means o
 | Time for one lookup | 5 seconds | SERVFAIL |
 | Queries to name servers for one lookup | 128 | SERVFAIL |
 | Records in one reply from a name server | 500 | SERVFAIL |
+| Size of one reply from a name server | 256 KiB in memory, by estimate (see below) | SERVFAIL |
+| Addresses of a name server that has to be looked up, for each of IPv4 and IPv6 | 8 | as if it had none; asking for the name itself still gives all of them |
 | Signed zones above one name | 10 | SERVFAIL |
 | Aliases (CNAME) in a chain | 12 | SERVFAIL |
 | UDP queries being answered | 4,096, and 512 for one client | dropped |
@@ -123,25 +126,61 @@ They are constants in the code. None can be configured yet. "One client" means o
 
 Clients that ask the same question at the same time share one lookup. It counts for the client that started it.
 
+The size of a reply is what its records take in memory, not on the wire. For records made of very many tiny strings that is up to about 24 times as much. So a TXT record with thousands of one-letter strings can be refused, even if it is valid. Ordinary records stay far below the limit.
+
+**How long a first lookup takes:** at most 5 round trips to name servers, one after another, for a signed name three zones deep with nothing in the cache. So if a name server takes 50 ms to answer, that is about a quarter of a second. This is not the number of queries: many are sent side by side, so 5 round trips take about 12 queries in total. Each zone further down adds one round trip and about 3 queries. A slow or silent name server adds to this.
+
+A zone with more than 13 name servers still resolves, but looking it up can take a few more queries. Of the addresses that come with a list of name servers, the first 64 are used.
+
+A name server is treated differently from an ordinary name. If a name server's address has to be looked up on its own and the name has more than 8 addresses of a type, that name server is skipped, as if it had none. In the rare case where every name server of a zone has to be looked up and each has more than 8 addresses, the zone fails to resolve. The name itself can still be looked up and returns all its addresses; the limit applies only when the name is being used as a name server.
+
 ## Cache
+
+Answers are kept for as long as their TTL says, within these limits. Times are in seconds. Each flag has a variable with the same name, such as `BINNACLE_CACHE_MAX_TTL`, which counts only if the flag is not given.
+
+| Setting | Default | Range | Why this default |
+| --- | --- | --- | --- |
+| `--cache-max-mib` | 32 MiB | 1 to 65,536 | Room for about 20,000 ordinary answers. In a simulation of a home with 100,000 queries a day, more room gained nothing. A quarter of it lost 2 points of hit rate. |
+| `--cache-min-ttl` | 0 | 0 to 300 | Does what the owner of a name asked for. Short TTLs often mean that an address is about to move, so more than five minutes is refused. Unbound has the same default. |
+| `--cache-max-ttl` | 86400, one day | 1 to 604,800 | A wrong answer that its owner has corrected is gone after a day. Unbound and PowerDNS have the same default, BIND a week. |
+| `--cache-max-negative-ttl` | 900, 15 minutes | 0 to 86,400 | For "does not exist". A home notices the wait more than the extra lookups. See [Names that do not exist](#names-that-do-not-exist). Unbound and PowerDNS allow an hour, BIND three. |
+| `--cache-max-failure-ttl` | 30 | 1 to 300 | Longest pause before a name that keeps failing is tried again. The first is 5 seconds (or this, if it is less), and each is twice the one before. |
+| `--serve-stale` | 86400, one day | 0 or more | See [Expired answers](#expired-answers) |
+| `--prefetch` | off | | See [Refreshing early](#refreshing-early) |
+
+These are fixed:
 
 | What | Value |
 | --- | --- |
-| Memory budget | 32 MiB, by estimate. Allow about 55 MB in the worst case. |
 | Largest answer that is kept | 64 KiB, by estimate |
-| Longest time an answer is kept | 1 day |
-| Longest time "does not exist" is kept | 15 minutes |
+| "Does not exist" without an SOA record, which would say for how long | 5 seconds |
 | Data that failed validation | 10 seconds |
-| Failed lookups | 5 seconds, doubling to 30 seconds if the name keeps failing |
+| TTL of an expired answer | at most 30 seconds, as RFC 8767 recommends |
+| Memory for remembered failures | 2 MiB |
 
-Otherwise answers are kept for as long as their TTL says. Remembered failures have 2 MiB of their own. Hickory's internal caches come on top. They are limited by number of entries, not by bytes.
+- **The minimum does not apply to "does not exist",** only to answers.
+- **An answer with a TTL of 0 is not kept.** Clients that ask at the same time share one lookup, but the next one starts another. If one of your names is asked for all the time and has such a TTL, `--cache-min-ttl 1` limits that to one lookup a second.
+- **The TTL that clients see counts down** and is at least 1 while an answer is fresh, unless it was 0 from the start.
+- **If the cache is full,** answers that are asked for often stay, and a name that was asked for once makes room. The TTL plays no part in that.
+
+**Memory:** the budget covers the answers, by estimate, and is never exceeded. Because freed memory is not always returned, allow twice the budget: with 32 MiB and hostile answers, the process grew by up to 59 MiB. The resolver's own caches come on top. They hold a fixed number of replies: many small ones and, apart from those, a few large ones. In our tests with hostile name servers and up to 240 lookups in progress, from one client or from several, the whole process took at most about 260 MiB with the default budget and no blocklists. That is a measurement on x86-64, not a proven limit: if every cache were full of the largest entries that it accepts, all at once, it would be about 900 MiB by our arithmetic.
+
+### Names that do not exist
+
+**If a name is found missing, that is remembered for up to 15 minutes.** The same goes for a name that exists but has no record of the type asked for.
+
+For example, you open `wiki.example.com` before its public DNS record exists, and create the record a minute later. Until 15 minutes after the first lookup, Binnacle can still answer that there is no such name. After that it asks again and finds the record. If you create the record before anybody asks for it, there is no wait.
+
+- **A zone's own shorter limit wins.** It is the smaller of the TTL of the zone's SOA record and the last number in that record. With 300 there, the wait is at most 5 minutes. A longer one is cut to 15 minutes.
+- **To change it,** use `--cache-max-negative-ttl SECONDS` or `BINNACLE_CACHE_MAX_NEGATIVE_TTL`. A lower value means a shorter wait and more lookups of missing names. With 0, nothing of this kind is remembered.
+- **To end the wait now,** restart Binnacle. That empties the whole cache.
 
 ### Expired answers
 
 If name servers cannot be reached, an answer that has expired is often better than none. So Binnacle keeps answers for a day after they expire (`--serve-stale`), and works like this:
 
 - **A fresh lookup always comes first.** The old answer is used only if the lookup fails or takes more than 1.8 seconds. A slow lookup goes on, and its result is used from then on.
-- After a failure, the old answer is given at once, until the next attempt 5 to 30 seconds later.
+- After a failure, the old answer is given at once, until the next attempt 5 to 30 seconds later (`--cache-max-failure-ttl`).
 - The old answer has a TTL of at most 30 seconds. It is not marked as validated (no AD bit), and clients that use EDNS are told that it is stale (extended error 3).
 - **It never replaces an answer that fails validation.** That is SERVFAIL, and the old answer is dropped.
 
@@ -200,7 +239,7 @@ Requests that are refused without a lookup are not in the log, only in `binnacle
 | The directory cannot be written, or the disk is full | One error in the log, `binnacle_query_log_up` is 0, and it is tried again, at least every 30 seconds |
 | The file is damaged | It is renamed to `query-log.sqlite3.corrupt`, replacing an earlier one, and a new log starts. The renamed file is deleted after the retention time, or earlier if both together exceed the size limit. |
 | The file is from a newer version, or not a query log | It is left alone, and there is no log until you move it away |
-| The file is deleted while the server runs | A new one starts within about 10 seconds |
+| The file is deleted while the server runs | A new one starts within about 10 seconds. If the `-wal` or `-shm` file beside it is deleted, other programs may miss queries, or fail to open the log, for about as long. Then everything is there again, but a program that had the log open all the time has to open it again. |
 
 The directory must be on a local file system: SQLite's write-ahead log does not work over NFS or SMB. `--anonymise-clients` applies to new queries. It does not change what is already stored. If you turn the log off, the file stays as it is until you delete it.
 

@@ -148,7 +148,7 @@ fn source(name: &str, value: &str, number: usize) -> Result<Source, ConfigError>
         .map_err(|error| invalid(name, &format!("list number {number}"), error))
 }
 
-fn number<T>(flag: &str, value: &str, min: T, max: T) -> Result<T, ConfigError>
+pub(super) fn number<T>(flag: &str, value: &str, min: T, max: T) -> Result<T, ConfigError>
 where
     T: std::str::FromStr<Err: std::fmt::Display> + PartialOrd + std::fmt::Display,
 {

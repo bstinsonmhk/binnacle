@@ -42,13 +42,13 @@ mod store;
 mod testing;
 mod weight;
 
+pub(crate) use weight::weigh_records;
+
 use std::time::Duration;
 
 pub use self::resolver::{Answer, AnswerError, CacheLookup, CachingResolver};
-use crate::{config::CacheConfig, resolve::ResolveCounts};
+use crate::resolve::ResolveCounts;
 
-/// Memory for stored replies.
-pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
 /// Resolutions in progress before new questions are refused. Clients waiting
 /// for the same resolution count once; cached answers do not count at all.
 pub const MAX_RESOLUTIONS: usize = 256;
@@ -61,44 +61,6 @@ pub const MAX_RESOLUTIONS_PER_CLIENT: usize = 64;
 pub const MAX_WAITING: usize = 4096;
 /// The longest a resolution may run, and the longest a client waits for one.
 pub const RESOLVE_DEADLINE: Duration = Duration::from_secs(5);
-
-/// How long answers are used. An operator chooses what is in [`CacheConfig`]; only
-/// tests change the rest.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct CachePolicy {
-    /// Memory budget for stored replies.
-    max_bytes: u64,
-    /// Raises shorter positive TTLs to this. Zero honours the zone owner.
-    min_ttl: Duration,
-    /// Lowers longer positive TTLs to this.
-    max_ttl: Duration,
-    /// Lowers longer negative TTLs to this.
-    max_negative_ttl: Duration,
-    /// How long after expiry a reply may still be used when resolution fails or is
-    /// slow. Zero turns stale answers off.
-    serve_stale_for: Duration,
-    /// Refresh replies that are asked for in the last tenth of their life.
-    prefetch: bool,
-}
-
-impl Default for CachePolicy {
-    fn default() -> Self {
-        CacheConfig::default().into()
-    }
-}
-
-impl From<CacheConfig> for CachePolicy {
-    fn from(config: CacheConfig) -> Self {
-        Self {
-            max_bytes: MAX_BYTES,
-            min_ttl: Duration::ZERO,
-            max_ttl: Duration::from_secs(86_400),
-            max_negative_ttl: Duration::from_secs(900),
-            serve_stale_for: config.serve_stale,
-            prefetch: config.prefetch,
-        }
-    }
-}
 
 /// Counters since start, and current sizes. For `/metrics`.
 ///
@@ -146,24 +108,9 @@ mod tests {
     /// so they would follow a slip of the finger instead of catching it.
     #[test]
     fn the_limits_are_the_agreed_ones() {
-        assert_eq!(MAX_BYTES, 33_554_432);
         assert_eq!(MAX_RESOLUTIONS, 256);
         assert_eq!(MAX_RESOLUTIONS_PER_CLIENT, 64);
         assert_eq!(MAX_WAITING, 4_096);
         assert_eq!(RESOLVE_DEADLINE.as_millis(), 5_000);
-        let policy = CachePolicy::default();
-        assert_eq!(policy.max_bytes, MAX_BYTES);
-        assert_eq!(policy.serve_stale_for.as_secs(), 86_400);
-        assert!(!policy.prefetch && policy.min_ttl.is_zero());
-    }
-
-    #[test]
-    fn the_operators_choices_are_used() {
-        let policy = CachePolicy::from(CacheConfig {
-            serve_stale: Duration::from_secs(60),
-            prefetch: true,
-        });
-        assert_eq!(policy.serve_stale_for.as_secs(), 60);
-        assert!(policy.prefetch);
     }
 }

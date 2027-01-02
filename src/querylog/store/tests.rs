@@ -365,6 +365,37 @@ fn a_lower_limit_shrinks_the_file() {
     assert!(kept > 20_000, "{kept}");
 }
 
+/// Emptying the write-ahead log waits for the disk. Done for every 500 rows, shrinking
+/// took several times as long on a slow disk, and nothing is logged meanwhile.
+#[test]
+fn shrinking_does_not_wait_for_the_disk_every_time() {
+    let directory = Directory::new();
+    let mut store = Store::open(&directory.log()).unwrap();
+    for batch in 0..150 {
+        let first = batch * 1000;
+        let records = (first..first + 1000).map(|n| record(&format!("host-{n}.test."), at(n)));
+        store.write(&run(), &events(first, records), false).unwrap();
+    }
+    let small = limits(30, 16 * 1024 * 1024);
+    assert!(store.usage().unwrap().file_bytes > small.max_bytes * 5 / 4);
+    let (mut rounds, mut emptied, mut before) = (0, 0, u64::MAX);
+    loop {
+        let more = store.maintain(at(150_000), true, &small).unwrap().more;
+        // A round writes something, so a shorter one was emptied in between.
+        let wal = store.usage().unwrap().wal_bytes;
+        emptied += u32::from(wal < before);
+        before = wal;
+        rounds += 1;
+        if !more {
+            break;
+        }
+    }
+    eprintln!("emptied {emptied} times in {rounds} rounds");
+    assert!(rounds > 100, "{rounds}");
+    assert!(emptied < rounds / 5, "{emptied} times in {rounds} rounds");
+    assert!(store.usage().unwrap().file_bytes <= small.max_bytes);
+}
+
 #[test]
 fn a_damaged_log_stays_until_it_is_old_or_in_the_way() {
     let directory = Directory::new();

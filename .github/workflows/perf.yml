@@ -1,0 +1,155 @@
+# Measures how fast the shipped binary answers, on the machine that the README's
+# target names. See docs/testing.md. Limits are in ci/perf/thresholds.json; until
+# "enforce" is true there, slowness only warns. Red are a crash, failed queries, and a
+# run in which no machine could give a verdict.
+name: Performance
+
+on:
+  workflow_dispatch:
+  # Not the milestone branches (claude/m4-...): the runs are collected to set the target,
+  # so they have to be of the same line of work, and each push takes six machines. When
+  # milestone 3 is on main, name the branch of milestone 4 here instead.
+  push:
+    branches: [claude/eloquent-goodall-l1un1i]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Only a pull request's older run is cancelled. Every run of a push is wanted, to
+# learn how much the runners differ.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep in step with ci.yml.
+  RUST_VERSION: 1.100.1
+
+jobs:
+  # Once, so that all measurements are of the same binary. Skipped for a pull request
+  # from the development branch, because the push has already run this. "Performance
+  # result" waits for that run.
+  build:
+    if: >-
+      github.event_name != 'pull_request'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || github.head_ref != 'claude/eloquent-goodall-l1un1i'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            . -> target/perf-build
+      - run: ci/perf/run.sh build
+      # In an archive, because an artifact does not keep the permission to run.
+      - run: tar --create --file perf.tar target/perf/binnacle-dns target/perf/suite
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-build
+          path: perf.tar
+          retention-days: 7
+
+  measure:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each on a machine of its own, to collect enough runs for the limits. One is
+        # enough once they are enforced.
+        run: ${{ fromJSON(github.event_name == 'pull_request' && '[1]' || '[1, 2, 3, 4, 5]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: perf-build
+      - run: tar --extract --file perf.tar
+      # Only for the cross-check, which is left out without it.
+      - name: Install dnsperf
+        continue-on-error: true
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends dnsperf
+      - name: Measure
+        run: ci/perf/run.sh measure "result-$RUN.json"
+        env:
+          RUN: ${{ matrix.run }}
+      # Whether an inconclusive run matters depends on the others: see the last job.
+      - name: Judge
+        run: |
+          code=0
+          ci/perf/judge.py judge "result-$RUN.json" || code=$?
+          [ "$code" = 75 ] || exit "$code"
+        env:
+          RUN: ${{ matrix.run }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: perf-result-${{ matrix.run }}
+          path: result-*.json
+          if-no-files-found: ignore
+
+  noise:
+    name: How much the runs differ
+    needs: measure
+    if: ${{ !cancelled() && needs.measure.result != 'skipped' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: perf-result-*
+          merge-multiple: true
+      - run: ci/perf/judge.py noise result-*.json
+
+  # The check to require before a merge, like "CI result". It is never skipped, because
+  # GitHub counts a skipped job as passed. Green only if at least one machine gave a
+  # verdict and none failed: inconclusive is red.
+  result:
+    name: Performance result
+    needs: [build, measure]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.measure.result == 'success'
+        with:
+          pattern: perf-result-*
+          merge-multiple: true
+      - name: Judge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULTS: ${{ needs.build.result }} ${{ needs.measure.result }}
+          PULL_REQUEST_TIP: ${{ github.event.pull_request.head.sha }}
+        run: |
+          echo "build, measure: $RESULTS"
+          case "$RESULTS" in
+            "success success") ci/perf/judge.py together result-*.json ;;
+            "skipped skipped") ci/wait-for-run.sh perf.yml 60 push "$PULL_REQUEST_TIP" ;;
+            *) exit 1 ;;
+          esac

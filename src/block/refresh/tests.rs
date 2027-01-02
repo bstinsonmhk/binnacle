@@ -377,7 +377,12 @@ fn a_label_does_not_give_away_a_short_secret() {
 
 /// Reading a list is not covered by `--blocklist-timeout`, and keeps one of the two
 /// places. The largest list allowed, with text that costs the most to read.
+///
+/// How long that takes depends on the machine and on what else it does. That reading
+/// stops at a limit is tested in `parse.rs`, and that costly names are refused
+/// before they are decoded in `name.rs`, both without a clock.
 #[test]
+#[ignore = "a measurement; run it with --release on a machine that is idle"]
 fn a_list_cannot_take_long_to_read() {
     // Any valid name costs one of the two million, so these are refused at the end.
     let mut slow = String::new();

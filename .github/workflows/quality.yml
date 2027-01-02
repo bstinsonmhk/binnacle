@@ -1,0 +1,93 @@
+# How good the tests are: what they reach, and what they notice. Neither job is part of
+# "CI result", so neither can block a merge.
+name: Test quality
+
+on:
+  push:
+    branches: ["claude/**"]
+    paths: [src/**, tests/**, Cargo.lock, ci/coverage.py, ci/mutants.sh, ci/install-tool.sh, .github/workflows/quality.yml]
+  pull_request:
+    paths: [src/**, tests/**, Cargo.lock, ci/coverage.py, ci/mutants.sh, ci/install-tool.sh, .github/workflows/quality.yml]
+
+permissions:
+  contents: read
+
+# Each push to a milestone branch is looked at for what it changed, so a newer one
+# does not replace it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep in step with ci.yml.
+  RUST_VERSION: 1.100.1
+  BINNACLE_FORBID_SKIPS: "1"
+
+# Both jobs skip the milestone pull request: its commits were looked at when they were
+# pushed, and its diff is a whole milestone.
+jobs:
+  coverage:
+    name: Coverage of the cache, the pipeline and the resolver
+    if: >-
+      github.event_name == 'push'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || !startsWith(github.head_ref, 'claude/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component llvm-tools
+          rustup default "$RUST_VERSION"
+          ci/install-tool.sh cargo-llvm-cov
+      - name: Let the tests bind port 53
+        run: sudo sysctl -w net.ipv4.ip_unprivileged_port_start=53
+      # A failing test is the business of ci.yml. Some have time limits that are tight
+      # for the slower, instrumented program.
+      - run: cargo llvm-cov --locked --ignore-run-fail --json --output-path coverage.json
+      - run: ci/coverage.py coverage.json
+
+  mutants:
+    name: Mutants ${{ matrix.shard }}
+    if: >-
+      github.event_name == 'push'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || !startsWith(github.head_ref, 'claude/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each one takes about a minute, or three if no test notices.
+        shard: [0/4, 1/4, 2/4, 3/4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Find the changed lines
+        id: diff
+        env:
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # The commit is gone after a forced push, and zero for a new branch.
+          git cat-file -e "$BEFORE^{commit}" || BEFORE=origin/main
+          git diff "$BEFORE...HEAD" -- src >changes.diff
+          git diff --stat "$BEFORE...HEAD" -- src
+          if [ -s changes.diff ]; then echo any=yes >>"$GITHUB_OUTPUT"; fi
+      - name: Install Rust
+        if: steps.diff.outputs.any
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          ci/install-tool.sh cargo-mutants
+          sudo sysctl -w net.ipv4.ip_unprivileged_port_start=53
+      - name: Change them and run the tests
+        if: steps.diff.outputs.any
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: ci/mutants.sh changes.diff "$SHARD"

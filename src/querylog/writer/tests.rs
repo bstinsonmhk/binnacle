@@ -2,6 +2,7 @@ use std::{fs, io::Write as _};
 
 use prometheus_client::registry::Registry;
 use rusqlite::Connection;
+use tokio::sync::oneshot::error::TryRecvError;
 
 use super::*;
 use crate::querylog::testing::{Directory, count, events, record, run};
@@ -10,7 +11,7 @@ const PATIENCE: Duration = Duration::from_secs(20);
 
 struct Running {
     queue: Queue,
-    worker: Worker,
+    worker: Thread,
     metrics: LogMetrics,
     next: u64,
 }
@@ -30,7 +31,7 @@ impl Running {
         let (queue, worker) = start(settings, metrics.clone(), capacity).unwrap();
         Self {
             queue,
-            worker,
+            worker: Thread(Some(worker)),
             metrics,
             next: 0,
         }
@@ -52,16 +53,39 @@ impl Running {
         }
     }
 
-    fn stop(self) -> LogMetrics {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let (_, done) = self.worker.stop();
-            let _ = tokio::time::timeout(PATIENCE, done).await.expect("hangs");
-        });
+    fn stop(mut self) -> LogMetrics {
+        assert!(self.worker.stop(), "hangs");
         self.metrics
+    }
+}
+
+/// Stops the thread when dropped and waits for it, also if the test fails. Declare it
+/// after the directory: a thread that is still storing its queue when the directory
+/// goes makes a new one there.
+struct Thread(Option<Worker>);
+
+impl Thread {
+    /// Returns whether the thread has ended.
+    fn stop(&mut self) -> bool {
+        let Some(worker) = self.0.take() else {
+            return true;
+        };
+        let (_, mut done) = worker.stop();
+        let deadline = Instant::now() + PATIENCE;
+        while matches!(done.try_recv(), Err(TryRecvError::Empty)) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+}
+
+impl Drop for Thread {
+    fn drop(&mut self) {
+        // No panic here, because one may be on its way already.
+        self.stop();
     }
 }
 
@@ -234,6 +258,93 @@ fn a_deleted_log_is_started_again() {
     assert_eq!(count(&store, "SELECT count(*) FROM queries"), second + 1000);
 }
 
+/// A writer without its thread, to decide what happens in between.
+fn by_hand(path: &Path) -> Writer {
+    let settings = Settings {
+        path: path.to_owned(),
+        limits: Limits {
+            retention: Duration::from_secs(30 * 86_400),
+            max_bytes: 1 << 30,
+        },
+        anonymise: false,
+        run: run(),
+    };
+    Writer::new(settings, LogMetrics::register(&mut Registry::default()))
+}
+
+/// Stores ten queries.
+fn write_ten(writer: &mut Writer, first: u64) {
+    let names = (0..10).map(|n| record(&format!("n{n}.test."), SystemTime::now()));
+    writer.batch = events(first, names);
+    writer.write().unwrap();
+}
+
+/// What another program finds, or `None` if it cannot even open the log.
+fn seen(path: &Path) -> Option<i64> {
+    let reader = schema::open_read_only(path).ok()?;
+    let sql = "SELECT count(*) FROM query_log";
+    reader.query_row(sql, (), |row| row.get(0)).ok()
+}
+
+/// `rm query-log.sqlite3*` takes the files one by one, the database first. If the
+/// writer starts a new log in between, its other files are deleted at once.
+#[test]
+fn a_new_log_survives_the_end_of_the_deletion() {
+    for lost in [&["-wal"][..], &["-shm"], &["-shm", "-wal"]] {
+        let directory = Directory::new();
+        let path = directory.log();
+        let mut writer = by_hand(&path);
+        write_ten(&mut writer, 0);
+        fs::remove_file(&path).unwrap();
+        writer.maintain().unwrap();
+        for suffix in lost {
+            fs::remove_file(schema::beside(&path, suffix)).unwrap();
+        }
+        write_ten(&mut writer, 10);
+        writer.maintain().unwrap();
+        // While the writer goes on.
+        assert_eq!(seen(&path), Some(10), "{lost:?}");
+        write_ten(&mut writer, 20);
+        assert_eq!(seen(&path), Some(20), "{lost:?}");
+        assert_eq!(writer.metrics.errors.get(), 0);
+        // And after a restart.
+        drop(writer);
+        assert_eq!(rows(&path), 20);
+    }
+}
+
+/// Somebody was reading when the files went. Nothing is lost, but it takes until they
+/// are done.
+#[test]
+fn a_reader_only_delays_the_rescue_of_a_new_log() {
+    let directory = Directory::new();
+    let path = directory.log();
+    let mut writer = by_hand(&path);
+    write_ten(&mut writer, 0);
+    let reader = schema::open_read_only(&path).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(*) FROM queries")
+        .unwrap();
+    write_ten(&mut writer, 10);
+    fs::remove_file(schema::beside(&path, "-wal")).unwrap();
+    fs::remove_file(schema::beside(&path, "-shm")).unwrap();
+    assert!(!writer.maintain().unwrap());
+    assert!(writer.full, "nothing may be added");
+
+    drop(reader);
+    writer.maintain().unwrap();
+    assert!(!writer.full);
+    assert_eq!(seen(&path), Some(20));
+    drop(writer);
+    let store = Store::open(&path).unwrap();
+    let whole: String = store
+        .connection()
+        .query_row("PRAGMA integrity_check", (), |row| row.get(0))
+        .unwrap();
+    assert_eq!(whole, "ok");
+    assert_eq!(rows(&path), 20);
+}
+
 /// SQLite reports a database that may not grow as it does a full disk.
 #[test]
 fn a_full_disk_stops_the_log_and_loses_nothing_stored() {
@@ -385,6 +496,7 @@ fn the_size_is_capped_during_a_flood() {
         run: run(),
     };
     let (queue, worker) = start(settings, metrics.clone(), worker::QUEUE_CAPACITY).unwrap();
+    let mut worker = Thread(Some(worker));
     let started = Instant::now();
     let (mut sequence, mut largest) = (0, 0);
     while started.elapsed() < Duration::from_secs(15) {
@@ -404,7 +516,7 @@ fn the_size_is_capped_during_a_flood() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let (written, dropped) = (metrics.written.get(), metrics.dropped.get());
-    drop(worker.stop());
+    assert!(worker.stop(), "hangs");
     eprintln!("{sequence} asked, {written} written, {dropped} dropped, {largest} bytes");
     assert!(
         largest <= CAP.cast_signed() * 3 / 2,
@@ -430,6 +542,7 @@ fn the_size_is_capped_although_somebody_reads() {
     };
     let metrics = LogMetrics::register(&mut Registry::default());
     let (queue, worker) = start(settings, metrics.clone(), worker::QUEUE_CAPACITY).unwrap();
+    let mut worker = Thread(Some(worker));
     let long = "x".repeat(61);
     let mut sequence = 0;
     let mut flood = |time| {
@@ -472,5 +585,5 @@ fn the_size_is_capped_although_somebody_reads() {
     assert!(after <= CAP * 5 / 4, "{after}");
     eprintln!("wrote again within {:?}", released.elapsed());
     eprintln!("{alone} alone, {blocked} with a reader, {after} afterwards");
-    drop(worker.stop());
+    assert!(worker.stop(), "hangs");
 }

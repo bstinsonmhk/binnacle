@@ -12,7 +12,7 @@ use super::{
     clock::Clock,
     metrics::LogMetrics,
     schema::{self, StoreError},
-    store::{Limits, Store},
+    store::{Files, Limits, Store},
     worker::{self, Intake, Queue, Worker},
 };
 
@@ -57,18 +57,7 @@ pub fn start(
     worker::spawn("query-log", capacity, dropped, move |intake| {
         // Also if the thread panics.
         let _down = Down(metrics.clone());
-        Writer {
-            clock: Clock::new(&settings.path),
-            settings,
-            metrics,
-            store: None,
-            batch: Vec::new(),
-            failures: 0,
-            full: false,
-            reported_drops: 0,
-            next_notice: Instant::now(),
-        }
-        .run(intake);
+        Writer::new(settings, metrics).run(intake);
     })
 }
 
@@ -100,6 +89,20 @@ struct Writer {
 }
 
 impl Writer {
+    fn new(settings: Settings, metrics: LogMetrics) -> Self {
+        Self {
+            clock: Clock::new(&settings.path),
+            settings,
+            metrics,
+            store: None,
+            batch: Vec::new(),
+            failures: 0,
+            full: false,
+            reported_drops: 0,
+            next_notice: Instant::now(),
+        }
+    }
+
     fn run(mut self, intake: &Intake) {
         // Before the first query, so that a problem shows at startup.
         let mut again = self.round(intake, true);
@@ -211,9 +214,24 @@ impl Writer {
     /// Deletes some old queries and updates the gauges. Returns whether there are
     /// more to delete.
     fn maintain(&mut self) -> Result<bool, StoreError> {
-        if self.store.as_ref().is_some_and(Store::is_gone) {
-            tracing::warn!("the query log was deleted while it was in use; starting a new one");
-            self.store = None;
+        match self.store.as_ref().map(|store| (store.files(), store)) {
+            Some((Files::Gone, _)) => {
+                tracing::warn!("the query log was deleted while it was in use; starting a new one");
+                self.store = None;
+            }
+            // Somebody deletes the files one by one, and we started a new log in
+            // between. What is in the lost write-ahead log can still be saved.
+            Some((Files::Detached, store)) => {
+                if !store.checkpoint()? {
+                    // Not while somebody reads it. Until then, add nothing to a file
+                    // that has no name, and whose size we cannot see.
+                    self.full = true;
+                    return Ok(false);
+                }
+                tracing::warn!("a file beside the query log was deleted; opening the log again");
+                self.store = None;
+            }
+            Some((Files::Intact, _)) | None => {}
         }
         let store = open(&mut self.store, &self.settings.path)?;
         let now = SystemTime::now();

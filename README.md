@@ -4,7 +4,7 @@ Binnacle (`binnacle-dns`) is a DNS server written in Rust. Today it is a caching
 
 **Why another one?** Most homelab DNS servers are built around one primary. To run two, you copy the primary's settings to a replica, with a built-in feature or a separate tool. Binnacle is meant to run as several equal instances that use one shared store of records, with no primary.
 
-**That shared part is not built yet.** Milestone 1 of 9, the resolver, is done. Blocking and the query log, which make up milestone 2, work and are being reviewed. An instance today knows nothing about any other instance and serves no local names.
+**That shared part is not built yet.** Milestones 1 to 3 of 11 are built: the resolver, blocking with the query log, and settings for the cache with a speed target. An instance today knows nothing about any other instance and serves no local names.
 
 ## Should you use it?
 
@@ -22,11 +22,11 @@ Even once Binnacle is finished, these remain the better choice if one server is 
 - DNSSEC validation, always on.
 - Blocking names from lists that you name, with exceptions. Nothing is blocked by default.
 - A log of all queries in an SQLite file, and as JSON on stdout. Both are off by default.
-- A cache in memory.
+- A cache in memory. It also remembers for up to 15 minutes that a name [does not exist](#a-name-you-have-just-created).
 - A list of networks whose clients are answered. Everybody else is refused.
 - Limits on the work that one client or one query can cause.
 - Prometheus metrics and health endpoints.
-- A container image for amd64 and arm64. The first target is a k3s cluster of ordinary x86 mini PCs; the arm64 image only gets a short test. Build it yourself for now; published ones start with version 0.2.0.
+- A container image for amd64 and arm64. The first target is a k3s cluster of ordinary x86 mini PCs; the arm64 image only gets a short test. It is published as `ghcr.io/bstinsonmhk/binnacle-dns`, starting with version 0.2.0.
 
 ## Quick start
 
@@ -71,16 +71,15 @@ dig @127.0.0.1 -p 5300 www.googleadservices.com    # listed but allowed: a real 
 
 ### In a container
 
-Build the image, then start it with a blocklist, a query log and a volume to keep both:
+Start the published image with a blocklist, a query log and a volume to keep both:
 
 ```sh
-docker build -f Containerfile -t binnacle-dns .     # or: podman build -t binnacle-dns .
 docker run -d --name binnacle \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   -p 192.168.1.10:53:1053/udp -p 192.168.1.10:53:1053/tcp \
   -p 127.0.0.1:8080:8080 \
   -v binnacle-state:/state \
-  binnacle-dns \
+  ghcr.io/bstinsonmhk/binnacle-dns:0.3.0 \
   --state-dir /state \
   --blocklist https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts \
   --query-log
@@ -88,6 +87,7 @@ docker run -d --name binnacle \
 
 Replace `192.168.1.10` with the address of your machine. Flags for Binnacle go after the image name. Leave out `--query-log` if you do not want a [record of who looks up what](#logs-and-privacy). Without any of the last three flags, the container only resolves names and stores nothing.
 
+- To build the image yourself, run `docker build -f Containerfile -t binnacle-dns .` or `podman build -t binnacle-dns .`, and use `binnacle-dns` as the image name.
 - Inside the container, Binnacle listens on port 1053, runs as user 65532 and needs no capabilities.
 - If you mount a directory of your own instead of a named volume, that user must be able to write to it: `sudo chown 65532 DIRECTORY`.
 - The image is based on Red Hat's Universal Base Image 9. On amd64 it needs a processor with the x86-64-v2 instructions, which some very old or small ones lack.
@@ -117,7 +117,15 @@ There is no Helm chart yet.
 | `BINNACLE_PREFETCH` | `true` looks up a name again when it is asked for shortly before its answer expires, like `--prefetch` | `false` |
 | `RUST_LOG` | What to log, to stderr | `info` |
 
-The flags for normal use are `--allow-client` (see [Exposing it safely](#exposing-it-safely)) `--serve-stale` and `--prefetch` (see [the cache](docs/reference.md#cache)), and those for [blocking](#blocking) and the [query log](#logs-and-privacy). `binnacle-dns --help` lists them all. The ones it calls "for testing" are not for home use. Every flag, limit and metric is in [docs/reference.md](docs/reference.md).
+The flags for normal use are `--allow-client` (see [Exposing it safely](#exposing-it-safely)), `--serve-stale`, `--prefetch` and limits on size and TTLs (see [the cache](docs/reference.md#cache), also for their variables), and those for [blocking](#blocking) and the [query log](#logs-and-privacy). `binnacle-dns --help` lists them all. The ones it calls "for testing" are not for home use. Every flag, limit and metric is in [docs/reference.md](docs/reference.md).
+
+### A name you have just created
+
+**A name that was found missing is remembered as missing for up to 15 minutes.** Say you open `wiki.example.com`, notice that it has no public DNS record, and create one a minute later. Binnacle can go on saying that the name does not exist until 15 minutes after you first asked. If the zone sets a shorter time, that applies.
+
+To wait less, start Binnacle with `--cache-max-negative-ttl 60` or set `BINNACLE_CACHE_MAX_NEGATIVE_TTL=60`, in seconds. Missing names are then looked up more often. To stop waiting right now, restart Binnacle, which empties the cache.
+
+### Listen addresses
 
 The default DNS address is IPv4 only. For IPv6, list an IPv6 address as well, such as `192.168.1.10:53,[fd00::10]:53`.
 
@@ -205,7 +213,7 @@ There is no handling of local names yet. Names such as `nas.lan` are looked up o
 
 ### Memory
 
-The cache has a budget of 32 MiB. The budget rests on an estimate, so allow about 55 MB for the cache if somebody fills it with hostile data. Blocklists take about 28 MB for a million names, and more while a list is being refreshed. The rest of the process comes on top.
+Answers in the cache take at most 32 MiB by estimate. Allow twice that, because freed memory is not always returned. `--cache-max-mib` changes the budget. The resolver has caches of its own, for which another 100 MiB is enough in normal use, and 200 MiB if you do not trust everybody who can ask. Blocklists take about 28 MB for a million names, and more while a list is being refreshed. The rest of the process comes on top.
 
 ## DNSSEC
 
@@ -221,21 +229,43 @@ Known limits:
 - When name servers fail or are slow, answers that expired up to a day ago are used in their place ("serve stale"). They are marked as stale and not as validated. So somebody who can block a domain's name servers can keep an old answer in use for that day. `--serve-stale 0` turns this off. An answer that fails validation is never replaced by an old one. [More](docs/reference.md#expired-answers)
 - Name servers on private addresses are never asked, so an internal zone served by another machine at home does not resolve.
 
+## Speed
+
+**Target:** on a standard GitHub-hosted runner (`ubuntu-24.04`, 4 virtual processors, 16 GB), with a million blocked names loaded, Binnacle answers at least **60,000 cached queries per second** with at most 0.1% lost, and at 10,000 per second 99% of the answers take **less than 0.25 ms**.
+
+The first 25 measurements all met it: each reached at least 90,000 per second, and the slowest had 99% of the answers within 0.18 ms. Missing the target does not fail a build yet. That is planned for January 2027.
+
+**What a home needs is far less.** We estimate that 50 devices ask about 5 questions a second on average, and a few hundred in the busiest second. Somebody who waits for a page notices tens of milliseconds, so a few for an answer from the cache are enough. The first question for a name takes longer, because name servers on the internet have to be asked.
+
+**How it is measured.** `ci/perf/run.sh` starts the release build and sends it queries from 50 addresses at fixed times, whether or not earlier ones are answered, so that a pause counts against every query that falls into it. The runner's 4 virtual processors are two physical cores with two threads each. Binnacle gets one of the cores. The load and the fake name servers get the other.
+
+**What it does not cover:**
+
+- Your network. Everything runs on one machine, without a cable or Wi-Fi in between.
+- The internet. The fake name servers answer after a fixed time.
+- The speed of looking up names that are not in the cache, and of checking DNSSEC signatures. Both are measured, but the results vary too much to notice that this code became slower.
+- The container and k3s, which are not part of the measurement.
+- **The hardware it is meant for:** a k3s cluster of ordinary x86 mini PCs. We have not measured on one, and the runner is only a stand-in that everybody can use. We promise no speed for small ARM boards such as the Raspberry Pi.
+
+[docs/testing.md](docs/testing.md#performance) has the details.
+
 ## Roadmap
 
-Milestones 1 and 2 exist. Everything below them is a plan and may change.
+Milestones 1 to 3 exist. Everything below them is a plan and may change.
 
 | | Milestone | State |
 | --- | --- | --- |
 | 1 | **Resolver core:** recursion, DNSSEC, cache, metrics | done |
-| 2 | **Blocking and query log:** blocklists, allowlist, a log of queries | works, being reviewed |
-| 3 | **Caching and performance:** tuned defaults and an enforced speed target | not built |
+| 2 | **Blocking and query log:** blocklists, allowlist, a log of queries | done |
+| 3 | **Caching and performance:** tuned defaults and an enforced speed target | built, but missing the target does not fail a build yet |
 | 4 | **Local zone and deployment:** a configuration file kept in Git ("seed file"), local names, Helm chart for k3s | not built |
 | 5 | **Encrypted transport:** DNS over HTTPS for clients, and forwarding to other resolvers over it | not built |
-| 6 | **Web interface:** query log, allowing a blocked name, local records | not built |
-| 7 | **MCP server:** lets AI agents read statistics and make limited, attributed changes | not built |
-| 8 | **Log export:** events to Graylog and other collectors | not built |
-| 9 | **Release:** install guide, published chart | not built |
+| 6 | **Runtime layer and JSON API:** allow a blocked name for a time or add a local record on every instance, and export the changes for Git | not built |
+| 7 | **Web interface:** the same in a browser, with the query log | not built |
+| 8 | **MCP server:** lets AI agents read statistics and make limited, attributed changes | not built |
+| 9 | **Log export:** events to Graylog and other collectors | not built |
+| 10 | **Release:** install guide, published chart | not built |
+| 11 | **1.0 readiness:** no new features, but a long run on a real cluster and other checks before version 1.0 | not built |
 
 Milestone 4 is planned to be the first with local names and a k3s install.
 

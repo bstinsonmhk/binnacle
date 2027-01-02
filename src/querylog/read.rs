@@ -188,6 +188,9 @@ impl From<rusqlite::Error> for ReadError {
 
 /// A read-only connection to the log. Costs little to open. Open a new one after an
 /// error, because the writer may have replaced the file.
+///
+/// Do not keep one for long: if the files are deleted, it goes on with the old ones,
+/// and an open one can keep the writer in this process from starting anew.
 pub struct LogReader {
     connection: Connection,
     clock: Arc<Clock>,

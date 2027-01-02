@@ -1,7 +1,10 @@
 //! Secure, insecure or bogus: the verdict on data as real servers send it, and
 //! on zones that are broken. Forged responses are in the `attacks` module.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use hickory_proto::{
     dnssec::{
@@ -22,6 +25,7 @@ use crate::{
 const A: RecordType = RecordType::A;
 const AAAA: RecordType = RecordType::AAAA;
 const TXT: RecordType = RecordType::TXT;
+const DAY: i64 = 86_400;
 const BOTH_SIGNERS: [Signer; 2] = [Signer::Here, Signer::Bind];
 
 /// Checks the same questions below `nsec.test.` and `nsec3.test.`, with zones
@@ -135,7 +139,6 @@ fn flawed_lab() -> Option<crate::fake::Lab> {
         zone.set("nosig.flawed.test.", A).sigs.clear();
 
         // Beyond any allowance for clocks that differ; Unbound's is a day.
-        const DAY: i64 = 86_400;
         let origin = name("flawed.test.");
         for (owner, from, to) in [
             ("expired", -30 * DAY, -3 * DAY),
@@ -564,4 +567,58 @@ fn h53_bogus_denials_only_for_clients_that_validate() {
         }
         lab.check_control();
     }
+}
+
+#[test]
+fn h54_a_zone_recovers_when_its_signatures_are_repaired() {
+    recovers("mended.test.", "www.mended.test.", A);
+}
+
+/// The parent's signature over the DS record counts for the whole zone, and what
+/// follows from it is remembered in several places.
+#[test]
+fn h54_a_zone_recovers_when_its_parent_signs_again() {
+    recovers("test.", "mended.test.", RecordType::DS);
+}
+
+/// While a signature by `signer` is outdated, names fail, and that costs the servers
+/// little. Once it is renewed, they are back soon.
+fn recovers(signer: &str, owner: &str, kind: RecordType) {
+    const ZONE: &str = "mended.test.";
+    const WWW: &str = "www.mended.test.";
+    /// A reply with outdated signatures is kept for 30 seconds. What it led to is
+    /// remembered for 60, and our own cache waits up to 30 before it tries again.
+    const LIMIT: Duration = Duration::from_secs(30 + 60 + 30);
+    let Some(lab) = lab(|plan| {
+        plan.zone(ZONE, &[ip(20)], Denial::Nsec, "www A 192.0.2.20");
+    }) else {
+        return;
+    };
+    let sign = |from, to| {
+        lab.net.edit(signer, |zone, key| {
+            let set = zone.set(owner, kind);
+            set.sigs = vec![key.sign(&name(signer), &set.records, from, to)];
+        });
+    };
+    sign(-30 * DAY, -3 * DAY);
+    lab.check(WWW, A, Want::ServFail);
+
+    // The failure is remembered, so asking again is no way to flood the servers.
+    let before = lab.net.total();
+    let start = Instant::now();
+    let mut asked = 0;
+    while start.elapsed() < Duration::from_secs(3) {
+        lab.check(WWW, A, Want::ServFail);
+        asked += 1;
+    }
+    let more = lab.net.total() - before;
+    assert!(asked > 20 && more <= 20, "{more} queries for {asked}");
+
+    sign(-DAY, 30 * DAY);
+    let repaired = Instant::now();
+    lab.check_within(LIMIT, WWW, A, Want::Secure(&["192.0.2.20"]));
+    eprintln!(
+        "{owner} {kind}: {more} queries for {asked} questions, back after {:?}",
+        repaired.elapsed()
+    );
 }

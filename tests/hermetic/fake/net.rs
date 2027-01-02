@@ -160,6 +160,12 @@ impl Plan {
         );
     }
 
+    /// Lets more servers answer for a zone. Its records stay as they are.
+    pub fn also_at(&mut self, origin: &str, servers: &[Ipv4Addr]) {
+        let hosted = self.zones.get_mut(&name(origin)).unwrap();
+        hosted.servers.extend(servers);
+    }
+
     /// The zone, to add records before it is signed.
     pub fn records(&mut self, origin: &str) -> &mut Zone {
         &mut self.zones.get_mut(&name(origin)).unwrap().zone

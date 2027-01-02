@@ -275,6 +275,16 @@ mod tests {
         assert!(WireName::from_text(b"\xff\xfe.com").is_err());
     }
 
+    /// Decoding a long label is what costs time. This one would fit once its accents
+    /// have melted into the letters, so only a check before that refuses it.
+    #[test]
+    fn long_international_labels_are_refused_before_they_are_decoded() {
+        let name = |letters| format!("{}.example", "e\u{301}".repeat(letters));
+        assert!(text(&name(31)).is_ok());
+        assert_eq!(text(&name(32)), Err(InvalidName));
+        assert!(text(&format!("{}.example", "\u{e9}".repeat(32))).is_ok());
+    }
+
     #[test]
     fn the_longest_names_fit() {
         // 253 characters of text, 255 bytes on the wire with the root.

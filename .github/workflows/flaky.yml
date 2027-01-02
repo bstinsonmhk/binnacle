@@ -1,0 +1,71 @@
+# Runs the tests 20 times on one commit, and opens an issue for each test that does not
+# always end the same way.
+#
+# By hand for now. To be scheduled each night, at an hour that suits the other
+# nightly runs.
+name: Flaky tests
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+env:
+  # Keep in step with ci.yml.
+  RUST_VERSION: 1.100.1
+
+jobs:
+  rounds:
+    name: Rounds, part ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          sudo sysctl -w net.ipv4.ip_unprivileged_port_start=53
+      - name: Run the tests five times
+        env:
+          BINNACLE_FORBID_SKIPS: "1"
+          FLAKY_ID: ${{ matrix.part }}
+        run: ci/flaky-run.sh 5 out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rounds-${{ matrix.part }}
+          path: out/
+
+  # Apart from the tests, because this one may write.
+  report:
+    name: Report
+    needs: rounds
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rounds-*
+          path: out
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: ci/flaky_report.py out "$RUN"

@@ -1,9 +1,9 @@
 //! The [`Resolver`] that recurses from the root servers, built on Hickory.
 
-use std::{panic::AssertUnwindSafe, sync::Arc, time::Instant};
+use std::{convert::Infallible, panic::AssertUnwindSafe, sync::Arc, time::Instant};
 
 use async_trait::async_trait;
-use futures_util::FutureExt;
+use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use hickory_proto::{
     op::{Message, Query},
     rr::{DNSClass, Name, RecordType},
@@ -26,16 +26,38 @@ use crate::{
     dns::{DnssecStatus, Question, Reply},
 };
 
-/// Entries in each of Hickory's two response caches. They count entries, not
-/// bytes, and default to a million.
-const RESPONSE_CACHE_ENTRIES: u64 = 4_096;
+/// The sizes of a recursor's caches. They count entries, whatever the size of each,
+/// so what bounds memory is the product with the size of the largest reply. A
+/// reply can be in both response caches, and its records among the validated ones.
+struct Entries {
+    /// In each of the two response caches.
+    responses: u64,
+    /// Validated record sets.
+    validations: usize,
+    /// Zones whose name servers are remembered, and name servers whose response
+    /// times are.
+    name_servers: usize,
+}
 
-/// Entries in the cache of validated record sets.
-const VALIDATION_CACHE_ENTRIES: usize = 8_192;
+/// For replies of up to [`SMALL_REPLY_BYTES`](super::guard::SMALL_REPLY_BYTES).
+///
+/// A zone's name servers take more room than the reply that lists them, so there are
+/// fewer of those. One that had to make room is put together again from that reply.
+const MANY: Entries = Entries {
+    responses: 1_600,
+    validations: 3_200,
+    name_servers: 256,
+};
 
-/// Zones whose name servers are remembered, and name servers whose response times
-/// are.
-const NAME_SERVER_CACHE_ENTRIES: usize = 1_024;
+/// For replies of up to [`MAX_REPLY_BYTES`](super::guard::MAX_REPLY_BYTES).
+///
+/// Without a cache for responses: answers are in our own cache, and the guard keeps
+/// replies about keys.
+const FEW: Entries = Entries {
+    responses: 0,
+    validations: 128,
+    name_servers: 32,
+};
 
 /// Hickory spends one step per label when it looks for a zone's name servers. Its
 /// default of 24 is too few for the 34 labels of an IPv6 reverse name.
@@ -73,7 +95,11 @@ const ALSO_DENIED: [&str; 5] = [
 
 /// Recursion with DNSSEC validation, starting at the root servers.
 pub(super) struct HickoryResolver<P: ConnectionProvider = UpstreamPort> {
-    recursor: Recursor<Guard<P>>,
+    /// For lookups that only get small replies, which is nearly all of them.
+    small: Recursor<Guard<P>>,
+    /// For the others.
+    large: Recursor<Guard<P>>,
+    guard: Guard<P>,
 }
 
 impl HickoryResolver {
@@ -92,27 +118,40 @@ impl HickoryResolver {
         dnssec.trust_anchor = Some(Arc::new(anchors));
         dnssec.nsec3_soft_iteration_limit = Some(NSEC3_SOFT_ITERATIONS);
         dnssec.nsec3_hard_iteration_limit = Some(NSEC3_HARD_ITERATIONS);
-        dnssec.validation_cache_size = Some(VALIDATION_CACHE_ENTRIES);
 
-        let recursor = Recursor::new(
-            &servers,
-            DnssecPolicy::ValidateWithStaticKey(dnssec),
-            None,
-            options(config, leaf_ttl)?,
-            Guard::new(UpstreamPort::new(config.upstream_port)),
-        )
-        .map_err(|error| BuildError(error.to_string()))?;
-        if !recursor.is_validating() {
-            return Err(BuildError("DNSSEC validation is not active".to_owned()));
-        }
-        Ok(Self { recursor })
+        let options = options(config, leaf_ttl)?;
+        let guard = Guard::new(UpstreamPort::new(config.upstream_port));
+        let recursor = |entries: &Entries, guard| {
+            let mut dnssec = dnssec.clone();
+            dnssec.validation_cache_size = Some(entries.validations);
+            let options = RecursorOptions {
+                ns_cache_size: entries.name_servers,
+                response_cache_size: entries.responses,
+                ..options.clone()
+            };
+            let recursor = Recursor::new(
+                &servers,
+                DnssecPolicy::ValidateWithStaticKey(dnssec),
+                None,
+                options,
+                guard,
+            )
+            .map_err(|error| BuildError(error.to_string()))?;
+            if !recursor.is_validating() {
+                return Err(BuildError("DNSSEC validation is not active".to_owned()));
+            }
+            Ok(recursor)
+        };
+        Ok(Self {
+            small: recursor(&MANY, guard.clone().for_small_replies())?,
+            large: recursor(&FEW, guard.clone())?,
+            guard,
+        })
     }
 }
 
 fn options(config: &RecursionConfig, leaf_ttl: u32) -> Result<RecursorOptions, BuildError> {
     let mut options = RecursorOptions {
-        ns_cache_size: NAME_SERVER_CACHE_ENTRIES,
-        response_cache_size: RESPONSE_CACHE_ENTRIES,
         ns_recursion_limit: NAME_SERVER_DEPTH,
         recursion_limit: ALIAS_DEPTH,
         allow_server: config.allow_nameserver_nets.clone(),
@@ -141,10 +180,12 @@ fn options(config: &RecursionConfig, leaf_ttl: u32) -> Result<RecursorOptions, B
 /// Records that describe the DNS tree are kept, since every resolution needs
 /// them. Everything else expires quickly.
 ///
-/// The `RRSIG` entry governs something else as well: how long Hickory remembers
-/// that a record set validated (positive) or did not (negative). A failure can be
-/// the fault of a server that was slow for a moment, and it is remembered for
-/// everybody who needs the same key, so it is kept only briefly.
+/// The `RRSIG` entry is meant to govern something else as well: how long Hickory
+/// remembers that a record set validated (positive) or did not (negative). A failure
+/// is remembered for everybody who needs the same key, so it should be brief. But
+/// Hickory 0.26.4 forgets these limits when the size of that cache is set, as we do
+/// to bound memory. So a failure is remembered for up to 60 seconds, which is also
+/// what Unbound does by default.
 ///
 /// This goes through JSON because `TtlBounds` has no public constructor.
 fn cache_policy(leaf_ttl: u32) -> Result<TtlConfig, BuildError> {
@@ -160,6 +201,50 @@ fn cache_policy(leaf_ttl: u32) -> Result<TtlConfig, BuildError> {
 }
 
 impl<P: ConnectionProvider> HickoryResolver<P> {
+    /// The recursor to use for `usage` from now on.
+    fn recursor(&self, usage: &Usage) -> &Recursor<Guard<P>> {
+        if usage.is_large() {
+            &self.large
+        } else {
+            &self.small
+        }
+    }
+
+    /// Asks some questions as soon as it is clear that they will come up.
+    ///
+    /// Hickory by itself only starts to validate when it has the answer, and we
+    /// only turn to an alias when Hickory is done with the name. All of that is one
+    /// question after the other. If the reply is in Hickory's cache by then, or at
+    /// least on its way, it takes next to no time. The questions are the same, and
+    /// so is what Hickory makes of the replies. What we get here is thrown away.
+    ///
+    /// Never returns.
+    async fn think_ahead(&self, usage: &Arc<Usage>) -> Infallible {
+        let asking = async {
+            let mut asking = FuturesUnordered::new();
+            loop {
+                tokio::select! {
+                    question = usage.next_foreseen() => {
+                        let is_large = usage.is_large();
+                        let recursor = self.recursor(usage);
+                        asking.push(async move {
+                            tokio::select! {
+                                biased;
+                                // Whoever needs it asks the other recursor.
+                                () = usage.outgrown(), if !is_large => {}
+                                _ = recursor.resolve(question, Instant::now(), true) => {}
+                            }
+                        });
+                    }
+                    Some(()) = asking.next() => {}
+                }
+            }
+        };
+        // If that ends in a panic or at a limit, there is just no more of it.
+        let _: Option<Result<(), _>> = usage.track(AssertUnwindSafe(asking).catch_unwind()).await;
+        std::future::pending().await
+    }
+
     /// Asks Hickory one question. All upstream traffic comes from here.
     pub(super) async fn ask(
         &self,
@@ -167,16 +252,25 @@ impl<P: ConnectionProvider> HickoryResolver<P> {
         record_type: RecordType,
         usage: &Arc<Usage>,
     ) -> Result<Message, RecursorError> {
-        usage.head_for(&name);
+        usage.head_for(&name, record_type);
         let query = Query::query(name, record_type);
-        // DNSSEC records are always asked for; the server removes them for
-        // clients that did not.
-        let resolution = self.recursor.resolve(query, Instant::now(), true);
-        // Hickory has had panics that a packet could trigger. The caller may be
-        // resolving for several clients at once, so do not take it down.
-        usage
-            .track(AssertUnwindSafe(resolution).catch_unwind())
-            .await
+        let reply = loop {
+            let is_large = usage.is_large();
+            // DNSSEC records are always asked for; the server removes them for
+            // clients that did not.
+            let recursor = self.recursor(usage);
+            let resolution = recursor.resolve(query.clone(), Instant::now(), true);
+            // Hickory has had panics that a packet could trigger. The caller may be
+            // resolving for several clients at once, so do not take it down.
+            let resolution = usage.track(AssertUnwindSafe(resolution).catch_unwind());
+            tokio::select! {
+                biased;
+                // Begins again with the other recursor.
+                () = usage.outgrown(), if !is_large => {}
+                reply = resolution => break reply,
+            }
+        };
+        reply
             .unwrap_or(Ok(Err(RecursorError::Message("a limit was exceeded"))))
             .unwrap_or(Err(RecursorError::Message("the recursor panicked")))
             .inspect_err(|error| tracing::debug!(%error, "recursion ended without records"))
@@ -199,12 +293,31 @@ impl<P: ConnectionProvider> Resolver for HickoryResolver<P> {
         name.set_fqdn(true);
 
         let usage = Arc::new(Usage::new(Arc::clone(stats)));
+        let was_small = !self.guard.starts_large(&usage, &name);
         let ask = |name, kind| self.ask(name, kind, &usage);
-        let mut reply = chase::resolve(name.clone(), question.record_type, &usage, ask).await;
-        let failed = !matches!(&reply, Ok(reply) if reply.dnssec != DnssecStatus::Bogus);
-        if failed && usage.try_again() {
-            reply = chase::resolve(name, question.record_type, &usage, ask).await;
-        }
+        let resolution = async {
+            let failed = |reply: &Result<Reply, _>| !matches!(reply, Ok(reply) if reply.dnssec != DnssecStatus::Bogus);
+            let mut reply = chase::resolve(name.clone(), question.record_type, &usage, ask).await;
+            // Somebody else may have got a large reply that this was waiting for too.
+            // Such a request is shared, and only the lookup that sent it moves on.
+            // For the others it failed, perhaps before they got to move on as well.
+            if failed(&reply)
+                && was_small
+                && usage.exceeded().is_none()
+                && self.guard.may_need_large(&usage)
+            {
+                reply = chase::resolve(name.clone(), question.record_type, &usage, ask).await;
+            }
+            if failed(&reply) && usage.try_again() {
+                return chase::resolve(name, question.record_type, &usage, ask).await;
+            }
+            reply
+        };
+        let reply = tokio::select! {
+            biased;
+            reply = resolution => reply,
+            never = self.think_ahead(&usage) => match never {},
+        };
         tracing::debug!(
             name = %question.name,
             record_type = %question.record_type,

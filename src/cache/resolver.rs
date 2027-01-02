@@ -19,8 +19,7 @@ use tokio::{
 };
 
 use super::{
-    CachePolicy, CacheStats, MAX_RESOLUTIONS, MAX_RESOLUTIONS_PER_CLIENT, MAX_WAITING,
-    RESOLVE_DEADLINE,
+    CacheStats, MAX_RESOLUTIONS, MAX_RESOLUTIONS_PER_CLIENT, MAX_WAITING, RESOLVE_DEADLINE,
     store::{Lookup, Store},
 };
 use crate::{
@@ -151,7 +150,7 @@ impl CachingResolver {
     /// for example with another trust anchor. Changes to blocklists, allows and
     /// local records do not need that: they are decided before the cache.
     pub fn new(resolver: Arc<dyn Resolver>) -> Self {
-        Self::with_policy(resolver, CachePolicy::default())
+        Self::with_policy(resolver, CacheConfig::default())
     }
 
     /// Like [`new`](Self::new), but with the operator's choices, and with
@@ -162,14 +161,14 @@ impl CachingResolver {
     /// runtime, idle workers or not, and with them every cached answer. This way
     /// only other resolutions can be held up.
     pub fn with_runtime(resolver: Arc<dyn Resolver>, runtime: Handle, config: CacheConfig) -> Self {
-        Self::build(resolver, config.into(), Some(runtime))
+        Self::build(resolver, config, Some(runtime))
     }
 
-    fn with_policy(resolver: Arc<dyn Resolver>, policy: CachePolicy) -> Self {
+    fn with_policy(resolver: Arc<dyn Resolver>, policy: CacheConfig) -> Self {
         Self::build(resolver, policy, None)
     }
 
-    fn build(resolver: Arc<dyn Resolver>, policy: CachePolicy, runtime: Option<Handle>) -> Self {
+    fn build(resolver: Arc<dyn Resolver>, policy: CacheConfig, runtime: Option<Handle>) -> Self {
         Self {
             shared: Arc::new(Shared {
                 store: Store::new(policy),
@@ -581,10 +580,10 @@ mod tests {
     where
         F: Fn(usize) -> Result<Reply, ResolveError> + Send + Sync + 'static,
     {
-        rig_with(CachePolicy::default(), delay, f)
+        rig_with(CacheConfig::default(), delay, f)
     }
 
-    fn rig_with<F>(policy: CachePolicy, delay: Duration, f: F) -> (CachingResolver, Arc<Fake<F>>)
+    fn rig_with<F>(policy: CacheConfig, delay: Duration, f: F) -> (CachingResolver, Arc<Fake<F>>)
     where
         F: Fn(usize) -> Result<Reply, ResolveError> + Send + Sync + 'static,
     {
@@ -596,10 +595,10 @@ mod tests {
         (CachingResolver::with_policy(fake.clone(), policy), fake)
     }
 
-    fn stale_off() -> CachePolicy {
-        CachePolicy {
-            serve_stale_for: Duration::ZERO,
-            ..CachePolicy::default()
+    fn stale_off() -> CacheConfig {
+        CacheConfig {
+            serve_stale: Duration::ZERO,
+            ..CacheConfig::default()
         }
     }
 
@@ -663,6 +662,27 @@ mod tests {
         let stats = resolver.stats();
         assert_eq!((stats.misses, stats.hits), (100, 0));
         assert_eq!((stats.coalesced, stats.in_flight), (99, 0));
+    }
+
+    /// One client after the other, so that no two can share a flight.
+    #[tokio::test(start_paused = true)]
+    async fn a_ttl_of_zero_costs_a_resolution_each_time_unless_it_is_raised() {
+        for (min_ttl, resolutions) in [(Duration::ZERO, 20), (S, 2)] {
+            let policy = CacheConfig {
+                min_ttl,
+                ..CacheConfig::default()
+            };
+            let (resolver, fake) = rig_with(policy, Duration::ZERO, |_| Ok(positive(0)));
+            let t = now();
+            for i in 0..20 {
+                let answer = resolver.answer(&usual(), ME, t + i * S / 10).await;
+                assert_eq!(
+                    ttl(&answer.reply.unwrap()).map(u64::from),
+                    Some(min_ttl.as_secs())
+                );
+            }
+            assert_eq!(fake.calls(), resolutions);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -872,7 +892,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_bogus_reply_never_comes_back_as_a_clean_hit() {
-        for policy in [CachePolicy::default(), stale_off()] {
+        for policy in [CacheConfig::default(), stale_off()] {
             let (resolver, fake) = rig_with(policy, Duration::ZERO, |call| match call {
                 0 => Ok(bogus(3600)),
                 _ => Err(ResolveError::Timeout),
@@ -990,9 +1010,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn popular_names_can_be_refreshed_before_they_expire() {
-        let policy = CachePolicy {
+        let policy = CacheConfig {
             prefetch: true,
-            ..CachePolicy::default()
+            ..CacheConfig::default()
         };
         let (resolver, fake) = rig_with(policy, Duration::ZERO, |_| Ok(positive(300)));
         let t = now();
@@ -1037,9 +1057,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn early_refreshes_give_way_to_clients() {
         for (busy, refreshes) in [(63, 1), (64, 0)] {
-            let policy = CachePolicy {
+            let policy = CacheConfig {
                 prefetch: true,
-                ..CachePolicy::default()
+                ..CacheConfig::default()
             };
             let (resolver, _) = rig_with(policy, S, |_| Ok(positive(300)));
             let t = now();

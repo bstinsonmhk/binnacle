@@ -1,12 +1,12 @@
 # Everything is pinned, so nothing updates unless something proposes it.
 #
 # GitHub reads this file from the default branch, so a change works once it is on
-# main. target-branch: updates go to the development branch and reach main with the
-# milestone. Security updates ignore that, and always go to the default branch.
+# main. target-branch: updates go to a milestone branch and reach main with the
+# milestone. Name the milestone that comes after the one that brings this file to main.
+# Security updates ignore that, and always go to the default branch.
 #
-# rebase-strategy: every push to the development branch would rebase every open pull
-# request and run all checks on it again. Comment "@dependabot rebase" on one before
-# merging it.
+# rebase-strategy: every push to that branch would rebase every open pull request and
+# run all checks on it again. Comment "@dependabot rebase" on one before merging it.
 #
 # cooldown: a release that turns out to be malicious is usually found within days.
 # It does not delay security updates.
@@ -14,7 +14,7 @@ version: 2
 updates:
   - package-ecosystem: cargo
     directory: /
-    target-branch: claude/eloquent-goodall-l1un1i
+    target-branch: claude/m4-local-zone
     rebase-strategy: disabled
     schedule:
       interval: weekly
@@ -32,7 +32,7 @@ updates:
         update-types: [minor, patch]
   - package-ecosystem: github-actions
     directory: /
-    target-branch: claude/eloquent-goodall-l1un1i
+    target-branch: claude/m4-local-zone
     rebase-strategy: disabled
     schedule:
       interval: weekly
@@ -43,7 +43,7 @@ updates:
         patterns: ["*"]
   - package-ecosystem: docker
     directory: /
-    target-branch: claude/eloquent-goodall-l1un1i
+    target-branch: claude/m4-local-zone
     rebase-strategy: disabled
     schedule:
       interval: weekly

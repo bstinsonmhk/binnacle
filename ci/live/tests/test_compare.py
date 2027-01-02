@@ -21,6 +21,7 @@ LIVE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(LIVE))
 
 import compare  # noqa: E402
+import history  # noqa: E402
 import dns.edns  # noqa: E402
 import dns.flags  # noqa: E402
 import dns.message  # noqa: E402
@@ -685,6 +686,18 @@ class NoRed(unittest.TestCase):
             with self.subTest(codes):
                 env = {"PATH": os.environ["PATH"], "CODES": codes}
                 self.assertEqual(subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True).returncode, code)
+
+
+class History(unittest.TestCase):
+    def test_a_day_is_good_only_if_every_run_passed_at_once(self):
+        line = "{}T03:04:23.56Z {:14} advisory {:24} a.example. A  {}/2 ms  | Unbound: NXDOMAIN ad=1"
+        rows = [("2026-12-28", "PASS", "P1", 5), ("2026-12-28", "PASS-ON-RETRY", "P1", 10_001),
+                ("2026-12-29", "PASS", "P1", 5), ("2026-12-29", "PASS", "P1", 6)]  # fmt: skip
+        results = history.read("\n".join(["noise", *(line.format(*row) for row in rows)]))
+        self.assertEqual(
+            history.tally(results)["P1"],
+            {"good": ["2026-12-29"], "bad": {"2026-12-28": ["PASS-ON-RETRY"]}, "runs": 4, "slow": 1},
+        )
 
 
 class Tables(unittest.TestCase):

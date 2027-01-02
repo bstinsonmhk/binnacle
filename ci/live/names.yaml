@@ -14,7 +14,7 @@
 #            M  from memory
 #   gate     Whether the row can fail the job. S rows gate. R and M rows are
 #            advisory until they have matched in three runs on different days; then
-#            set gate to true. The job summary lists the candidates.
+#            set gate to true. history.py counts the days.
 #   expect   rcode "agree" means that no fixed answer is known, so the two resolvers
 #            only have to agree. Without `ad` the AD flags only have to agree.
 #   query    do (default true) and ad (default false) bits of the query.
@@ -270,6 +270,8 @@ groups:
         expect:
           rcode: NOERROR
           data_regex: "^\\d+ \\d+ 993 "
+      # Unbound was often too slow for these two: its first answer took over 10 seconds
+      # in 4 (P22) and 22 (P23) of 29 comparisons on 2026-12-28.
       - id: P22
         name: "8.8.8.8.in-addr.arpa."
         type: PTR
@@ -381,6 +383,10 @@ groups:
           rcode: NOERROR
           data: ["192.0.2.1"]
         covers: "synthesised answers"
+      # Stays advisory however often it passes: Unbound itself fails on it at times. In
+      # run 52342686716 it got no answer for 10 seconds and then said SERVFAIL, while
+      # Binnacle and dns.google agreed. We decided against a verdict of its own for that
+      # (#42): a person judges it, as docs/testing.md describes.
       - id: P31
         name: "binnacle-qe.wildcards-nsec3.wb.sidnlabs.nl."
         types: [A, TXT]

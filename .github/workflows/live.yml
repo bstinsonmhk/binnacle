@@ -13,8 +13,10 @@ on:
   # Runs on the default branch only, so this is the accepted code.
   schedule:
     - cron: "17 4 * * *"
+  # Not for agent/ branches: their work is compared after it is merged. A fix release is
+  # compared before the merge, because afterwards a wrong answer is on main already.
   push:
-    branches: [main, claude/eloquent-goodall-l1un1i]
+    branches: [main, "claude/**", "fix/**"]
     paths:
       - .github/workflows/live.yml
       - ci/**
@@ -26,7 +28,7 @@ on:
 permissions:
   contents: read
 
-# Only a push to the development branch replaces an earlier one. A release waits for
+# Only a push to a branch other than main replaces an earlier one. A release waits for
 # the run on main, and runs started by hand are wanted.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'push' && github.ref != 'refs/heads/main' && 'push' || github.run_id }}
