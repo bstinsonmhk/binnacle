@@ -1199,7 +1199,13 @@ fn h81_the_name_servers_of_the_root() {
     assert!(got.took < PATIENCE, "{:?}", got.took);
     let log = lab.net.log().to_string();
     assert!(lab.net.total() <= 40, "{log}");
-    lab.check("a.root-servers.net.", A, Want::Insecure(&["127.66.0.1"]));
+    // Not the IPv4 address. The servers of this lab have private ones, and a client does
+    // not get those from public DNS. The resolver itself does, or nothing would resolve.
+    lab.check(
+        "a.root-servers.net.",
+        AAAA,
+        Want::Insecure(&["2001:db8::1"]),
+    );
 }
 
 /// `arpa` as it is: every zone on the way to a reverse name has several servers,

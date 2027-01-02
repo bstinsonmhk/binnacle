@@ -6,11 +6,11 @@ name: Performance
 
 on:
   workflow_dispatch:
-  # Not the milestone branches (claude/m4-...): the runs are collected to set the target,
-  # so they have to be of the same line of work, and each push takes six machines. When
-  # milestone 3 is on main, name the branch of milestone 4 here instead.
+  # Only the milestone that is released next: the runs are collected to set the limits, so
+  # they have to be of the same line of work, and each push takes six machines. When it
+  # is on main, name the next branch here and in the condition of the job "build".
   push:
-    branches: [claude/eloquent-goodall-l1un1i]
+    branches: [claude/m4-local-zone]
   pull_request:
     branches: [main]
 
@@ -30,13 +30,13 @@ env:
 
 jobs:
   # Once, so that all measurements are of the same binary. Skipped for a pull request
-  # from the development branch, because the push has already run this. "Performance
+  # from the branch named above, because the push has already run this. "Performance
   # result" waits for that run.
   build:
     if: >-
       github.event_name != 'pull_request'
       || github.event.pull_request.head.repo.full_name != github.repository
-      || github.head_ref != 'claude/eloquent-goodall-l1un1i'
+      || github.head_ref != 'claude/m4-local-zone'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

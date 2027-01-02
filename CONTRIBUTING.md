@@ -17,7 +17,7 @@ Security problems are the exception. See [SECURITY.md](SECURITY.md).
 | Branch | What it is |
 | --- | --- |
 | `main` | The default branch: accepted work. Releases are cut from it. |
-| Milestone branches, `claude/...` | Where milestones are built. At the moment there are two: `claude/eloquent-goodall-l1un1i` for milestone 3 and `claude/m4-local-zone` for milestone 4. |
+| Milestone branches, `claude/...` | Where milestones are built. At the moment there are three: `claude/m4-local-zone` for milestone 4, `claude/m5-encrypted-transport` for milestone 5 and `claude/m6-runtime-api` for milestone 6. |
 | `fix/...` | A fix release, made from `main`. |
 | `agent/ROLE/ISSUE` | One agent's work on one issue, such as `agent/zone-developer/59`. Pushed only by its owner, and deleted after the merge. |
 
