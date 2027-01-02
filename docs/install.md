@@ -46,6 +46,8 @@ metadata: {name: lan, namespace: metallb-system}
 EOF
 ```
 
+**If you have MetalLB already,** it must be 0.14.9 or later. Older versions do not know the annotation `metallb.io/loadBalancerIPs`, which the chart uses for `service.address`. They ignore it without an error and pick an address themselves *(read in the source of 0.14.8 and 0.14.9, not tried)*.
+
 You also need [Helm](https://helm.sh) 3 or 4, and Kubernetes 1.30 or later. Leave CoreDNS as it is: it goes on serving the names inside the cluster.
 
 ## Install
@@ -133,7 +135,17 @@ To go back, put the old address into the DHCP settings.
 - **With Helm:** `--set-file seed.content=seed.yaml` at every install and upgrade. *(Not tried on a cluster. That it renders the right ConfigMap was checked by hand.)*
 - **With Flux or Kustomize:** a ConfigMap of your own in the namespace `binnacle`, with the key `seed.yaml`. Name it in `seed.existingConfigMap`. The chart then creates none. The test does this with `kubectl apply`. Flux and Kustomize themselves were *(not tried)*.
 
-Choose one. If you change the chart's own ConfigMap by hand, the next `helm upgrade` stops with a conflict, or undoes your change.
+**Do not put a secret into the seed file,** such as a blocklist address with a token. Both ways use a ConfigMap, which more people can usually read than a Secret, and the chart cannot take the file from a Secret yet. Give Binnacle that one list from a Secret of your own, which adds to the lists in the file *(not tried on a cluster)*:
+
+```yaml
+# my-values.yaml
+extraEnv:
+  - name: BINNACLE_BLOCKLISTS
+    valueFrom:
+      secretKeyRef: {name: private-blocklists, key: urls}
+```
+
+Choose one of the two ways. If you change the chart's own ConfigMap by hand, the next `helm upgrade` stops with a conflict, or undoes your change.
 
 **A change takes one to two minutes.** The kubelet brings it to each node, and in our tests that took 53 to 86 seconds. Pods are not restarted.
 
@@ -223,6 +235,7 @@ Running pods do not need the Kubernetes API: they keep answering, and a containe
 | --- | --- |
 | `EXTERNAL-IP` is `<pending>` | MetalLB is missing, or no pool has the address: `kubectl -n binnacle describe service binnacle-dns` |
 | `EXTERNAL-IP` shows the nodes' addresses | ServiceLB is still on |
+| `EXTERNAL-IP` is another address from the pool | MetalLB is [older than 0.14.9](#before-you-start) |
 | The address does not answer, but the pods are ready | From a node, the address can work although it does not from outside. Ask from another computer. Wi-Fi access points and switches that filter ARP can hide it *(not tried)*. |
 | `REFUSED` | The device's address is not in an allowed network, as with public IPv6 addresses: [Exposing it safely](../README.md#exposing-it-safely) |
 | All clients in the log have the same address | Something between them and Binnacle rewrites addresses. The Service must have `externalTrafficPolicy: Local`. |
