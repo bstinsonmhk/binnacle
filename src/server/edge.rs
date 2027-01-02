@@ -103,14 +103,28 @@ impl Edge {
         allowed
     }
 
-    /// Answers one request. `None` means that nothing should be sent.
-    ///
-    /// Every request is counted once in the metrics: as a query if it reached the
-    /// pipeline, as rejected if not.
+    /// Answers one request from the client at the other end of the socket.
+    /// `None` means that nothing should be sent.
     pub async fn respond(
         &self,
         request: &[u8],
         peer: SocketAddr,
+        transport: Transport,
+    ) -> Option<Vec<u8>> {
+        self.respond_to(request, peer.ip(), peer.ip(), transport)
+            .await
+    }
+
+    /// The same for a client whose request somebody else passes on. `peer` is who did,
+    /// and has to be trusted to tell the truth about `client`.
+    ///
+    /// Every request is counted once in the metrics: as a query if it reached the
+    /// pipeline, as rejected if not.
+    pub async fn respond_to(
+        &self,
+        request: &[u8],
+        client: IpAddr,
+        peer: IpAddr,
         transport: Transport,
     ) -> Option<Vec<u8>> {
         // Shorter than a header: there is not even an id to reply to.
@@ -124,7 +138,7 @@ impl Edge {
             self.metrics.reject(Rejection::NotAQuery);
             return None;
         }
-        let allowed = self.allows(peer.ip());
+        let allowed = self.allows(client);
         let request = match Message::from_vec(request) {
             Ok(request) if allowed => request,
             // Refusing out loud is safe, because a refusal is hardly larger than
@@ -156,7 +170,7 @@ impl Edge {
             }
             Err(error) => {
                 self.metrics.reject(Rejection::Malformed);
-                tracing::debug!(client = %peer, %error, "malformed request");
+                tracing::debug!(%client, %error, "malformed request");
                 return allowed
                     .then(|| {
                         header_only(
@@ -172,7 +186,8 @@ impl Edge {
         let answered = match screen(&request) {
             Ok(question) => {
                 let flags = query_flags(&request);
-                let context = QueryContext::new(peer.ip(), transport, question, flags);
+                let context =
+                    QueryContext::new(client, transport, question, flags).passed_on_by(peer);
                 if flags.recursion_desired {
                     Ok(self.pipeline.run(context).await)
                 } else {

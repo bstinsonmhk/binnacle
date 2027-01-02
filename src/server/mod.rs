@@ -6,10 +6,12 @@
 //!
 //! - [`Edge`] turns a request into a response, and holds every protocol rule.
 //! - `udp` and `tcp` move bytes to and from it, within the [`limits`].
+//! - `doh` does the same for DNS over HTTPS, behind a proxy.
 //! - [`tls`] has the certificate and the settings for DNS over TLS.
 //! - [`http`] serves metrics and health.
 
 mod access;
+mod doh;
 mod edge;
 pub mod http;
 pub mod limits;
@@ -30,8 +32,9 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 
 use self::limits::{
-    ClientSlots, TCP_CONNECTIONS, TCP_CONNECTIONS_PER_CLIENT, TLS_CONNECTIONS,
-    TLS_CONNECTIONS_PER_CLIENT, UDP_QUERIES, UDP_QUERIES_PER_CLIENT,
+    ClientSlots, DOH_CLOSE_TIMEOUT, DOH_CONNECTIONS, DOH_QUERIES_PER_CLIENT, TCP_CONNECTIONS,
+    TCP_CONNECTIONS_PER_CLIENT, TLS_CONNECTIONS, TLS_CONNECTIONS_PER_CLIENT, UDP_QUERIES,
+    UDP_QUERIES_PER_CLIENT,
 };
 pub use self::{
     access::{AccessList, DEFAULT_ALLOWED},
@@ -145,11 +148,15 @@ impl StopSignal {
 /// The running DNS listeners.
 pub struct DnsServer {
     listeners: JoinSet<io::Result<()>>,
+    /// Those for DNS over HTTPS. Apart, because they end only with their last
+    /// connection, and one may have nothing to say and stay open.
+    doh_listeners: JoinSet<io::Result<()>>,
     edge: Arc<Edge>,
     stop: watch::Sender<bool>,
     udp_queries: Arc<ClientSlots>,
     tcp_connections: Arc<ClientSlots>,
     tls_connections: Arc<ClientSlots>,
+    doh_queries: Arc<ClientSlots>,
 }
 
 impl DnsServer {
@@ -181,11 +188,13 @@ impl DnsServer {
         }
         Self {
             listeners,
+            doh_listeners: JoinSet::new(),
             edge,
             stop,
             udp_queries,
             tcp_connections,
             tls_connections: ClientSlots::new(TLS_CONNECTIONS, TLS_CONNECTIONS_PER_CLIENT),
+            doh_queries: ClientSlots::new(DOH_CONNECTIONS, DOH_QUERIES_PER_CLIENT),
         }
     }
 
@@ -202,10 +211,30 @@ impl DnsServer {
         }
     }
 
+    /// Answers DNS over HTTPS on these as well, in plain HTTP and only for `proxies`.
+    /// Whoever is on that list can speak in the name of any client.
+    pub fn serve_https(&mut self, listeners: Vec<TcpListener>, proxies: AccessList) {
+        let service = doh::Service {
+            edge: Arc::clone(&self.edge),
+            proxies: Arc::new(proxies),
+            connections: ClientSlots::new(DOH_CONNECTIONS, DOH_CONNECTIONS),
+            queries: Arc::clone(&self.doh_queries),
+            stop: StopSignal(self.stop.subscribe()),
+        };
+        for listener in listeners {
+            self.doh_listeners
+                .spawn(doh::serve(listener, service.clone()));
+        }
+    }
+
     /// Waits until a listener fails, and says why. One is enough: a server that
     /// answers on UDP but not on TCP should be restarted, not left like that.
     pub async fn failed(&mut self) -> String {
-        match self.listeners.join_next().await {
+        let ended = tokio::select! {
+            ended = self.listeners.join_next() => ended,
+            Some(ended) = self.doh_listeners.join_next() => Some(ended),
+        };
+        match ended {
             Some(Ok(Err(error))) => error.to_string(),
             Some(Err(error)) => error.to_string(),
             Some(Ok(Ok(()))) | None => "no error reported".to_owned(),
@@ -222,8 +251,15 @@ impl DnsServer {
             self.udp_queries.all_free().await;
             self.tcp_connections.all_free().await;
             self.tls_connections.all_free().await;
+            self.doh_queries.all_free().await;
         };
-        timeout(within, finished).await.is_ok()
+        let finished = timeout(within, finished).await.is_ok();
+        // The last answers may still be on their way out.
+        let closed = async { while self.doh_listeners.join_next().await.is_some() {} };
+        if timeout(DOH_CLOSE_TIMEOUT, closed).await.is_err() {
+            tracing::debug!("dropped open connections for DNS over HTTPS");
+        }
+        finished
     }
 }
 

@@ -143,6 +143,8 @@ pub struct Server {
     pub dns: SocketAddr,
     /// Serves DNS over TLS, if that is on. The first, if there are several.
     pub dot: Option<SocketAddr>,
+    /// Serves DNS over HTTPS to proxies, if that is on. Likewise.
+    pub doh: Option<SocketAddr>,
     /// Serves `/metrics`.
     pub http: SocketAddr,
 }
@@ -234,6 +236,7 @@ impl Server {
                     // The first, if there are several.
                     Some("\"dns\"") => dns = dns.or(address),
                     Some("\"dot\"") => server.dot = server.dot.or(address),
+                    Some("\"doh\"") => server.doh = server.doh.or(address),
                     Some("\"http\"") => http = address,
                     other => panic!("unknown service {other:?} in {line:?}"),
                 }
@@ -311,6 +314,7 @@ remote-control:
             unread: None,
             dns,
             dot: None,
+            doh: None,
             http,
         };
         // Keeps reading after startup, or the process would block on a full pipe.

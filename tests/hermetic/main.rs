@@ -26,6 +26,7 @@
 mod common;
 
 mod ask;
+mod doors;
 mod fake;
 mod filtering;
 mod interface;
@@ -36,6 +37,7 @@ mod blocking;
 mod cache;
 mod canary;
 mod dnssec;
+mod doh;
 mod dot;
 mod events;
 mod hostile_lists;

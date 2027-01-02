@@ -45,8 +45,8 @@ Not in scope: features on the roadmap that do not exist yet, attacks that need c
 
 - **It has not been audited by an outside party.** The recursive resolver it builds on is labelled experimental by its authors, and we found and worked around validation errors in it. There may be more.
 - **It does not protect unsigned domains.** Most domains are not signed. For those, random ports, random query IDs and random letter case make forging answers harder, not impossible. Somebody on the network path can still do it.
-- **It encrypts only what you set up.** Devices that use DNS over TLS have an encrypted connection to Binnacle. Everything else can be read on the network: plain DNS on port 53, and all of Binnacle's questions to name servers.
-- **It does not tell clients apart securely.** The list of allowed networks looks at the source address, which can be forged over UDP and changes behind NAT or a proxy.
+- **It encrypts only what you set up.** Devices that use DNS over TLS have an encrypted connection to Binnacle, and those that use DNS over HTTPS have one to the proxy in front. Everything else can be read on the network: plain DNS on port 53, what that proxy passes on, and all of Binnacle's questions to name servers.
+- **It does not tell clients apart securely.** The list of allowed networks looks at the source address, which can be forged over UDP and changes behind NAT or a proxy. For DNS over HTTPS, it is whatever the trusted proxy says.
 - **It does not protect the HTTP listener.** `/metrics` has no authentication. Keep it off untrusted networks.
 - **It does not withstand a large flood.** The limits protect the process, not your network connection, and queries are dropped when it is overloaded.
 - **It does not check blocklists.** Their authors decide what is blocked, and could block names you need.

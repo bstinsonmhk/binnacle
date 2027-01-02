@@ -142,6 +142,8 @@ To run it on k3s, use the Helm chart: [docs/install.md](docs/install.md).
 | `BINNACLE_DNS_LISTEN` | Comma-separated `ip:port` list for DNS, on UDP and TCP | `0.0.0.0:53`; the image sets `0.0.0.0:1053` |
 | `BINNACLE_DOT_CERT`, `BINNACLE_DOT_KEY` | Files with a certificate and its private key. Together they turn on [encrypted DNS](#encrypted-dns). | none: off |
 | `BINNACLE_DOT_LISTEN` | Comma-separated `ip:port` list for DNS over TLS | `0.0.0.0:853`, if there is a certificate |
+| `BINNACLE_DOH_LISTEN` | Comma-separated `ip:port` list for DNS over HTTPS, in plain HTTP for a [proxy in front](#dns-over-https) | none: off |
+| `BINNACLE_DOH_TRUSTED_PROXIES` | Comma-separated addresses or networks of that proxy. Nobody else can connect. | none |
 | `BINNACLE_HTTP_LISTEN` | `ip:port` for metrics and health | `127.0.0.1:8080`; the image sets `0.0.0.0:8080` |
 | `BINNACLE_SEED` | The [seed file](#local-names); `--seed` wins | none |
 | `BINNACLE_BLOCKLISTS` | Blocklists, separated by spaces or commas; added to those from `--blocklist` | none |
@@ -187,6 +189,20 @@ dig @192.168.1.10 +tls example.com
 - **Only the way from your devices to Binnacle is encrypted.** Binnacle still asks name servers on the internet without encryption.
 
 [docs/reference.md](docs/reference.md#dns-over-tls) has the details. The Helm chart cannot do this yet.
+
+### DNS over HTTPS
+
+Browsers prefer DNS over HTTPS. For that, Binnacle needs a proxy such as Traefik in front. The proxy has the certificate and does the encryption. It passes the queries on to Binnacle in plain HTTP.
+
+```sh
+BINNACLE_DOH_LISTEN=0.0.0.0:8053 BINNACLE_DOH_TRUSTED_PROXIES=10.42.0.7 binnacle-dns
+```
+
+Let the proxy send `https://dns.example.com/dns-query` to that port. That is also the address to enter in the browser.
+
+- **Name only the proxy as trusted.** It tells Binnacle who the client is, and Binnacle believes it. Whoever else is in that network can pretend to be any of your devices.
+- **The way from the proxy to Binnacle is not encrypted.** Keep it inside your cluster or machine.
+- **The query log shows your devices, not the proxy,** if the proxy sees their real addresses. [More](docs/reference.md#dns-over-https)
 
 ## Local names
 
@@ -357,7 +373,7 @@ Milestones 1 to 3 exist, and 4 is in progress. Everything below them is a plan a
 | 2 | **Blocking and query log:** blocklists, allowlist, a log of queries | done |
 | 3 | **Caching and performance:** tuned defaults and an enforced speed target | built, but missing the target does not fail a build yet |
 | 4 | **Local zone and deployment:** a configuration file kept in Git ("seed file"), local names, Helm chart for k3s | works, being reviewed |
-| 5 | **Encrypted transport:** DNS over TLS and DNS over HTTPS for clients, and forwarding to other resolvers | in progress: DNS over TLS works |
+| 5 | **Encrypted transport:** DNS over TLS and DNS over HTTPS for clients, and forwarding to other resolvers | in progress: clients can use both, but the Helm chart cannot set them up yet |
 | 6 | **Runtime layer and JSON API:** allow a blocked name for a time or add a local record on every instance, and export the changes for Git | not built |
 | 7 | **Web interface:** the same in a browser, with the query log | not built |
 | 8 | **MCP server:** lets AI agents read statistics and make limited, attributed changes | not built |

@@ -23,7 +23,7 @@ use crate::{
 pub enum Transport {
     /// DNS over UDP.
     Udp,
-    /// DNS over TCP, with or without TLS.
+    /// DNS over TCP, with or without TLS, and over HTTPS.
     Tcp,
 }
 
@@ -131,8 +131,8 @@ pub enum Outcome {
 pub struct QueryContext {
     /// The client's address. IPv4-mapped IPv6 addresses are converted to IPv4.
     pub client: IpAddr,
-    /// The address at the other end of the socket. The same as `client` until a
-    /// trusted proxy can speak for the client.
+    /// The address at the other end of the socket. The same as `client`
+    /// unless a trusted proxy speaks for the client.
     pub peer: IpAddr,
     /// When the query arrived, by the wall clock. For display and sorting only;
     /// the wall clock can jump.
@@ -176,6 +176,12 @@ impl QueryContext {
             error: None,
             started: Instant::now(),
         }
+    }
+
+    /// Notes that the query came through somebody else.
+    pub fn passed_on_by(mut self, peer: IpAddr) -> Self {
+        self.peer = peer.to_canonical();
+        self
     }
 
     /// Stops the clock.

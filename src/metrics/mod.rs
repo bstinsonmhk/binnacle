@@ -208,7 +208,7 @@ pub enum Rejection {
     NoRecursion,
     /// An ANY query, which gets a minimal answer instead of a lookup.
     Any,
-    /// Too many UDP queries in progress, in total or for this client.
+    /// Too many queries in progress over UDP or HTTPS, in total or for this client.
     Overloaded,
 }
 

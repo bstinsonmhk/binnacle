@@ -52,6 +52,13 @@ Environment:
                          certificate needs a restart. [default: none]
   BINNACLE_DOT_LISTEN    Comma-separated ip:port list for DNS over TLS
                          [default: 0.0.0.0:853, if there is a certificate]
+  BINNACLE_DOH_LISTEN    Comma-separated ip:port list for DNS over HTTPS. Speaks
+                         plain HTTP, for a proxy in front that does the HTTPS.
+                         [default: none]
+  BINNACLE_DOH_TRUSTED_PROXIES
+                         Comma-separated networks or addresses of that proxy.
+                         Nobody else can connect. Whoever is in them can claim to
+                         be any client, so name as few as you can.
   BINNACLE_HTTP_LISTEN   ip:port for /metrics, /livez and /readyz, which anybody
                          who can reach it may read [default: 127.0.0.1:8080]
   BINNACLE_INSTANCE_NAME The same as --instance-name, which wins if both are set
@@ -158,6 +165,8 @@ pub struct Config {
     pub dns_listen: Vec<SocketAddr>,
     /// DNS over TLS. `None` means that it is off.
     pub dot: Option<DotConfig>,
+    /// DNS over HTTPS behind a proxy. `None` means that it is off.
+    pub doh: Option<DohConfig>,
     /// Address of the HTTP listener that serves metrics and health.
     pub http_listen: SocketAddr,
     /// Networks whose DNS queries are answered. Never empty.
@@ -194,6 +203,16 @@ pub struct DotConfig {
     pub certificate: PathBuf,
     /// The file of its private key.
     pub key: PathBuf,
+}
+
+/// Where to serve DNS over HTTPS, and for whom.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DohConfig {
+    /// The addresses, which speak plain HTTP. Never empty.
+    pub listen: Vec<SocketAddr>,
+    /// The only networks that may connect, and that are believed when they say who
+    /// the client is. Never empty.
+    pub trusted_proxies: Vec<IpNet>,
 }
 
 /// The query log, which needs [`Config::state_dir`], and the events on stdout,
@@ -299,6 +318,13 @@ pub enum ConfigError {
         env_name("DOT_KEY")
     )]
     NeedsCertificate,
+    /// Only a part of what DNS over HTTPS needs.
+    #[error(
+        "DNS over HTTPS needs an address and a proxy in front of it: set both {} and {}",
+        env_name("DOH_LISTEN"),
+        env_name("DOH_TRUSTED_PROXIES")
+    )]
+    NeedsProxy,
 }
 
 impl RecursionConfig {
@@ -484,6 +510,7 @@ where
         None => vec![SocketAddr::from((Ipv4Addr::UNSPECIFIED, 53))],
     };
     let dot = load_dot(env)?;
+    let doh = load_doh(env)?;
     let http_var = env_name("HTTP_LISTEN");
     let http_listen = match env(&http_var)? {
         Some(value) => parse_listen(&http_var, &value)?,
@@ -507,6 +534,7 @@ where
     Ok(Invocation::Run(Config {
         dns_listen,
         dot,
+        doh,
         http_listen,
         allow_clients,
         worker_threads,
@@ -558,6 +586,26 @@ fn load_dot(
         listen,
         certificate,
         key,
+    }))
+}
+
+/// Reads the settings of DNS over HTTPS. Empty counts as not set.
+fn load_doh(
+    env: impl Fn(&str) -> Result<Option<String>, ConfigError>,
+) -> Result<Option<DohConfig>, ConfigError> {
+    let (listen_var, proxies_var) = (env_name("DOH_LISTEN"), env_name("DOH_TRUSTED_PROXIES"));
+    let value = |name| Ok(env(name)?.filter(|value| !value.trim().is_empty()));
+    let (listen, proxies) = match (value(&listen_var)?, value(&proxies_var)?) {
+        (None, None) => return Ok(None),
+        (Some(listen), Some(proxies)) => (listen, proxies),
+        _ => return Err(ConfigError::NeedsProxy),
+    };
+    let proxies = proxies.split(',');
+    Ok(Some(DohConfig {
+        listen: parse_listen_list(&listen_var, &listen)?,
+        trusted_proxies: proxies
+            .map(|network| parse_client_net(&proxies_var, network.trim()))
+            .collect::<Result<_, _>>()?,
     }))
 }
 
@@ -813,6 +861,36 @@ mod tests {
     }
 
     #[test]
+    fn dns_over_https_needs_a_trusted_proxy() {
+        const LISTEN: (&str, &str) = ("BINNACLE_DOH_LISTEN", "0.0.0.0:8053");
+        const PROXIES: (&str, &str) = ("BINNACLE_DOH_TRUSTED_PROXIES", "10.42.0.7, fd00::/64");
+        const NO_LISTEN: (&str, &str) = ("BINNACLE_DOH_LISTEN", "");
+        const NO_PROXIES: (&str, &str) = ("BINNACLE_DOH_TRUSTED_PROXIES", " ");
+        for env in [&[][..], &[NO_LISTEN, NO_PROXIES]] {
+            assert_eq!(config(&[], env).doh, None);
+        }
+        let doh = config(&[], &[LISTEN, PROXIES]).doh.unwrap();
+        assert_eq!(doh.listen, ["0.0.0.0:8053".parse().unwrap()]);
+        let expected = ["10.42.0.7/32", "fd00::/64"].map(|it| it.parse().unwrap());
+        assert_eq!(doh.trusted_proxies, expected);
+
+        for env in [&[LISTEN][..], &[PROXIES], &[LISTEN, NO_PROXIES]] {
+            let error = load_with(&[], env).unwrap_err();
+            assert_eq!(error, ConfigError::NeedsProxy, "{env:?}");
+        }
+        for bad in [
+            "10.42.0.7,",
+            "traefik",
+            "10.0.0.0/33",
+            "::ffff:10.0.0.0/104",
+        ] {
+            let env = [LISTEN, ("BINNACLE_DOH_TRUSTED_PROXIES", bad)];
+            let error = load_with(&[], &env).unwrap_err().to_string();
+            assert!(error.contains("DOH_TRUSTED_PROXIES"), "{error}");
+        }
+    }
+
+    #[test]
     fn recursion_overrides_come_from_flags() {
         let config = config(
             &[
@@ -915,6 +993,8 @@ mod tests {
         assert!(USAGE.contains(&env_name("DOT_LISTEN")));
         assert!(USAGE.contains(&env_name("DOT_CERT")));
         assert!(USAGE.contains(&env_name("DOT_KEY")));
+        assert!(USAGE.contains(&env_name("DOH_LISTEN")));
+        assert!(USAGE.contains(&env_name("DOH_TRUSTED_PROXIES")));
         assert!(USAGE.contains(&env_name("BLOCKLISTS")));
         assert!(USAGE.contains(&env_name("ALLOW")));
         assert!(USAGE.contains(&env_name("STATE_DIR")));

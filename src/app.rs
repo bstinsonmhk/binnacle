@@ -91,7 +91,7 @@ pub async fn run(
         resolutions,
         initial.effective.cache,
     );
-    let fetcher = Fetcher::new(config.blocking.fetch, answers.clone())
+    let fetcher = Fetcher::new(config.blocking.fetch.clone(), answers.clone())
         .map_err(|error| AppError::Blocking(error.to_string()))?;
     let mut metrics = Metrics::new(answers.clone()).with_blocklists(initial.blocklists());
     let seed_metrics = initial.register(&mut metrics);
@@ -99,26 +99,7 @@ pub async fn run(
 
     // Bind everything before serving anything, so that a taken port is a clean
     // startup failure.
-    let sockets = bind_dns(&config.dns_listen).await?;
-    let dot = match &config.dot {
-        Some(dot) => Some(bind_dot(dot).await?),
-        None => None,
-    };
-    let (http, http_address) =
-        bind_tcp(config.http_listen)
-            .await
-            .map_err(|source| AppError::Bind {
-                service: "http",
-                address: config.http_listen,
-                source,
-            })?;
-    for socket in &sockets {
-        tracing::info!(service = "dns", address = %socket.address(), "{LISTENING}");
-    }
-    for (_, address) in dot.iter().flat_map(|(listeners, _)| listeners) {
-        tracing::info!(service = "dot", %address, "{LISTENING}");
-    }
-    tracing::info!(service = "http", address = %http_address, "{LISTENING}");
+    let listeners = Listeners::bind(&config).await?;
 
     let logs = querylog::start(
         config.instance.as_deref(),
@@ -133,11 +114,7 @@ pub async fn run(
         metrics.clone(),
     )
     .with_query_sink(logs.sink());
-    let mut dns = DnsServer::start(sockets, edge);
-    if let Some((listeners, tls)) = dot {
-        let listeners = listeners.into_iter().map(|(listener, _)| listener);
-        dns.serve_tls(listeners.collect(), &tls);
-    }
+    let (mut dns, http) = listeners.serve_dns(edge);
     // Stops when this function returns.
     let _updating = initial.start(pipeline, Arc::clone(&metrics), seed_metrics, fetcher);
     let readiness = Arc::new(Readiness::default());
@@ -198,6 +175,14 @@ fn warn_about(config: &Config) {
             "recursion overrides are active; they are meant for testing"
         );
     }
+    let proxies = config.doh.iter().flat_map(|doh| &doh.trusted_proxies);
+    for network in proxies.filter(|net| net.prefix_len() == 0) {
+        tracing::warn!(
+            %network,
+            "everybody is a trusted proxy for DNS over HTTPS, so everybody can claim to be any \
+             client"
+        );
+    }
     for network in config
         .allow_clients
         .iter()
@@ -211,41 +196,98 @@ fn warn_about(config: &Config) {
     }
 }
 
-async fn bind_dns(addresses: &[SocketAddr]) -> Result<Vec<DnsSockets>, AppError> {
-    let mut sockets = Vec::new();
-    for &address in addresses {
-        let bound = DnsSockets::bind(address)
-            .await
-            .map_err(|source| AppError::Bind {
-                service: "dns",
-                address,
-                source,
-            })?;
-        sockets.push(bound);
-    }
-    Ok(sockets)
+/// A listener and the address that it got.
+type Bound = (TcpListener, SocketAddr);
+
+/// Every socket, bound and not served yet.
+struct Listeners {
+    dns: Vec<DnsSockets>,
+    dot: Vec<Bound>,
+    /// What makes the connections to `dot` TLS. There if and only if that is on.
+    tls: Option<TlsAcceptor>,
+    doh: Vec<Bound>,
+    proxies: AccessList,
+    http: TcpListener,
 }
 
-/// Listeners, each with its address, and what makes their connections TLS.
-type DotListeners = (Vec<(TcpListener, SocketAddr)>, TlsAcceptor);
+impl Listeners {
+    /// Binds everything, and says in the log where.
+    ///
+    /// Without a usable certificate for DNS over TLS, the server does not start: it
+    /// would look encrypted from here and be dead for the clients.
+    async fn bind(config: &Config) -> Result<Self, AppError> {
+        let tls = config.dot.as_ref().map(load_tls).transpose()?;
+        let mut dns = Vec::new();
+        for &address in &config.dns_listen {
+            let bound = DnsSockets::bind(address).await;
+            dns.push(bound.map_err(bind_error("dns", address))?);
+        }
+        let dot = config.dot.as_ref().map(|dot| &*dot.listen);
+        let dot = bind_all("dns over tls", dot.unwrap_or_default()).await?;
+        let doh = config.doh.as_ref().map(|doh| &*doh.listen);
+        let doh = bind_all("dns over https", doh.unwrap_or_default()).await?;
+        let http = bind_tcp(config.http_listen).await;
+        let (http, http_address) = http.map_err(bind_error("http", config.http_listen))?;
 
-/// Gets everything ready for DNS over TLS. Without a usable certificate, the server
-/// does not start: it would look encrypted from here and be dead for the clients.
-async fn bind_dot(config: &DotConfig) -> Result<DotListeners, AppError> {
+        for socket in &dns {
+            tracing::info!(service = "dns", address = %socket.address(), "{LISTENING}");
+        }
+        for (_, address) in &dot {
+            tracing::info!(service = "dot", %address, "{LISTENING}");
+        }
+        for (_, address) in &doh {
+            tracing::info!(service = "doh", %address, "{LISTENING}");
+        }
+        tracing::info!(service = "http", address = %http_address, "{LISTENING}");
+        let proxies = config.doh.as_ref().map(|doh| doh.trusted_proxies.clone());
+        Ok(Self {
+            dns,
+            dot,
+            tls,
+            doh,
+            // An empty list lets nobody in.
+            proxies: AccessList::new(proxies.unwrap_or_default()),
+            http,
+        })
+    }
+
+    /// Starts answering on all but the HTTP listener, which comes back.
+    fn serve_dns(self, edge: Edge) -> (DnsServer, TcpListener) {
+        let only_listeners = |bound: Vec<Bound>| bound.into_iter().map(|(it, _)| it).collect();
+        let mut server = DnsServer::start(self.dns, edge);
+        if let Some(tls) = self.tls {
+            server.serve_tls(only_listeners(self.dot), &tls);
+        }
+        server.serve_https(only_listeners(self.doh), self.proxies);
+        (server, self.http)
+    }
+}
+
+fn load_tls(config: &DotConfig) -> Result<TlsAcceptor, AppError> {
     let certificate = tls::read_certificate(&config.certificate, &config.key)
         .map_err(|error| AppError::Tls(error.to_string()))?;
-    let certificates = Arc::new(SingleCertAndKey::from(certificate));
-    let acceptor = tls::acceptor(certificates).map_err(|error| AppError::Tls(error.to_string()))?;
-    let mut listeners = Vec::new();
-    for &address in &config.listen {
-        let bound = bind_tcp(address).await.map_err(|source| AppError::Bind {
-            service: "dns over tls",
-            address,
-            source,
-        })?;
-        listeners.push(bound);
+    tls::acceptor(Arc::new(SingleCertAndKey::from(certificate)))
+        .map_err(|error| AppError::Tls(error.to_string()))
+}
+
+fn bind_error(
+    service: &'static str,
+    address: SocketAddr,
+) -> impl FnOnce(std::io::Error) -> AppError {
+    move |source| AppError::Bind {
+        service,
+        address,
+        source,
     }
-    Ok((listeners, acceptor))
+}
+
+async fn bind_all(service: &'static str, addresses: &[SocketAddr]) -> Result<Vec<Bound>, AppError> {
+    let mut listeners = Vec::new();
+    for &address in addresses {
+        let bound = bind_tcp(address).await;
+        listeners.push(bound.map_err(bind_error(service, address))?);
+    }
+    Ok(listeners)
 }
 
 async fn bind_tcp(address: SocketAddr) -> std::io::Result<(TcpListener, SocketAddr)> {

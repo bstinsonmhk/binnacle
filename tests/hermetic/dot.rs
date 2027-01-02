@@ -10,10 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use hickory_proto::{
-    op::{Message, ResponseCode},
-    rr::RecordType,
-};
+use hickory_proto::{op::Message, rr::RecordType};
 use rustls::{
     ClientConfig, ClientConnection, HandshakeKind, ProtocolVersion, RootCertStore, StreamOwned,
     SupportedProtocolVersion,
@@ -23,17 +20,13 @@ use socket2::{Domain, Socket, Type};
 
 use crate::{
     common::{self, Server, parse_response, read_framed, write_framed},
-    fake::{
-        Denial, Files, Lab, ip,
-        lists::{ListServer, hosts},
-        net,
-    },
-    filtering::{PROMPT, check_blocked, eventually, start, wait_blocked},
-    interface::{Row, Settings, event, read_log, read_metric},
+    doors::House,
+    fake::{Denial, Files, Lab, ip, net},
+    filtering::{PROMPT, eventually, start},
+    interface::{Settings, read_metric},
 };
 
 const A: RecordType = RecordType::A;
-const AAAA: RecordType = RecordType::AAAA;
 const TXT: RecordType = RecordType::TXT;
 
 const LOCALHOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
@@ -58,7 +51,7 @@ fn pem(kind: &str, der: &[u8]) -> String {
 
 /// A certificate made for one test, and a client that trusts nothing else.
 struct Identity {
-    files: Files,
+    _files: Files,
     certificate: String,
     key: String,
     roots: RootCertStore,
@@ -76,7 +69,7 @@ impl Identity {
                 "tls.key",
                 &pem("PRIVATE KEY", &made.signing_key.serialize_der()),
             ),
-            files,
+            _files: files,
             roots,
         }
     }
@@ -169,101 +162,18 @@ fn read_to_end(stream: &mut TcpStream) -> Vec<u8> {
     received
 }
 
-/// What a client can tell about an answer, apart from how much time it has left.
-fn content(reply: &Message) -> String {
-    let mut text = format!("{:?} {:?}", reply.metadata, reply.edns);
-    for record in reply.answers.iter().chain(&reply.authorities) {
-        write!(text, "\n{} {}", record.name, record.data).unwrap();
-    }
-    text
-}
-
 /// The condition of the issue: local, allowed, blocked and resolved names get the same
 /// answer as on port 53, and the same row in the log and the same event, with the
 /// address of the client.
 #[test]
 fn t01_answers_and_records_are_those_of_port_53() {
-    const SEED: &str = "
-version: 1
-zones:
-  - name: home.arpa
-    records:
-      - {name: nas.home.arpa, type: A, value: 192.168.1.10}
-";
     let identity = Identity::new();
-    let state = identity.files.directory("state");
-    let seed = identity.files.write("seed.yaml", SEED);
-    let web = ListServer::with(
-        "/ads",
-        hosts(&["canary.invalid", "www.plain.lab", "www.plain.test"]),
-    );
-    let settings = Settings::new()
-        .list(&web.url("/ads"))
-        .allow("www.plain.test")
-        .arg(format!("--seed={seed}"))
-        .state(&state)
-        .events();
-    let Some(lab) = start(identity.on(settings).launch()) else {
+    let Some(house) = House::start(|settings| identity.on(settings)) else {
         return;
     };
-    let server = &lab.server;
-    wait_blocked(server, "canary.invalid.");
-    check_blocked(server, "www.plain.lab.", A);
-
     let client = Arc::new(identity.client(&[&TLS13]));
-    let mut tls = handshake(dial(server, OTHER), &client).unwrap();
-    let cases = [
-        ("nas.home.arpa.", A, ResponseCode::NoError, "answered"),
-        ("nas.home.arpa.", AAAA, ResponseCode::NoError, "answered"),
-        ("none.home.arpa.", A, ResponseCode::NXDomain, "answered"),
-        ("www.plain.lab.", A, ResponseCode::NoError, "blocked"),
-        ("www.plain.test.", A, ResponseCode::NoError, "allowed"),
-        ("www.nsec.test.", A, ResponseCode::NoError, "cached"),
-        ("missing.nsec.test.", A, ResponseCode::NXDomain, "cached"),
-    ];
-    for (name, kind, code, _) in cases {
-        let request = common::dnssec_question(name, kind);
-        // So that both of the others find it in the cache.
-        server.send_udp(&request);
-        let plain = server.send_tcp(&request);
-        let encrypted = exchange(&mut tls, &request);
-        assert_eq!(encrypted.metadata.response_code, code, "{encrypted}");
-        assert_eq!(content(&encrypted), content(&plain));
-    }
-
-    let compare = |what: &str, all: &[Row]| {
-        for (name, kind, _, outcome) in cases {
-            let of = |client: Ipv4Addr| {
-                let (client, name) = (client.to_string(), name.trim_end_matches('.'));
-                let kind = kind.to_string().to_lowercase();
-                let mut found = all.iter().filter(|row| {
-                    (&*row.client, &*row.name, &*row.kind) == (&*client, name, &*kind)
-                        && row.protocol == "tcp"
-                });
-                // All that differs between two queries from different clients.
-                found.next().map(|row| Row {
-                    time: 0.0,
-                    total: 0.0,
-                    id: None,
-                    client: String::new(),
-                    ..row.clone()
-                })
-            };
-            let ours = of(OTHER).ok_or(format!("{what}: {name} is missing"))?;
-            let plain = of(LOCALHOST).ok_or(format!("{what}: plain {name} is missing"))?;
-            assert_eq!(ours.outcome, outcome, "{what}: {ours:?}");
-            assert_eq!(ours, plain, "{what}");
-        }
-        Ok(())
-    };
-    eventually("rows", || compare("log", &read_log(&state)?));
-    eventually("events", || {
-        let events: Result<Vec<_>, _> = server.stdout().iter().map(|line| event(line)).collect();
-        compare("events", &events?)
-    });
-    let ours = read_log(&state).unwrap();
-    let ours = ours.iter().filter(|row| row.client == OTHER.to_string());
-    assert_eq!(ours.count(), cases.len(), "one row for each query");
+    let mut tls = handshake(dial(&house.lab.server, OTHER), &client).unwrap();
+    house.check(&OTHER.to_string(), |request| exchange(&mut tls, request));
 }
 
 /// A query over TLS fills the cache, and the limits per client know who asks.

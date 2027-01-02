@@ -45,7 +45,7 @@ Clients allowed by default: `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.1
 
 These environment variables do the same as flags. `BINNACLE_BLOCKLISTS` and `BINNACLE_ALLOW` hold any number of entries, separated by spaces or commas, and add to those of the flags. (Write a comma inside a URL as `%2C`.) `BINNACLE_SEED`, `BINNACLE_STATE_DIR`, `BINNACLE_INSTANCE_NAME`, `BINNACLE_SERVE_STALE` and those for the [cache](#cache) count only if their flag is not given. `BINNACLE_QUERY_LOG` and `BINNACLE_PREFETCH` are `true` or `false`, and `--query-log` and `--prefetch` win.
 
-`BINNACLE_DNS_LISTEN`, `BINNACLE_HTTP_LISTEN` and the three for [DNS over TLS](#dns-over-tls) have no flag. The [README](../README.md#settings) lists them.
+`BINNACLE_DNS_LISTEN`, `BINNACLE_HTTP_LISTEN` and those for [DNS over TLS](#dns-over-tls) and [DNS over HTTPS](#dns-over-https) have no flag. The [README](../README.md#settings) lists them.
 
 **The [seed file](seed.md) comes last.** Its blocklists and allowed names add to those of flags and variables. A single setting in it counts only if neither a flag nor a variable gives it. The log shows which values are in use and where each comes from. [More](seed.md#together-with-flags-and-variables)
 
@@ -73,6 +73,37 @@ The two files are what a Kubernetes Secret of the type `kubernetes.io/tls` holds
 - **A client that comes back can skip most of the handshake.** It gets a ticket for that, which is good for at most 12 hours and ends when Binnacle restarts. Queries are accepted only after the handshake, so nobody can record one and send it again.
 - A client may say that it speaks `dot` (ALPN), or say nothing. One that only offers something else is refused.
 - A client can send many queries at once on one connection. It gets the answers in the same order.
+
+## DNS over HTTPS
+
+Binnacle answers DNS over HTTPS ([RFC 8484](https://www.rfc-editor.org/rfc/rfc8484)) behind a proxy such as Traefik, which does the HTTPS. Binnacle itself speaks plain HTTP here. It is off unless you set both variables.
+
+| Variable | Meaning |
+| --- | --- |
+| `BINNACLE_DOH_LISTEN` | Comma-separated `ip:port` list |
+| `BINNACLE_DOH_TRUSTED_PROXIES` | Comma-separated addresses or networks of the proxies, such as `10.42.0.7` or `10.42.0.0/24` |
+
+**Only the trusted proxies can connect.** A connection from any other address is closed before anything is read.
+
+**The proxy says who the client is,** in the header `X-Forwarded-For`. Binnacle uses the last address in it, because that is the one that the proxy itself added. A client can send such a header too, but what it writes ends up before that address and is ignored. The list of allowed clients, the limits and the query log all go by the client's address.
+
+- **Everybody in a trusted network can pretend to be any client.** In Kubernetes, the range of all pods is such a network. Choose a smaller one if you can, or let a NetworkPolicy permit only the proxy.
+- **The proxy has to see the real address of the client.** A Kubernetes Service with `externalTrafficPolicy: Cluster` can replace it with the address of a node. Use `Local` for the Service of the proxy.
+- **If there is a second proxy in front of yours,** all clients look like that one, because only the last address counts.
+- **This port has nothing but `/dns-query`.** Metrics and health stay on their own port.
+- The connection from the proxy uses HTTP/1.1. Clients can use HTTP/2 or 3 if the proxy offers it.
+- **The query log and events show these queries as `tcp`.**
+
+Clients send the message with POST, or with GET in the parameter `dns`. An answer from DNS always has the status 200, also if it is an error such as REFUSED for a client that is not allowed. It has `Cache-Control: no-store`, so that the query log sees every query. The other answers of HTTP:
+
+| Status | Reason |
+| --- | --- |
+| 400 | No DNS query in the request, or the proxy did not name the client |
+| 404, 405 | Another path, or a method other than GET, HEAD and POST |
+| 408 | The message did not arrive within 10 seconds |
+| 413, 415 | Longer than 65,535 bytes, or a content type other than `application/dns-message` |
+| 429 | Too many queries of this client at once |
+| 503 | Binnacle is shutting down |
 
 ## Blocking
 
@@ -196,6 +227,10 @@ They are constants in the code. None of these can be configured yet. "One client
 | TCP connections for DNS | 128, and 16 for one client | closed |
 | Connections for DNS over TLS, counted apart from those | 128, and 8 for one client | closed |
 | Time for a TLS handshake | 5 seconds | closed |
+| Connections from proxies for DNS over HTTPS | 256 | closed |
+| Queries over HTTPS being answered for one client | 64 | status 429 |
+| Time for a message over HTTPS to arrive | 10 seconds | status 408 |
+| Time without a byte on a connection from a proxy | 120 seconds | closed |
 | Time to send the next query, or to take an answer, over TCP or TLS | 10 seconds | closed |
 | HTTP connections | 64, and 16 for one client | closed |
 | Size of a UDP response | 1,232 bytes, or less if the client says so | truncated; the client asks again over TCP |
@@ -286,7 +321,7 @@ sqlite3 -readonly query-log.sqlite3 \
 | `id` | Sorts by time of arrival. Only unique within this file. |
 | `event_id`, `instance` | The id is unique among all instances, and the same as `event.id` in the JSON events |
 | `time` | Arrival, in UTC, to the millisecond |
-| `client`, `protocol` | Address; `udp` or `tcp`. DNS over TLS is `tcp`. |
+| `client`, `protocol` | Address; `udp` or `tcp`. DNS over TLS and over HTTPS are `tcp`. |
 | `name`, `type` | What was asked. Odd bytes in names are escaped as `\DDD`. If that makes a name longer than 255 characters, its first labels are left out and it begins with `(cut)`. No host name is that long. |
 | `rcode` | `NOERROR`, `NXDOMAIN`, `SERVFAIL`, ... |
 | `outcome` | `answered`, `blocked` (by a blocklist; or, if `cache` is not NULL, because of a [private address](#private-addresses-in-public-answers)), `allowed` (an allow rule matched, then answered; `cache` says from where), `cached`, `failed` |
@@ -333,7 +368,7 @@ With `--query-events`, stdout gets one line of JSON per query. Messages about th
 | `event.duration` | Time to answer, in nanoseconds |
 | `service.name`, `service.node.name` | `binnacle`, and the instance name |
 | `client.ip` | |
-| `network.protocol`, `network.transport` | `dns`; `udp` or `tcp`. DNS over TLS is `tcp`. |
+| `network.protocol`, `network.transport` | `dns`; `udp` or `tcp`. DNS over TLS and over HTTPS are `tcp`. |
 | `dns.type` | Always `answer` |
 | `dns.question.name`, `dns.question.type`, `dns.question.class` | Odd bytes in names are escaped as `\DDD` |
 | `dns.response_code` | |
@@ -350,7 +385,7 @@ If nobody reads stdout fast enough, events are dropped and counted. DNS does not
 
 | Query | Response |
 | --- | --- |
-| From a client that is not allowed | REFUSED on UDP; on TCP the connection is closed, with or without TLS |
+| From a client that is not allowed | REFUSED on UDP; on TCP the connection is closed, with or without TLS; over HTTPS, REFUSED with the status 200 |
 | Without the "recursion desired" bit | REFUSED, except for [local names](#local-names). If a local alias leads to a public name, the answer is the alias alone. |
 | Zone transfers and other meta types, or a class other than IN | REFUSED |
 | ANY | One placeholder record, as [RFC 8482](https://www.rfc-editor.org/rfc/rfc8482) suggests |
@@ -366,7 +401,7 @@ Every DNS request that is read is counted once: in `binnacle_queries_total` if i
 | `binnacle_queries_total` | counter | `type`, `rcode`, `outcome` |
 | `binnacle_query_failures_total` | counter | `reason` |
 | `binnacle_requests_rejected_total` | counter | `reason` |
-| `binnacle_tcp_connections_rejected_total` | counter | `reason`. Includes DNS over TLS. |
+| `binnacle_tcp_connections_rejected_total` | counter | `reason`. Includes DNS over TLS and over HTTPS, where `client_not_allowed` is an address that is not a trusted proxy. |
 | `binnacle_query_duration_seconds` | histogram | `outcome` |
 | `binnacle_upstream_duration_seconds` | histogram | |
 | `binnacle_cache_lookups_total` | counter | `result`: `hit`, `stale`, `miss`, `remembered_failure` |

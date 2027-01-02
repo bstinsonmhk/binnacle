@@ -13,6 +13,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll, ready},
+    time::Duration,
 };
 
 use axum::{Router, extract::State, http::StatusCode, routing::get, serve::Listener};
@@ -88,7 +89,9 @@ impl Listener for LimitedListener {
             // Axum's own implementation pauses after errors and never gives up.
             let (stream, peer) = Listener::accept(&mut self.listener).await;
             match self.slots.try_acquire(peer.ip()) {
-                Ok(slot) => return (LimitedStream::new(stream, slot), peer),
+                Ok(slot) => {
+                    return (LimitedStream::new(stream, slot, HTTP_IDLE_TIMEOUT), peer);
+                }
                 Err(full) => tracing::debug!(client = %peer, ?full, "HTTP connection refused"),
             }
         }
@@ -99,18 +102,21 @@ impl Listener for LimitedListener {
     }
 }
 
-/// A connection that fails once no byte has moved for [`HTTP_IDLE_TIMEOUT`].
+/// A connection that fails once no byte has moved for some time.
 pub struct LimitedStream {
     stream: TcpStream,
     idle: Pin<Box<Sleep>>,
+    limit: Duration,
     _slot: Slot,
 }
 
 impl LimitedStream {
-    fn new(stream: TcpStream, slot: Slot) -> Self {
+    /// Allows `limit` without a byte. Gives the slot back at the end.
+    pub(super) fn new(stream: TcpStream, slot: Slot, limit: Duration) -> Self {
         Self {
             stream,
-            idle: Box::pin(sleep(HTTP_IDLE_TIMEOUT)),
+            idle: Box::pin(sleep(limit)),
+            limit,
             _slot: slot,
         }
     }
@@ -122,7 +128,8 @@ impl LimitedStream {
         result: Poll<io::Result<T>>,
     ) -> Poll<io::Result<T>> {
         if result.is_ready() {
-            self.idle.as_mut().reset(Instant::now() + HTTP_IDLE_TIMEOUT);
+            let end = Instant::now() + self.limit;
+            self.idle.as_mut().reset(end);
             return result;
         }
         ready!(self.idle.as_mut().poll(context));

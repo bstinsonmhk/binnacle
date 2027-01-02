@@ -53,6 +53,23 @@ pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// courtesy, and the server may be waiting for it in order to stop.
 pub const TLS_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Open connections from proxies for DNS over HTTPS. There is no limit for each
+/// proxy, because one usually speaks for everybody. Each connection carries one query
+/// at a time.
+pub const DOH_CONNECTIONS: usize = 256;
+
+/// Queries over HTTPS being answered at once for one client, so that a single device
+/// cannot use up [`DOH_CONNECTIONS`]. As many as it may have lookups in progress.
+pub const DOH_QUERIES_PER_CLIENT: usize = 64;
+
+/// How long a connection from a proxy may go without moving a byte. Longer than the
+/// 90 seconds for which Traefik keeps one by default: if we were first, it could send
+/// a query just as we close.
+pub const DOH_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long connections from proxies may take to end once all queries are answered.
+pub const DOH_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// Open connections to the HTTP listener.
 pub const HTTP_CONNECTIONS: usize = 64;
 
