@@ -128,7 +128,9 @@ Clients that ask the same question at the same time share one lookup. It counts 
 
 The size of a reply is what its records take in memory, not on the wire. For records made of very many tiny strings that is up to about 24 times as much. So a TXT record with thousands of one-letter strings can be refused, even if it is valid. Ordinary records stay far below the limit.
 
-**How long a first lookup takes:** at most 5 round trips to name servers, one after another, for a signed name three zones deep with nothing in the cache. So if a name server takes 50 ms to answer, that is about a quarter of a second. This is not the number of queries: many are sent side by side, so 5 round trips take about 12 queries in total. Each zone further down adds one round trip and about 3 queries. A slow or silent name server adds to this.
+**How long a first lookup takes:** at most 5 round trips to name servers, one after another, for a signed name three zones deep with nothing in the cache. So if a name server takes 50 ms to answer, that is about a quarter of a second. This is not the number of queries: many are sent side by side, so 5 round trips take about 12 queries in total. Each zone further down adds one round trip and about 3 queries.
+
+It takes longer if the name is an alias (CNAME), because the name that it leads to is looked up as well. It also takes longer if a zone's name servers are listed without their addresses, because those have to be looked up first. A slow or silent name server adds to this, too.
 
 A zone with more than 13 name servers still resolves, but looking it up can take a few more queries. Of the addresses that come with a list of name servers, the first 64 are used.
 
