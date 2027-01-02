@@ -215,7 +215,10 @@ impl Memory {
     /// longer one: a server is asked for a zone's name servers only if it is
     /// responsible for the parent or the zone itself.
     fn learn(&self, zone: &Name, response: &DnsResponse) {
-        let is_referral = !response.authoritative
+        // What was cut off may list a part of the servers, and the whole one is not
+        // remembered if it has too many. Then the part would stand in for it.
+        let is_referral = !response.truncation
+            && !response.authoritative
             && count(response) <= MAX_REFERRAL_RECORDS
             && (response.authorities.iter()).any(|record| is_ns_of(record, zone));
         if !is_referral {
