@@ -4,7 +4,10 @@ use std::{
     collections::BTreeSet,
     fmt::Write,
     net::Ipv4Addr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -1332,6 +1335,43 @@ fn h84_truncated_keys_of_a_zone_with_a_large_answer() {
     assert_eq!(got.code(), ResponseCode::NoError, "{}", lab.net.log());
     // With the large reply known, this goes the same way from the start.
     lab.check("other.large.test.", A, Want::NxDomain(true));
+}
+
+/// A referral that is cut off over UDP names some of the servers only. If the whole
+/// one, over TCP, has more servers than are remembered, the part must not take its
+/// place. Here the only server in the part is dead. With 13 servers or fewer, the whole
+/// one replaces it.
+#[test]
+fn h85_a_truncated_referral_is_not_remembered() {
+    const ZONE: &str = "e.d.c.b.test.";
+    let servers: Vec<_> = (20..40).map(ip).collect();
+    // Long enough below the zone that several labels are asked about at once.
+    let question = format!("www.i.h.g.f.{ZONE}");
+    let Some(lab) = lab(|plan| {
+        plan.zone(ZONE, &servers, Denial::Nsec, "www.i.h.g.f A 192.0.2.20");
+    }) else {
+        return;
+    };
+    let dead = name(&format!("ns20.{ZONE}"));
+    lab.net.behave(ip(39), net::silent());
+    // As a server does that limits its rate: only the first replies are cut off.
+    let truncated = AtomicUsize::new(0);
+    let cut_off = move |seen: &Seen, reply: &mut Message| {
+        let is_referral = (reply.authorities.iter()).any(|record| record.name == name(ZONE));
+        if seen.tcp || !is_referral || seen.kind != RecordType::NS {
+            return;
+        }
+        if truncated.fetch_add(1, Relaxed) < 2 {
+            (reply.authorities)
+                .retain(|record| matches!(&record.data, RData::NS(server) if server.0 == dead));
+            reply.additionals.retain(|record| record.name == dead);
+            reply.metadata.truncation = true;
+        }
+    };
+    lab.net.behave(TEST, net::altered(cut_off));
+    let got = lab.ask(&question, A);
+    let verdict = got.judge(Want::Secure(&["192.0.2.20"]));
+    assert!(verdict.is_ok(), "{verdict:?}\n{}", lab.net.log());
 }
 
 /// How long a first lookup may take, whatever the distance: five round trips one
