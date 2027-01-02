@@ -247,7 +247,10 @@ mod tests {
     use std::{
         net::{IpAddr, Ipv4Addr},
         path::Path,
-        sync::atomic::{AtomicUsize, Ordering::Relaxed},
+        sync::{
+            Mutex, Weak,
+            atomic::{AtomicUsize, Ordering::Relaxed},
+        },
     };
 
     use async_trait::async_trait;
@@ -633,6 +636,120 @@ mod tests {
                 }
             }
             assert_eq!(resolver.1.load(Relaxed), 1);
+        }
+    }
+
+    /// The stages of one configuration. Each use of one is noted, and puts the next
+    /// configuration in place, as a reload at that moment would.
+    #[derive(Clone)]
+    struct Reloading {
+        generation: usize,
+        zones: Arc<Zones>,
+        used: Arc<Mutex<Vec<(usize, &'static str)>>>,
+        pipeline: Weak<Pipeline>,
+    }
+
+    impl Reloading {
+        fn stages(self) -> Stages {
+            // Only the first refuses private addresses.
+            let exempt: &[&str] = if self.generation == 1 {
+                &[]
+            } else {
+                &["example.com", "*.example.com", "public.test"]
+            };
+            let exempt = exempt.iter().map(|rule| rule.parse().unwrap()).collect();
+            Stages {
+                local_zone: Box::new(Zone(self.clone())),
+                allowlist: Box::new(self.clone()),
+                blocklist: Box::new(self),
+                private_answers: PrivateAnswers::new(exempt, 1),
+            }
+        }
+
+        fn using(&self, stage: &'static str) {
+            let pipeline = self.pipeline.upgrade().unwrap();
+            if stage == "zone" {
+                // Nothing is replaced before this, so two readings up to here are of the
+                // same stages. But who reads holds on to them: besides the pipeline and
+                // this line, only one may. Not noticed are a reading with `load`, which
+                // does not count, and one that was let go of already.
+                let stages = pipeline.stages.load_full();
+                assert_eq!(Arc::strong_count(&stages), 3, "read more than once");
+            }
+            self.used.lock().unwrap().push((self.generation, stage));
+            let next = Self {
+                generation: self.generation + 1,
+                ..self.clone()
+            };
+            pipeline.replace(next.stages());
+        }
+    }
+
+    struct Zone(Reloading);
+
+    impl Filter for Zone {
+        fn check(&self, context: &mut QueryContext) -> Option<Reply> {
+            self.0.using("zone");
+            LocalZone::new(self.0.zones.clone()).check(context)
+        }
+    }
+
+    impl Exempt for Reloading {
+        fn allows(&self, _: &Question) -> Option<Rule> {
+            self.using("allows");
+            None
+        }
+    }
+
+    impl Filter for Reloading {
+        fn check(&self, _: &mut QueryContext) -> Option<Reply> {
+            self.using("blocklists");
+            None
+        }
+    }
+
+    /// Two readings of the stages could be of two configurations, if one is replaced
+    /// in between. Here one always is.
+    #[tokio::test]
+    async fn a_query_reads_the_stages_once() {
+        let seed = "version: 1\nzones: [{name: example.com, records: [\
+                    {name: local.example.com, type: A, value: 192.168.1.1}, \
+                    {name: partly.example.com, type: AAAA, value: '::9'}, \
+                    {name: alias.example.com, type: CNAME, value: public.test}]}]";
+        let seed = Seed::parse(seed.as_bytes(), Path::new("x")).unwrap();
+        let zones = Arc::new(Zones::new(&seed));
+        let all: &[_] = &[(1, "zone"), (1, "allows"), (1, "blocklists")];
+        for (name, stage, expected) in [
+            ("local.example.com.", Stage::LocalZone, &all[..1]),
+            ("alias.example.com.", Stage::PrivateAnswers, &all[..1]),
+            ("partly.example.com.", Stage::PrivateAnswers, all),
+            ("example.com.", Stage::PrivateAnswers, all),
+            // Outside every local zone, as nearly all names are.
+            ("public.test.", Stage::PrivateAnswers, all),
+        ] {
+            let private = Reply {
+                answers: vec![Record::from_rdata(
+                    name.parse().unwrap(),
+                    300,
+                    RData::A(A::new(192, 168, 1, 1)),
+                )],
+                ..Reply::empty(ResponseCode::NoError)
+            };
+            let used = Arc::new(Mutex::new(Vec::new()));
+            let pipeline = Arc::new(pipeline(Arc::new(Always(private))));
+            let first = Reloading {
+                generation: 1,
+                zones: zones.clone(),
+                used: used.clone(),
+                pipeline: Arc::downgrade(&pipeline),
+            };
+            pipeline.replace(first.stages());
+
+            let mut context = context(false);
+            context.question.name = name.parse().unwrap();
+            let (_, record) = pipeline.run(context).await;
+            assert_eq!(*used.lock().unwrap(), expected, "{name}");
+            assert_eq!(record.stage, stage, "{name}");
         }
     }
 }
