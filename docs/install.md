@@ -46,6 +46,8 @@ metadata: {name: lan, namespace: metallb-system}
 EOF
 ```
 
+**If you have MetalLB already,** it must be 0.14.9 or later. Older versions do not know the annotation `metallb.io/loadBalancerIPs`, which the chart uses for `service.address`. They ignore it without an error and pick an address themselves *(read in the source of 0.14.8 and 0.14.9, not tried)*.
+
 You also need [Helm](https://helm.sh) 3 or 4, and Kubernetes 1.30 or later. Leave CoreDNS as it is: it goes on serving the names inside the cluster.
 
 ## Install
@@ -94,8 +96,8 @@ extraArgs:
 | `service.address` | none | The address for all your devices. Set it: without it, MetalLB picks one. |
 | `queryLog.enabled` | `false` | Records who looks up what. Read [Logs and privacy](../README.md#logs-and-privacy) first. |
 | `queryLog.days`, `queryLog.maxMiB` | 30, 1024 | How much to keep, on each node |
-| `state.type` | `hostPath` | `emptyDir` writes nothing outside the pod, and loses the log with it. The test runs it under a `restricted` namespace. |
-| `state.hostPath` | `/var/lib/binnacle-dns/...` | Directory on each node for the log and copies of blocklists |
+| `state.type` | `hostPath` | `emptyDir` writes nothing outside the pod. A new pod, as after an upgrade, starts without the log, the copies of blocklists and the last good seed file. The test runs it under a `restricted` namespace. |
+| `state.hostPath` | `/var/lib/binnacle-dns/...` | Directory on each node for the log and for copies of blocklists and the seed file |
 | `seed.content`, `seed.existingConfigMap` | empty seed | The [seed file](#the-seed-file) |
 | `extraArgs` | none | Any other flag from the [reference](reference.md#flags) |
 | `resources.limits.memory` | `512Mi` | Allow more above about two million blocked names |
@@ -104,11 +106,11 @@ extraArgs:
 
 [values.yaml](../charts/binnacle-dns/values.yaml) lists all of them. A misspelled value is an error.
 
-**The directory on the node** is created where it is missing, and belongs to user 65532 and nobody else. A short step that runs as root does that before Binnacle starts. If the directory cannot be used, DNS works all the same, but there is no query log and `binnacle_query_log_up` is 0. Two things to know:
+**The directory on the node** is created where it is missing. Each time a pod starts, a short step that runs as root then gives the directory to user 65532 and closes it to everybody else (`chown 65532:65532` and `chmod 0700`). It does not touch what is inside. **So never set `state.hostPath` to a directory that something else uses.** The chart refuses directories that belong to the system, such as `/etc/...`, `/usr/...` and `/var/lib` itself, but it cannot know all of them. If the directory cannot be used, DNS works all the same, but there is no query log and `binnacle_query_log_up` is 0. Two things to know:
 
 - A cluster that enforces the Pod Security Standards has to allow `privileged` in this namespace, because `baseline` forbids directories of the node. With `state.type: emptyDir`, `restricted` is enough: the test installs it in a namespace that enforces `restricted` and the pods start and answer. k3s enforces nothing by default.
 - With SELinux, containers may not write there until you label it *(not tried)*: `sudo semanage fcontext -a -t container_file_t '/var/lib/binnacle-dns(/.*)?'`, then `sudo restorecon -R /var/lib/binnacle-dns`.
-- **To serve both IPv4 and IPv6,** set `service.ipFamilyPolicy: RequireDualStack`, `service.ipFamilies: [IPv4, IPv6]`, `listenAddress: "[::]"`, and give `service.address` a MetalLB address of each family. A test checks only that the chart puts these values into the Service and the pod. Whether Binnacle then answers over both is *(not tried)*, because the test cluster has IPv4 only.
+- **To serve both IPv4 and IPv6,** set `service.ipFamilyPolicy: RequireDualStack`, `service.ipFamilies: [IPv4, IPv6]`, `listenAddress: "[::]"`, and give `service.address` a MetalLB address of each family. The chart refuses values that do not agree. **Every node needs IPv6 in its kernel for `[::]`.** Where IPv6 is turned off, Binnacle stops at once with `cannot listen on [::]:1053 for dns: Address family not supported by protocol`, and the pod starts again and again. A test checks only that the chart puts these values into the Service and the pod. Whether Binnacle then answers over both is *(not tried)*, because the test cluster has IPv4 only.
 
 To read the log *(the test reads it with a script, not with the `sqlite3` tool)*, see [Logs and privacy](../README.md#logs-and-privacy). On a node, it is in `/var/lib/binnacle-dns/binnacle/binnacle-dns/query-log.sqlite3`. Each node has the queries that it answered.
 
@@ -133,7 +135,17 @@ To go back, put the old address into the DHCP settings.
 - **With Helm:** `--set-file seed.content=seed.yaml` at every install and upgrade. *(Not tried on a cluster. That it renders the right ConfigMap was checked by hand.)*
 - **With Flux or Kustomize:** a ConfigMap of your own in the namespace `binnacle`, with the key `seed.yaml`. Name it in `seed.existingConfigMap`. The chart then creates none. The test does this with `kubectl apply`. Flux and Kustomize themselves were *(not tried)*.
 
-Choose one. If you change the chart's own ConfigMap by hand, the next `helm upgrade` stops with a conflict, or undoes your change.
+**Do not put a secret into the seed file,** such as a blocklist address with a token. Both ways use a ConfigMap, which more people can usually read than a Secret, and the chart cannot take the file from a Secret yet. Give Binnacle that one list from a Secret of your own, which adds to the lists in the file *(not tried on a cluster)*:
+
+```yaml
+# my-values.yaml
+extraEnv:
+  - name: BINNACLE_BLOCKLISTS
+    valueFrom:
+      secretKeyRef: {name: private-blocklists, key: urls}
+```
+
+Choose one of the two ways. If you change the chart's own ConfigMap by hand, the next `helm upgrade` stops with a conflict, or undoes your change.
 
 **A change takes one to two minutes.** The kubelet brings it to each node, and in our tests that took 53 to 86 seconds. Pods are not restarted.
 
@@ -149,7 +161,7 @@ generatorOptions:
 
 **Which version does each pod have?** The metric `binnacle_seed_info` has the hash of the file in use, and `binnacle_seed_last_load_success` is 0 if the newest file was refused. All pods should have the same hash two minutes after a change.
 
-**A broken file** changes nothing: pods go on with the last good one, and the log says what is wrong and in which line. Correct the file and deliver it again. A few settings, under `resolver`, take effect only after a restart; `binnacle_seed_restart_needed` is then 1 *(command not tried)*:
+**A broken file** changes nothing: pods go on with the last good one, and the log says what is wrong and in which line. Correct the file and deliver it again. With the default `state.type: hostPath`, this is also true for a pod that starts while the file is broken, because a copy of the last good file is on the node. **With `emptyDir` it is not:** a new pod has no copy. It starts without your local names and the blocklists in the file, still counts as ready, and can get the address. So correct the file before you upgrade. A few settings, under `resolver`, take effect only after a restart; `binnacle_seed_restart_needed` is then 1 *(command not tried)*:
 
 ```sh
 kubectl -n binnacle rollout restart daemonset/binnacle-dns
@@ -190,7 +202,7 @@ git pull
 helm upgrade binnacle-dns charts/binnacle-dns --namespace binnacle --values my-values.yaml
 ```
 
-On each node in turn, the new pod starts and has to work before the old one stops. In our tests no query was lost, also on a cluster with one node. If the new image cannot be fetched, the old pod goes on answering. For some seconds, two pods run on the node and use up to twice the memory.
+On each node in turn, the new pod starts and has to work before the old one stops. The test asks ten times a second during that, also on a cluster with one node, and allows one lost query per protocol. In 66 upgrades in CI, one lost a query, with 1.1 seconds of silence, and the others lost none. If the new image cannot be fetched, the old pod goes on answering. For some seconds, two pods run on the node and use up to twice the memory.
 
 A pod that is deleted, or a node that restarts, does leave a gap. On a cluster with one node, DNS is off for that time.
 
@@ -201,7 +213,7 @@ helm history binnacle-dns --namespace binnacle
 helm rollback binnacle-dns --namespace binnacle        # to the version before
 ```
 
-In one CI run, a single UDP query right after going back got no answer within 2 seconds. The cause is not known. Devices ask again by themselves.
+Going back has the same limit as an upgrade: one lost query per protocol. Before the test measured that, a single UDP query right after going back once got no answer within 2 seconds. The cause is not known. Devices ask again by themselves.
 
 If a newer version has changed the format of the query log, an older one leaves the file alone and keeps no log until you move the file away.
 
@@ -223,6 +235,7 @@ Running pods do not need the Kubernetes API: they keep answering, and a containe
 | --- | --- |
 | `EXTERNAL-IP` is `<pending>` | MetalLB is missing, or no pool has the address: `kubectl -n binnacle describe service binnacle-dns` |
 | `EXTERNAL-IP` shows the nodes' addresses | ServiceLB is still on |
+| `EXTERNAL-IP` is another address from the pool | MetalLB is [older than 0.14.9](#before-you-start) |
 | The address does not answer, but the pods are ready | From a node, the address can work although it does not from outside. Ask from another computer. Wi-Fi access points and switches that filter ARP can hide it *(not tried)*. |
 | `REFUSED` | The device's address is not in an allowed network, as with public IPv6 addresses: [Exposing it safely](../README.md#exposing-it-safely) |
 | All clients in the log have the same address | Something between them and Binnacle rewrites addresses. The Service must have `externalTrafficPolicy: Local`. |

@@ -139,7 +139,24 @@
         },
         "hostPath": {
           "type": "string",
-          "pattern": "^(/[^/]+){2,}$|^$"
+          "description": "A directory for this release alone: a step that runs as root gives it to user 65532 and closes it to everybody else. So directories of the system are refused.",
+          "pattern": "^(/[^/]+){2,}$|^$",
+          "not": {
+            "anyOf": [
+              {
+                "pattern": "^/(bin|boot|dev|etc|lib|lib32|lib64|libx32|proc|root|run|sbin|sys|usr)/"
+              },
+              {
+                "pattern": "^/(var|home)/[^/]+$"
+              },
+              {
+                "pattern": "^/var/(run|lib/(cni|containerd|containers|docker|etcd|kubelet|rancher|systemd))(/|$)"
+              },
+              {
+                "pattern": "/[.][.]?(/|$)"
+              }
+            ]
+          }
         }
       }
     },

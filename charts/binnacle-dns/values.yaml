@@ -51,13 +51,16 @@ queryLog:
   # Shorten client addresses to their network.
   anonymiseClients: false
 
-# Copies of blocklists, and the query log. Each node has its own.
+# Copies of blocklists and of the last good seed file, and the query log. Each node has
+# its own.
 state:
   # hostPath: a directory on the node, which survives upgrades.
-  # emptyDir: gone with the pod, so also after an upgrade.
+  # emptyDir: gone with the pod, so also after an upgrade. If the seed file is broken at
+  # that time, the new pod starts without local names.
   type: hostPath
   # Default: /var/lib/NAME/NAMESPACE/RELEASE. Created on every node that has none.
-  # Must be on a local disk, and belong to this release alone.
+  # Must be on a local disk, and belong to this release alone: a step that runs as root
+  # gives it to user 65532 and closes it to everybody else.
   hostPath: ""
 
 # More flags and variables for Binnacle, from docs/reference.md. Whoever can read the

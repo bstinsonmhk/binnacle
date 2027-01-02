@@ -117,6 +117,39 @@ class Chart(unittest.TestCase):
         self.assertEqual(env["BINNACLE_DNS_LISTEN"], "[::]:1053")
         self.assertEqual(env["BINNACLE_HTTP_LISTEN"], "[::]:8080")
 
+    def test_values_for_ipv6_have_to_agree(self):
+        both = r"service.address=192.0.2.53\,2001:db8::53"
+        require = "service.ipFamilyPolicy=RequireDualStack"
+        prefer = "service.ipFamilyPolicy=PreferDualStack"
+        families = "service.ipFamilies={IPv4,IPv6}"
+        listen = "listenAddress=[::]"
+        for settings, named in (
+            ((both, require), "listenAddress"),
+            ((prefer,), "listenAddress"),
+            (("service.address=2001:db8::53",), "listenAddress"),
+            (("service.ipFamilies={IPv6}",), "listenAddress"),
+            ((both, listen), "ipFamilyPolicy"),
+            ((families, listen), "ipFamilyPolicy"),
+            (("service.address=192.0.2.53", require, listen), "service.address"),
+            ((r"service.address=192.0.2.53\,192.0.2.54", require, listen), "two IPv4"),
+            (("service.address=2001:db8::53", "service.ipFamilies={IPv4}", listen), "IPv6"),
+        ):
+            with self.subTest(settings):
+                result = helm(*settings)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(named, result.stderr)
+        for settings in (
+            (both, require, listen),
+            (both, prefer, families, listen),
+            (require, listen),
+            # On a cluster with one family, this is a Service with one address.
+            ("service.address=192.0.2.53", prefer, listen),
+            ("service.address=2001:db8::53", "service.ipFamilies={IPv6}", listen),
+            (listen,),
+        ):
+            with self.subTest(settings):
+                render(*settings)
+
     def test_the_seed_is_mounted_as_a_whole(self):
         [mount] = [m for m in self.container["volumeMounts"] if m["name"] == "seed"]
         self.assertEqual(
@@ -227,6 +260,28 @@ class Chart(unittest.TestCase):
         self.assertEqual(found, ["binnacle-dns-headless"])
         rules = objects["NetworkPolicy", "binnacle-dns"]["spec"]["ingress"]
         self.assertEqual([len(rule["ports"]) for rule in rules], [2, 1])
+
+    def test_directories_of_the_system_are_refused(self):
+        # As root, the first step takes the directory away from everybody else.
+        refused = """/ /etc /var /usr /home /etc/rancher /usr/bin /usr/local/binnacle /run/binnacle
+            /root/binnacle /var/lib /var/log /var/run/binnacle /home/alex /var/lib/rancher
+            /var/lib/rancher/k3s /var/lib/kubelet/pods /var/lib/. /srv/../etc /var/lib/"""
+        for path in refused.split():
+            with self.subTest(path):
+                result = helm(f"state.hostPath={path}")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("hostPath", result.stderr)
+        for path in (
+            "/var/lib/binnacle-dns",
+            "/var/lib/binnacle-dns/a/b",
+            "/srv/binnacle",
+            "/mnt/disk/binnacle",
+            "/home/alex/binnacle",
+            "/opt/.binnacle",
+        ):
+            with self.subTest(path):
+                volumes = pod_of(render(f"state.hostPath={path}"))["volumes"]
+                self.assertIn(path, [v.get("hostPath", {}).get("path") for v in volumes])
 
     def test_wrong_values_are_refused(self):
         for setting in (
