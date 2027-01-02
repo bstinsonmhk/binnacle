@@ -381,6 +381,11 @@ mod tests {
                 "dnssec_expired",
             ),
             (
+                ResolveError::Bogus.into(),
+                Some(ExtendedError::SignatureNotYetValid),
+                "dnssec_not_yet_valid",
+            ),
+            (
                 ResolveError::LimitExceeded("loop".to_owned()).into(),
                 None,
                 "limit_exceeded",

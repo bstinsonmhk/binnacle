@@ -177,7 +177,7 @@ mod tests {
         DNSClass, Name, Record, RecordType,
         rdata::{
             A, AAAA, CNAME, HTTPS, SVCB, TXT,
-            svcb::{IpHint, SvcParamKey},
+            svcb::{Alpn, IpHint, SvcParamKey},
         },
     };
 
@@ -236,6 +236,13 @@ mod tests {
         let alias = RData::CNAME(CNAME("other.example.".parse().unwrap()));
         let text = TXT::try_new([&b"10.0.0.1"[..]].into_iter()).unwrap();
         let hint = |all: Vec<A>| https(SvcParamValue::Ipv4Hint(IpHint(all)));
+        let service = |params| RData::SVCB(SVCB::new(1, Name::root(), params));
+        let hint_of = |address| {
+            let hint = SvcParamValue::Ipv4Hint(IpHint(vec![address]));
+            (SvcParamKey::Ipv4Hint, hint)
+        };
+        let alpn = SvcParamValue::Alpn(Alpn(vec!["h2".to_owned()]));
+        let alpn = (SvcParamKey::Alpn, alpn);
         for (data, refused) in [
             (vec![], false),
             (vec![RData::A(public)], false),
@@ -249,6 +256,8 @@ mod tests {
                 vec![https(SvcParamValue::Ipv6Hint(IpHint(vec![ula])))],
                 true,
             ),
+            (vec![service(vec![alpn.clone()])], false),
+            (vec![service(vec![alpn, hint_of(private)])], true),
             (vec![RData::TXT(text.clone())], false),
         ] {
             let question = Question {

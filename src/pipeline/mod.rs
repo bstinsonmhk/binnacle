@@ -603,6 +603,262 @@ mod tests {
         assert!(reply.authoritative && reply.answers.len() == 1);
     }
 
+    /// A public answer with an address of the home in it, next to a public one.
+    fn leads_home() -> Reply {
+        let mut found = reply(DnssecStatus::Secure);
+        let mut private = found.answers[0].clone();
+        private.data = RData::A(A::new(192, 168, 7, 7));
+        found.answers.push(private);
+        found
+    }
+
+    /// Stages that only refuse private addresses, except for these names.
+    fn private_except(exempt: &[&str]) -> Stages {
+        let exempt = exempt.iter().map(|rule| rule.parse().unwrap());
+        Stages {
+            private_answers: PrivateAnswers::new(exempt.collect(), 7),
+            ..Stages::default()
+        }
+    }
+
+    /// The client hears "no such record". The cache keeps what public DNS said, so an
+    /// exception works at once, and so does taking it back.
+    #[tokio::test]
+    async fn a_private_address_is_refused_unless_the_name_is_exempt_now() {
+        let pipeline = pipeline(Once::new(leads_home()));
+        let mut lookups = Vec::new();
+        for exempt in [&[][..], &["*.example.com"], &["other.example"]] {
+            pipeline.replace(private_except(exempt));
+            // CD is about validation only.
+            for checking_disabled in [false, true] {
+                let (reply, record) = pipeline.run(context(checking_disabled)).await;
+                assert_eq!(reply.response_code, ResponseCode::NoError);
+                assert_eq!(record.list, None);
+                lookups.extend(record.cache);
+                if exempt == ["*.example.com"] {
+                    assert_eq!(reply.answers, leads_home().answers);
+                    assert_eq!(reply.extended_error, None);
+                    assert_eq!(record.outcome, Outcome::Cached);
+                    continue;
+                }
+                assert!(reply.answers.is_empty(), "{exempt:?}");
+                assert_eq!(reply.extended_error, Some(ExtendedError::Blocked));
+                let [soa] = &reply.authorities[..] else {
+                    panic!("clients do not keep this: {reply:?}");
+                };
+                let RData::SOA(content) = &soa.data else {
+                    panic!("{soa}");
+                };
+                // How long clients keep it (RFC 2308 section 5).
+                assert_eq!(soa.ttl.min(content.minimum), 7);
+                assert_eq!(record.outcome, Outcome::Blocked);
+                assert_eq!(
+                    (record.stage, record.source),
+                    (Stage::PrivateAnswers, Source::Policy)
+                );
+            }
+        }
+        // The cache was asked each time, unlike for a name on a blocklist.
+        assert_eq!(lookups[0], CacheLookup::Miss);
+        assert_eq!(lookups[1..], [CacheLookup::Hit; 5]);
+    }
+
+    /// What is logged, for a test to read.
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend(text);
+            Ok(text.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The normal log never says what was asked for. Debug messages do.
+    #[tokio::test]
+    async fn refusals_are_one_warning_without_names_and_a_debug_message_each() {
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let pipeline = pipeline(Arc::new(Always(leads_home())));
+        let names = ["nas.example.com.", "tv.example.com."];
+        for name in names {
+            let mut context = context(false);
+            context.question.name = name.parse().unwrap();
+            let (_, record) = pipeline.run(context).await;
+            assert_eq!(record.stage, Stage::PrivateAnswers);
+        }
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let (debug, normal): (Vec<_>, Vec<_>) =
+            log.lines().partition(|line| line.contains("DEBUG"));
+        let [warning] = normal[..] else {
+            panic!("not one line:\n{log}");
+        };
+        assert!(warning.contains("WARN") && warning.contains("DNS rebinding"));
+        assert!(!warning.contains("example.com"), "{warning}");
+        for name in names {
+            let refused = |line: &&&str| line.contains(name) && line.contains("192.168.7.7");
+            assert_eq!(debug.iter().filter(refused).count(), 1, "{log}");
+        }
+    }
+
+    /// Knows one public name, and counts the questions.
+    struct Only(&'static str, Reply, AtomicUsize);
+
+    #[async_trait]
+    impl Resolver for Only {
+        async fn resolve(
+            &self,
+            question: &Question,
+            _: &Arc<ResolveStats>,
+        ) -> Result<Reply, ResolveError> {
+            self.2.fetch_add(1, Relaxed);
+            if question.name == self.0.parse().unwrap() {
+                return Ok(self.1.clone());
+            }
+            Err(ResolveError::Internal(format!("asked for {question:?}")))
+        }
+    }
+
+    /// Zones with an alias for the public name example.com, and a local address.
+    fn zones() -> LocalZone {
+        let seed = "version: 1\nzones: [\
+                    {name: home.arpa, records: [\
+                    {name: my.home.arpa, type: CNAME, value: example.com}, \
+                    {name: nas.home.arpa, type: A, value: 192.168.1.10}]}, \
+                    {name: example.net, records: [\
+                    {name: nas.example.net, type: A, value: 192.168.1.10}]}]";
+        let seed = Seed::parse(seed.as_bytes(), Path::new("x")).unwrap();
+        LocalZone::new(Arc::new(Zones::new(&seed)))
+    }
+
+    /// What it leads to is never blocked, but it is public, so a private address needs
+    /// an exception: for the public name, not for the alias.
+    #[tokio::test]
+    async fn a_local_alias_leads_to_a_public_name() {
+        for (found, exempt, refused) in [
+            (reply(DnssecStatus::Secure), &[][..], false),
+            (leads_home(), &[], true),
+            (leads_home(), &["my.home.arpa"], true),
+            (leads_home(), &["example.com"], false),
+        ] {
+            let lists = Blocklists::with_content(&[(URL, "example.com\nmy.home.arpa\n")]);
+            let public = found.answers.clone();
+            let resolver = Arc::new(Only("example.com.", found, AtomicUsize::new(0)));
+            let pipeline = pipeline(resolver);
+            pipeline.replace(Stages {
+                local_zone: Box::new(zones()),
+                blocklist: Box::new(Blocklist::new(Arc::new(lists), BlockedAnswer::default())),
+                ..private_except(exempt)
+            });
+            let mut context = context(false);
+            context.question.name = "my.home.arpa.".parse().unwrap();
+            let (reply, record) = pipeline.run(context).await;
+            assert_eq!(reply.response_code, ResponseCode::NoError);
+            let [alias, rest @ ..] = &reply.answers[..] else {
+                panic!("no alias: {reply:?}");
+            };
+            assert_eq!(alias.record_type(), RecordType::CNAME);
+            assert_eq!(rest, if refused { &[][..] } else { &public }, "{exempt:?}");
+            // The alias is not signed.
+            assert!(reply.authoritative && reply.dnssec != DnssecStatus::Secure);
+            assert_eq!(record.list, None);
+            assert_eq!(record.stage == Stage::PrivateAnswers, refused);
+            assert_eq!(record.outcome == Outcome::Blocked, refused);
+        }
+    }
+
+    /// For a client that does not want us to look anything up: local names, and of an
+    /// alias for a public name the alias alone.
+    #[tokio::test]
+    async fn local_names_are_answered_without_a_lookup() {
+        let found = reply(DnssecStatus::Secure);
+        let resolver = Arc::new(Only("example.com.", found, AtomicUsize::new(0)));
+        let pipeline = pipeline(resolver.clone());
+        pipeline.replace(Stages {
+            local_zone: Box::new(zones()),
+            ..Stages::default()
+        });
+        // In the cache from now on, which is not to be told either.
+        pipeline.run(context(false)).await;
+        for (name, record_type, expected) in [
+            ("nas.home.arpa.", RecordType::A, Some(Some(RecordType::A))),
+            (
+                "my.home.arpa.",
+                RecordType::A,
+                Some(Some(RecordType::CNAME)),
+            ),
+            ("no.home.arpa.", RecordType::A, Some(None)),
+            ("example.com.", RecordType::A, None),
+            // The name is local, but this type of it is public.
+            ("nas.example.net.", RecordType::AAAA, None),
+        ] {
+            let mut context = context(false);
+            context.question.name = name.parse().unwrap();
+            context.question.record_type = record_type;
+            let Some((reply, record)) = pipeline.run_local(context) else {
+                assert_eq!(expected, None, "{name}");
+                continue;
+            };
+            let types: Vec<_> = reply.answers.iter().map(Record::record_type).collect();
+            assert_eq!(Some(types.first().copied()), expected, "{name}");
+            assert!(types.len() <= 1 && reply.authoritative, "{reply:?}");
+            assert_eq!(
+                (record.stage, record.outcome),
+                (Stage::LocalZone, Outcome::Answered)
+            );
+            assert_eq!((record.cache, record.upstream), (None, None));
+        }
+        assert_eq!(resolver.2.load(Relaxed), 1);
+    }
+
+    /// Fails with this error.
+    struct Fails(ResolveError);
+
+    #[async_trait]
+    impl Resolver for Fails {
+        async fn resolve(
+            &self,
+            _: &Question,
+            _: &Arc<ResolveStats>,
+        ) -> Result<Reply, ResolveError> {
+            Err(self.0.clone())
+        }
+    }
+
+    /// The codes are those of RFC 8914: 22 is "no reachable authority", 23 "network
+    /// error", for a server that answered with an error.
+    #[tokio::test]
+    async fn a_failure_tells_the_client_why() {
+        for (error, code, reason) in [
+            (ResolveError::Timeout, 22, "timeout"),
+            (
+                ResolveError::Upstream(ResponseCode::Refused),
+                23,
+                "upstream_refused",
+            ),
+            (
+                ResolveError::Upstream(ResponseCode::ServFail),
+                23,
+                "upstream_failed",
+            ),
+        ] {
+            let (reply, record) = pipeline(Arc::new(Fails(error))).run(context(false)).await;
+            assert_eq!(reply.response_code, ResponseCode::ServFail);
+            assert_eq!(reply.extended_error.map(|it| it as u16), Some(code));
+            assert_eq!(record.failure_reason(), Some(reason));
+        }
+    }
+
     /// Whoever asks first, and whether the reply is fresh or cached, only a
     /// client that set CD sees data that failed validation.
     #[tokio::test]
