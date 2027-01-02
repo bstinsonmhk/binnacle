@@ -1536,8 +1536,14 @@ async fn a_reply_that_takes_too_much_memory_is_refused() {
 /// takes that for a zone that does not check out.
 #[tokio::test]
 async fn a_large_reply_costs_a_second_start_and_nothing_else() {
+    // The validator drops all but two keys with the same key tag. The zone's own key is
+    // new each time and can have any tag. So no two of these may share one, or the real
+    // key could be dropped. A tag is a sum over the key, and these differ in the last
+    // byte only.
     let key = |n: u8| {
-        let key = PublicKeyBuf::new(vec![n; 260], Algorithm::RSASHA256);
+        let mut bytes = vec![1; 260];
+        bytes[259] = n;
+        let key = PublicKeyBuf::new(bytes, Algorithm::RSASHA256);
         let key = DNSSECRData::DNSKEY(DNSKEY::new(true, false, false, key));
         Record::from_rdata(name("big.test."), TTL, RData::DNSSEC(key))
     };
