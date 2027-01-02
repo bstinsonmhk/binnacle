@@ -45,6 +45,10 @@ pub enum CertificateError {
          certificate in the file"
     )]
     Unusable(rustls::Error),
+    /// The certificate is fine, and the TLS library refuses our settings. A mistake in
+    /// this program.
+    #[error("internal error in the settings for TLS: {0}")]
+    Settings(rustls::Error),
 }
 
 /// Reads a certificate, with those that vouch for it after it, and its key. Both

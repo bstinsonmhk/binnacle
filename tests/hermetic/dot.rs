@@ -634,14 +634,19 @@ fn t12_sigterm() {
     }
 }
 
+/// Mistakes in the settings stop the start, as everywhere.
 #[test]
-fn t13_no_start_without_a_usable_certificate() {
+fn t13_no_start_with_wrong_settings() {
     let Some((identity, lab)) = encrypted(|_| {}) else {
         return;
     };
-    let other = Identity::new();
     let taken = lab.server.dot.unwrap().to_string();
-    let why = |settings: Settings, reason: &str| {
+    for (name, value, reason) in [
+        ("BINNACLE_DOT_KEY", "", "set both BINNACLE_DOT_CERT"),
+        ("BINNACLE_DOT_CERT", "", "set both BINNACLE_DOT_CERT"),
+        ("BINNACLE_DOT_LISTEN", &taken, &taken),
+    ] {
+        let settings = identity.on(Settings::new()).env(name, value);
         let Err((status, log)) = lab.try_another(settings.launch()) else {
             panic!("started, in spite of: {reason}");
         };
@@ -650,23 +655,51 @@ fn t13_no_start_without_a_usable_certificate() {
             !status.success() && log.contains(reason),
             "{reason}:\n{log}"
         );
-    };
-    let on = || identity.on(Settings::new());
-    why(
-        on().env("BINNACLE_DOT_KEY", &other.key),
-        "the key has to belong",
-    );
-    why(
-        on().env("BINNACLE_DOT_KEY", "/nowhere"),
-        "cannot read /nowhere",
-    );
-    why(
-        on().env("BINNACLE_DOT_KEY", ""),
-        "set both BINNACLE_DOT_CERT",
-    );
-    why(on().env("BINNACLE_DOT_LISTEN", &taken), &taken);
+    }
 
-    // Off unless asked for.
+    // Off unless asked for, and then there is nothing to watch.
     let plain = lab.another(&[], &[]);
     assert_eq!(plain.dot, None);
+    assert_eq!(read_metric(&plain, "binnacle_dot_up", ""), None);
+    assert_eq!(read_metric(&lab.server, "binnacle_dot_up", ""), Some(1.0));
+}
+
+/// Decision 84: a certificate that cannot be used turns off DNS over TLS, loudly, and
+/// nothing else.
+#[test]
+fn t14_plain_dns_outlives_a_bad_certificate() {
+    let Some((identity, lab)) = encrypted(|_| {}) else {
+        return;
+    };
+    let other = Identity::new();
+    // In use, so a server that opens the port all the same does not start.
+    let taken = lab.server.dot.unwrap().to_string();
+    for (name, value, reason) in [
+        ("BINNACLE_DOT_KEY", &*other.key, "the key has to belong"),
+        ("BINNACLE_DOT_KEY", "/nowhere", "cannot read /nowhere"),
+        ("BINNACLE_DOT_CERT", "/nowhere", "cannot read /nowhere"),
+        ("BINNACLE_DOT_KEY", "/dev/null", "holds no private key"),
+        ("BINNACLE_DOT_CERT", "/dev/null", "holds no certificate"),
+    ] {
+        let settings = identity
+            .on(Settings::new())
+            .env("BINNACLE_DOT_LISTEN", &taken)
+            .env(name, value);
+        let server = match lab.try_another(settings.launch()) {
+            Ok(server) => server,
+            Err((_, log)) => panic!("{reason}: did not start:\n{}", log.join("\n")),
+        };
+        assert_eq!(server.dot, None);
+        let request = common::question("www.plain.test.", A);
+        assert_eq!(server.send_udp(&request).answers.len(), 1, "{reason}");
+        assert_eq!(server.send_tcp(&request).answers.len(), 1, "{reason}");
+        assert_eq!(read_metric(&server, "binnacle_dot_up", ""), Some(0.0));
+        // Otherwise Kubernetes would send it no plain DNS either.
+        assert!(server.http_get("/readyz").starts_with("HTTP/1.1 200"));
+        let log = server.log();
+        let found = log.iter().any(|line| {
+            line.contains("ERROR") && line.contains("DNS over TLS is OFF") && line.contains(reason)
+        });
+        assert!(found, "{reason}:\n{}", log.join("\n"));
+    }
 }

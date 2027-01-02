@@ -184,6 +184,7 @@ dig @192.168.1.10 +tls example.com
 - **Answers are the same as on port 53.** Local names, blocking, limits and the query log do not change.
 - **Plain DNS stays on.** A device uses encryption only if you set it up to do so.
 - **A renewed certificate needs a restart** for now.
+- **If the certificate cannot be used, only plain DNS works.** The log has an error, and the metric `binnacle_dot_up` is 0. Some devices then use plain DNS without telling you.
 - **Only the way from your devices to Binnacle is encrypted.** Binnacle still asks name servers on the internet without encryption.
 
 [docs/reference.md](docs/reference.md#dns-over-tls) has the details. The Helm chart cannot do this yet.
