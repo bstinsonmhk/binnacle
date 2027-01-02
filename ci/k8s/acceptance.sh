@@ -447,10 +447,16 @@ deploy upgrade --wait --timeout 3m --set podAnnotations.restart=yes --set queryL
 kube rollout status "daemonset/$release" --timeout=180s >/dev/null
 stop_probe "during the upgrade"
 within 60 one_pod_on "${NODES[@]}" || bad "there is not one pod on each node"
+start_probe
 is "helm rollback goes back" helm rollback "$release" --namespace "$namespace" --wait --timeout 3m
+kube rollout status "daemonset/$release" --timeout=180s >/dev/null
 within 60 one_pod_on "${NODES[@]}" || bad "there is not one pod on each node after going back"
-is "UDP answers after the upgrades" blocked ask after-udp.canary.invalid
-is "TCP answers after the upgrades" blocked ask +tcp after-tcp.canary.invalid
+# A query was once lost at this point, when both pods were already new.
+sleep 2
+stop_probe "while going back"
+# The probe has measured the gap. These only show that both protocols are there.
+is "UDP answers after the upgrades" within 10 blocked ask after-udp.canary.invalid
+is "TCP answers after the upgrades" within 10 blocked ask +tcp after-tcp.canary.invalid
 
 echo "== another node takes over the address, with the API running"
 # The second node is the only spare the guide recommends, so this is what people rely on.
