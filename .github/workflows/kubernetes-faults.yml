@@ -1,11 +1,27 @@
 # Whether the test on Kubernetes notices the faults it is there for. Not part of
 # "CI result", so it cannot block a merge.
+#
+# It runs when the chart or the test changes, and for the parts of the program that the
+# faults depend on: the query log and its last write (killed, pod-name) and reading the
+# seed file (sub-path). Not for all of src: that would start a cluster for each of 11
+# faults at nearly every push, and keep the runners from CI.
 name: Kubernetes faults
 
 on:
   push:
     branches: ["claude/**", "agent/**"]
-    paths: [charts/**, ci/k8s/**, .github/workflows/kubernetes-faults.yml]
+    paths:
+      - charts/**
+      - ci/k8s/**
+      - ci/lib.sh
+      - ci/install-tool.sh
+      - Containerfile
+      - src/main.rs
+      - src/app.rs
+      - src/querylog/**
+      - src/reload.rs
+      - src/seed/**
+      - .github/workflows/kubernetes-faults.yml
 
 permissions:
   contents: read
