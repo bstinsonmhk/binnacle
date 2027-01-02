@@ -15,6 +15,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
+pub mod access;
 pub mod app;
 pub mod block;
 pub mod cache;
