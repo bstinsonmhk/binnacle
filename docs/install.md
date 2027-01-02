@@ -1,11 +1,17 @@
 # Install Binnacle on k3s
 
-From a k3s cluster to the first answer. The guide is written for a cluster of ordinary x86 mini PCs. The seed file and local names need version 0.4.0 or later. The chart starts the version that is in its `appVersion`, unless you set `image.tag`. An older version blocks and resolves, and ignores the seed file.
+From a k3s cluster to the first answer. The guide is written for a cluster of ordinary x86 mini PCs. The seed file and local names need version 0.4.0 or later. The chart starts the version that is in its `appVersion`, unless you set `image.tag`. An older version blocks and resolves, and ignores the seed file *(not tried)*.
 
 **What was tried.** The test in [ci/k8s](../ci/k8s) runs in CI and installs the chart on k3s 1.37 with MetalLB 0.16.2 in layer 2 mode, with two nodes and with one. It covers installing, changing settings, the seed file, upgrading and going back. It uses other addresses, and a blocklist of its own, so that it does not depend on the internet. Two marks show what it does not cover:
 
 - *(by hand)*: tried on the same test cluster, but not in CI. A later change can break it without anybody noticing.
-- *(not tried)*: comes from the documentation of the program concerned.
+- *(not tried)*: comes from the documentation of the program concerned, or from reading our own code.
+
+Three more things are *(not tried)*:
+
+- **Moving from one released version to another.** The test upgrades to the same program under another image name, and going back undoes changed settings.
+- **Other versions of the tools.** The test uses Helm 4.3 and k3s 1.37 only.
+- **A node on which the directory for the log cannot be created or prepared.** That Binnacle itself answers without a usable directory is tested, but not on Kubernetes.
 
 ## Before you start
 
@@ -25,7 +31,7 @@ disable:
 ```
 
 - **Traefik loses its address** until MetalLB gives it a new one, which will be a different one: up to now it was reached at the addresses of the nodes. Plan a second address for it, and change what points to it.
-- **This switch is the one that changes a cluster already serving traffic,** so it is tested on its own. `ci/k8s/handover.sh` starts a stock k3s with ServiceLB and Traefik, confirms Traefik answers on a node's address, makes the change above with a server restart, installs MetalLB, and confirms Traefik moves to a MetalLB address and still answers. It is a single-server cluster in Docker, so the restart of the one server stands for the whole control plane; a restart of each server in turn, and the few seconds the API is away on a real multi-server cluster, are *(not tried)*.
+- **This switch is the one that changes a cluster already serving traffic,** so it is tested on its own. That test runs when the scripts in `ci/k8s` or this guide change, not for every change to Binnacle, and it does not stop a release. `ci/k8s/handover.sh` starts a stock k3s with ServiceLB and Traefik, confirms Traefik answers on a node's address, makes the change above with a server restart, installs MetalLB, and confirms Traefik moves to a MetalLB address and still answers. It is a single-server cluster in Docker, so the restart of the one server stands for the whole control plane; a restart of each server in turn, and the few seconds the API is away on a real multi-server cluster, are *(not tried)*.
 - **If ServiceLB stays on,** both try to serve the same address. ServiceLB puts Binnacle on port 53 of every node, needs a node port that this chart does not ask for, and replaces the address in the Service with those of the nodes.
 
 **3. Install MetalLB** and give it some addresses. They must be in your home network, unused, and outside the range that your router hands out by DHCP:
@@ -46,14 +52,14 @@ metadata: {name: lan, namespace: metallb-system}
 EOF
 ```
 
-You also need [Helm](https://helm.sh) 3 or 4, and Kubernetes 1.30 or later. Leave CoreDNS as it is: it goes on serving the names inside the cluster.
+You also need [Helm](https://helm.sh) 3 or 4, and Kubernetes 1.30 or later. The test covers only one version of each, see above. Leave CoreDNS as it is: it goes on serving the names inside the cluster.
 
 ## Install
 
-The chart is not published yet, so get the repository first. The test runs this `helm install` with a few more settings:
+The chart is not published as a package yet, so get the repository first, **at the tag of a release**. Do not install from `main`: the chart there can name a version whose image is not published yet, and then no pod starts. A release gets its tag last, when its image is there. The test runs this `helm install` with a few more settings:
 
 ```sh
-git clone https://github.com/bstinsonmhk/binnacle
+git clone --branch v0.4.0 https://github.com/bstinsonmhk/binnacle    # or a later release
 cd binnacle
 helm install binnacle-dns charts/binnacle-dns \
   --namespace binnacle --create-namespace \
@@ -71,7 +77,7 @@ dig @192.168.1.53 +tcp example.com
 
 The test asks over UDP and TCP for names on its own list. That Binnacle finds real names is tested [without Kubernetes](testing.md).
 
-A pod runs on every node. With MetalLB's layer 2 mode, one node gets all queries and the others stand by. If that node fails, another takes over the address. The test stops the node that has the address, once with the Kubernetes API running and once with it stopped: in CI, another node answered after 5 to 7 seconds in both cases, and the build fails above 15. One limit: [a node that restarted while the API was down, or shortly before](#when-kubernetes-is-down), may not be able to take over.
+A pod runs on every node. With MetalLB's layer 2 mode, one node gets all queries and the others stand by. If that node fails, another takes over the address. The test stops the node that has the address, once with the Kubernetes API running and once with it stopped: in CI, another node answered after 5 to 8 seconds in both cases, and the build fails above 15. One limit: [a node that restarted while the API was down, or shortly before](#when-kubernetes-is-down), may not be able to take over.
 
 ## Settings
 
@@ -98,7 +104,7 @@ extraArgs:
 | `state.hostPath` | `/var/lib/binnacle-dns/...` | Directory on each node for the log and copies of blocklists |
 | `seed.content`, `seed.existingConfigMap` | empty seed | The [seed file](#the-seed-file) |
 | `extraArgs` | none | Any other flag from the [reference](reference.md#flags) |
-| `resources.limits.memory` | `512Mi` | Allow more above about two million blocked names |
+| `resources.limits.memory` | `512Mi` | Allow more above about two million blocked names. That is an estimate, not a measurement *(not tried)*. A [very large seed file](../README.md#memory) counts too. |
 | `networkPolicy.metricsFrom` | nobody | Who may read the metrics. DNS is open to all. |
 | `serviceMonitor.enabled` | `false` | For the Prometheus Operator *(not tried)* |
 
@@ -155,10 +161,11 @@ generatorOptions:
 kubectl -n binnacle rollout restart daemonset/binnacle-dns
 ```
 
-To check a file before you commit it (0 is good, 2 is not):
+To check a file before you commit it, on any computer with Docker (exit code 0 is good, 2 is not). Binnacle runs as user 65532 there, which must be able to read the file:
 
 ```sh
-binnacle-dns --check-seed seed.yaml
+docker run --rm -v "$PWD/seed.yaml:/seed.yaml:ro" \
+  ghcr.io/bstinsonmhk/binnacle-dns:0.4.0 --check-seed /seed.yaml
 ```
 
 ## CoreDNS and Binnacle
@@ -185,8 +192,11 @@ data:
 
 ## Upgrade, go back, remove
 
+Get the [release](https://github.com/bstinsonmhk/binnacle/releases) that you want, by its tag and for the [same reason](#install) as at the start:
+
 ```sh
-git pull
+git fetch --tags
+git checkout v0.N.0        # the tag of the release
 helm upgrade binnacle-dns charts/binnacle-dns --namespace binnacle --values my-values.yaml
 ```
 

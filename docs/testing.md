@@ -25,8 +25,10 @@ cargo +nightly fuzz run seed -- -max_total_time=300
 
 | Workflow | What it does | When |
 | --- | --- | --- |
-| `ci.yml` | Lints, runs the tests, compiles with the oldest supported Rust, checks that a build with Docker or Podman sees only the files it needs, builds the image for amd64 and arm64, and checks the running container: its answers with `dig`, blocking and the query log against a local list server, and one real blocklist. Pushes the image to a registry inside the job and checks it with the script that checks a release | every push to `main`, `claude/...` (milestones), `agent/...` and `fix/...`, and every pull request. If the pull request comes from one of these branches, it waits for the result of the push instead of running again |
+| `ci.yml` | Lints, runs the tests, compiles with the oldest supported Rust, checks that a build with Docker or Podman sees only the files it needs, builds the image for amd64 and arm64, and checks the running container: its answers with `dig`, blocking and the query log against a local list server, and one real blocklist. Installs the Helm chart on a small k3s cluster, see [On Kubernetes](#on-kubernetes). Pushes the image to a registry inside the job and checks it with the script that checks a release | every push to `main`, `claude/...` (milestones), `agent/...` and `fix/...`, and every pull request. If the pull request comes from one of these branches, it waits for the result of the push instead of running again |
 | `supply-chain.yml` | `cargo deny`: known vulnerabilities, licences, banned crates, sources | as above, and daily on `main` |
+| `kubernetes-faults.yml` | Puts one fault at a time into the chart or the cluster, and passes only if the test on Kubernetes notices it. Cannot block a merge | pushes to `claude/...` and `agent/...` that change the chart, `ci/k8s` or this workflow. Not for changes to the program, and never on `main` |
+| `kubernetes-handover.yml` | Switches a running k3s from ServiceLB to MetalLB, as the [install guide](install.md#before-you-start) says. Needs the internet. Cannot block a merge | pushes to `claude/...` and `agent/...` that change `ci/k8s`, the install guide or this workflow. Never on `main` |
 | `live.yml` | Compares the container with Unbound on real names | relevant pushes to `main`, `claude/...` and `fix/...`, daily on `main`, and by hand. Never for pull requests |
 | `quality.yml` | Measures how much of the cache, the pipeline and the resolver the tests reach, with a lowest value for each. Also makes small changes to the changed lines and lists those that no test notices. Neither can block a merge | pushes to `claude/...` and pull requests from elsewhere, if they change the program or its tests |
 | `flaky.yml` | Runs the tests 20 times and opens an issue for each one that fails | by hand |
@@ -38,7 +40,7 @@ The arm64 image is tested less. It runs in an emulator, which only shows that it
 
 ## On Kubernetes
 
-The job `kubernetes` in CI starts k3s in three Docker containers, with MetalLB, and installs the Helm chart. It then checks from outside the cluster what the chart promises: both protocols, real client addresses in the query log, changes to the ConfigMap, upgrades without a gap, and answers while the Kubernetes API is stopped. With Docker, Helm, kubectl and `dig`:
+The job `kubernetes` in CI starts k3s in three Docker containers, with MetalLB, and installs the Helm chart. It then checks from outside the cluster what the chart promises: both protocols, real client addresses in the query log, changes to the ConfigMap, upgrades without a gap, and answers while the Kubernetes API is stopped. It also stops the node that has the address, once with the API running and once without, and fails if another node takes more than 15 seconds to answer. With Docker, Helm, kubectl and `dig`:
 
 ```sh
 docker build -f Containerfile -t binnacle-dns:ci .
@@ -49,7 +51,7 @@ ci/k8s/cluster.sh down
 
 If the cluster does not start, the exit code is 75, and the message says that Binnacle is not the cause. `python3 -m unittest discover -s ci/k8s/tests` checks what the chart renders and needs only Helm and PyYAML.
 
-**Not covered:** a node that fails (tried by hand); a real network with switches, a router and Wi-Fi; more than one k3s server; IPv6; arm64; SELinux; the Prometheus Operator.
+**Not covered:** a node that fails soon after it restarted, or that restarts while the API is stopped; moving from one released version to another; a node whose directory cannot be used; a real network with switches, a router and Wi-Fi; more than one k3s server; IPv6; arm64; SELinux; the Prometheus Operator.
 
 ## The comparison with Unbound
 

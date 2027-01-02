@@ -10,10 +10,19 @@ A merge into `main` that brings a new version in `Cargo.toml` is a release. `rel
 
 Make a fix release if a released version has a vulnerability, gives wrong answers, or fails for somebody, and the next milestone is not about to be released. Everything else waits for the milestone.
 
+**The version is in several files,** and every release raises it in all of them:
+
+- `Cargo.toml` and `Cargo.lock`
+- `charts/binnacle-dns/Chart.yaml`, as `version` and as `appVersion`. Both must be the version in `Cargo.toml`, or the job `scripts` in CI fails, and with it the release.
+- the container example in the README
+- [install.md](install.md): the tag in `git clone`, and the image that checks a seed file
+
+Nothing checks the last two.
+
 ## A fix release
 
 1. **Start from `main`,** never from a milestone branch, which has unfinished work: `git switch -c fix/0.N.1 origin/main`. Make the smallest change that fixes it, with a test that fails without it.
-2. **In the same branch, raise the version** in `Cargo.toml` and `Cargo.lock`, and in the README's container example.
+2. **In the same branch, raise the version** in all the files listed above.
 3. **Open a pull request to `main`.** Its "Highlights" section starts the release notes: who is affected, what to do, and what was wrong. A fix release has no milestone, so issues are not listed by themselves. Name them here.
 4. **Read "Release plan"** on the pull request. It says whether the merge will release that version, and shows the notes.
 5. The maintainer **squashes** it when the checks are green. The release takes its course.
@@ -35,7 +44,7 @@ As a rule, the fix stays private until it can be installed. Until the pull reque
 | 1. Create a draft advisory: the repository's "Security" tab → Advisories → New draft security advisory. Fill in what is affected. A report through GitHub's form is already one. | Maintainer |
 | 2. Bring the private mirror up to date with `main`. Without a mirror, and if a person makes the fix: choose "Start a temporary private fork" in the advisory. | Maintainer |
 | 3. Make the fix as in steps 1 and 2 above, on top of `main`. Push it to the mirror or the fork. | Author, maintainer |
-| 4. **Run everything by hand.** GitHub runs no checks in a private fork, and nobody has tried our workflows in a mirror: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and a build of the image. | Coordinator, on a machine with nothing else to do |
+| 4. **Run everything by hand.** GitHub runs no checks in a private fork, and nobody has tried our workflows in a mirror: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `python3 -m unittest discover -s ci/k8s/tests` (the chart; needs Helm and PyYAML), and a build of the image. | Coordinator, on a machine with nothing else to do |
 | 5. Review it. The verdict is written in the advisory. Prepare the text of the pull request. | Security reviewer |
 | 6. **Release day.** Push the same commit to a branch of this repository and open the pull request. From now on the fix is public. Go on without a break: checks, squash, release. | Coordinator, maintainer |
 | 7. When the image can be downloaded, close any pull request in the mirror or the fork without merging it. Copy what is worth keeping. In the advisory, enter the affected versions and the first fixed one. Then **publish it**. | Maintainer |
@@ -50,6 +59,7 @@ As a rule, the fix stays private until it can be installed. Until the pull reque
 
 ## What was tried
 
-- The ways of versions 0.1.0 and 0.2.0, and the rules of the release script for a fix version, including the one that refuses a version without a pull request.
+- The ways of versions 0.1.0, 0.2.0 and 0.3.0, and the rules of the release script for a fix version, including the one that refuses a version without a pull request.
 - An advisory's private fork, once. The maintainer could create the draft and the fork, but not install the agents' app on the fork.
-- **Not tried:** a fix release from start to end, a private mirror, and publishing an advisory. What GitHub does there is from its documentation, read in search results. Correct this page after the first time.
+- A fix folded into the next milestone, with 0.3.0. The advisory was published a few minutes after the release.
+- **Not tried:** a fix release from start to end, and a private mirror. What GitHub does there is from its documentation, read in search results. Correct this page after the first time.

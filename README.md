@@ -4,7 +4,7 @@ Binnacle (`binnacle-dns`) is a DNS server written in Rust. Today it is a caching
 
 **Why another one?** Most homelab DNS servers are built around one primary. To run two, you copy the primary's settings to a replica, with a built-in feature or a separate tool. Binnacle is meant to run as several equal instances that use one shared store of records, with no primary.
 
-**That shared part is not built yet.** Milestones 1 to 3 of 11 are built: the resolver, blocking with the query log, and settings for the cache with a speed target. Parts of milestone 4 work too: local names and a Helm chart for k3s. An instance today knows nothing about any other instance. Several instances give the same local answers only if each gets the same seed file.
+**That shared part is not built yet.** Milestones 1 to 4 of 11 are built: the resolver, blocking with the query log, settings for the cache with a speed target, and local names with a Helm chart for k3s. An instance today knows nothing about any other instance. Several instances give the same local answers only if each gets the same seed file.
 
 ## Should you use it?
 
@@ -28,7 +28,7 @@ Even once Binnacle is finished, these remain the better choice if one server is 
 - A list of networks whose clients are answered. Everybody else is refused.
 - Limits on the work that one client or one query can cause.
 - Prometheus metrics and health endpoints.
-- A [Helm chart](docs/install.md) for k3s with MetalLB. CI installs it on a small k3s cluster and tests it there. It is not published yet, so it is installed from this repository.
+- A [Helm chart](docs/install.md) for k3s with MetalLB. CI installs it on a small k3s cluster and tests it there. It is not published as a package yet, so it is installed from this repository, at the tag of a release.
 - A container image for amd64 and arm64. The first target is a k3s cluster of ordinary x86 mini PCs; the arm64 image only gets a short test. It is published as `ghcr.io/bstinsonmhk/binnacle-dns`, starting with version 0.2.0.
 
 ## Quick start
@@ -120,7 +120,7 @@ Replace `192.168.1.10` with the address of your machine. Flags for Binnacle go a
 
 - To build the image yourself, run `docker build -f Containerfile -t binnacle-dns .` or `podman build -t binnacle-dns .`, and use `binnacle-dns` as the image name.
 - Inside the container, Binnacle listens on port 1053, runs as user 65532 and needs no capabilities.
-- **Local names need version 0.4.0 or later,** and so does the refusal of private addresses. Version 0.2.0 does not know `--seed` and does not start with it.
+- **Local names need version 0.4.0 or later,** and so does the refusal of private addresses. Older versions do not know `--seed` and do not start with it.
 - To use a [seed file](#local-names), put it into a directory of its own, add `-v /path/to/directory:/etc/binnacle:ro` before the image name and `--seed /etc/binnacle/seed.yaml` after it. Mount the directory and not the file, or changes may not arrive. User 65532 must be able to read both.
 - If you mount a directory of your own for `/state` instead of a named volume, that user must be able to write to it: `sudo chown 65532 DIRECTORY`.
 - The image is based on Red Hat's Universal Base Image 9. On amd64 it needs a processor with the x86-64-v2 instructions, which some very old or small ones lack.
@@ -292,6 +292,8 @@ Names that [exist only at home](#names-that-exist-only-at-home) are not among th
 
 Answers in the cache take at most 32 MiB by estimate. Allow twice that, because freed memory is not always returned. `--cache-max-mib` changes the budget. The resolver has caches of its own, for which another 100 MiB is enough in normal use, and 200 MiB if you do not trust everybody who can ask. Blocklists take about 28 MB for a million names, and more while a list is being refreshed. The rest of the process comes on top.
 
+A seed file of a few kilobytes hardly counts, but one near its limit of 1 MiB does. We measured one of 780 KB with 14,814 addresses, in a release build of 0.4.0 that had nothing else to do. The whole process took about 60 MB after the start, and about 130 MB after the file had been replaced a few times. It still grew slightly up to the last of 24 replacements, and we do not know why.
+
 ## DNSSEC
 
 DNSSEC lets the owner of a domain sign its records, so that a resolver can tell if somebody changed them. Binnacle always validates and there is no switch for it. It fails closed: a signed name that does not check out gets SERVFAIL, not a doubtful answer. The exception is a client that sets the CD bit (`dig +cd`), which means "I check for myself".
@@ -328,23 +330,23 @@ The first 25 measurements all met it: each reached at least 90,000 per second, a
 
 ## Roadmap
 
-Milestones 1 to 3 exist, and 4 is in progress. Everything below them is a plan and may change.
+Milestones 1 to 4 exist. Everything below them is a plan and may change.
 
 | | Milestone | State |
 | --- | --- | --- |
 | 1 | **Resolver core:** recursion, DNSSEC, cache, metrics | done |
 | 2 | **Blocking and query log:** blocklists, allowlist, a log of queries | done |
 | 3 | **Caching and performance:** tuned defaults and an enforced speed target | built, but missing the target does not fail a build yet |
-| 4 | **Local zone and deployment:** a configuration file kept in Git ("seed file"), local names, Helm chart for k3s | works, being reviewed |
+| 4 | **Local zone and deployment:** a configuration file kept in Git ("seed file"), local names, Helm chart for k3s | done |
 | 5 | **Encrypted transport:** DNS over HTTPS for clients, and forwarding to other resolvers over it | not built |
 | 6 | **Runtime layer and JSON API:** allow a blocked name for a time or add a local record on every instance, and export the changes for Git | not built |
 | 7 | **Web interface:** the same in a browser, with the query log | not built |
 | 8 | **MCP server:** lets AI agents read statistics and make limited, attributed changes | not built |
 | 9 | **Log export:** events to Graylog and other collectors | not built |
-| 10 | **Release:** install guide, published chart | not built |
+| 10 | **Release:** published chart | not built |
 | 11 | **1.0 readiness:** no new features, but a long run on a real cluster and other checks before version 1.0 | not built |
 
-Milestone 11 has no features and is therefore not in the table. It checks the rest before version 1.0: a long run on a real cluster, a security review by outsiders, a fixed seed file format, and upgrades from every published version.
+Milestone 11 checks the rest before version 1.0: a long run on a real cluster, a security review by outsiders, a fixed seed file format, and upgrades from every published version.
 
 [docs/decisions.md](docs/decisions.md) has the choices made so far.
 

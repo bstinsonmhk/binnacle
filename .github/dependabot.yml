@@ -14,7 +14,7 @@ version: 2
 updates:
   - package-ecosystem: cargo
     directory: /
-    target-branch: claude/m4-local-zone
+    target-branch: claude/m5-encrypted-transport
     rebase-strategy: disabled
     schedule:
       interval: weekly
@@ -35,7 +35,7 @@ updates:
         update-types: [minor, patch]
   - package-ecosystem: github-actions
     directory: /
-    target-branch: claude/m4-local-zone
+    target-branch: claude/m5-encrypted-transport
     rebase-strategy: disabled
     schedule:
       interval: weekly
@@ -46,7 +46,7 @@ updates:
         patterns: ["*"]
   - package-ecosystem: docker
     directory: /
-    target-branch: claude/m4-local-zone
+    target-branch: claude/m5-encrypted-transport
     rebase-strategy: disabled
     schedule:
       interval: weekly
