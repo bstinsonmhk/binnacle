@@ -7,8 +7,9 @@ use hickory_proto::rr::LowerName;
 use super::name::WireName;
 
 /// One allowed name: `example.com` for just that name, or `*.example.com` for
-/// the name and everything under it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// the name and everything under it. Two are equal if they match the same names, however
+/// those are written.
+#[derive(Clone, Debug)]
 pub struct AllowRule {
     /// The name as on the wire.
     name: Box<[u8]>,
@@ -17,6 +18,14 @@ pub struct AllowRule {
     /// How the rule is written, in lower case and without a dot at the end.
     text: Arc<str>,
 }
+
+impl PartialEq for AllowRule {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.subdomains == other.subdomains
+    }
+}
+
+impl Eq for AllowRule {}
 
 /// Text that is not an [`AllowRule`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

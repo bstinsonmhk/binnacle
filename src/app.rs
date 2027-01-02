@@ -83,7 +83,7 @@ pub async fn run(
     let answers = CachingResolver::with_runtime(
         resolve::build(&config.recursion)?,
         resolutions,
-        initial.effective.cache,
+        initial.effective().cache,
     );
     let fetcher = Fetcher::new(config.blocking.fetch, answers.clone())
         .map_err(|error| AppError::Blocking(error.to_string()))?;

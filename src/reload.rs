@@ -3,6 +3,8 @@
 //! A new configuration is built completely before anything changes. Then the zones, the
 //! allows and the blocklists are swapped at once, so every query sees the old ones or the
 //! new ones. If anything is wrong with a file, nothing changes at all.
+//!
+//! Changes made while running stay on top of a new file, see [`crate::runtime`].
 
 use std::{
     path::{Path, PathBuf},
@@ -18,7 +20,8 @@ use crate::{
     block::{Blocklists, Fetcher, LiveLists},
     config::{CacheConfig, Config, Effective},
     metrics::{Metrics, SeedMetrics},
-    pipeline::{Allowlist, Blocklist, LocalZone, Pipeline, PrivateAnswers, Stages},
+    pipeline::{Pipeline, Stages},
+    runtime::{Base, Runtime},
     seed::{
         Seed,
         watch::{self, Changes, INTERVAL, LastGood, Step},
@@ -30,10 +33,8 @@ use crate::{
 pub struct Initial {
     config: Config,
     file: Option<File>,
-    /// What the flags, the variables and the seed file say together.
-    pub effective: Effective,
+    base: Base,
     lists: LiveLists,
-    current: Arc<Blocklists>,
 }
 
 /// The seed file and what is known about it.
@@ -68,25 +69,32 @@ impl Initial {
         }
         let blocking = &config.blocking;
         let mut lists = LiveLists::new(blocking.refresh.clone(), blocking.fetch.max_bytes, state);
-        let current = lists.replace(&effective.sources);
+        let base = Base {
+            zones: zones(seed),
+            lists: lists.replace(&effective.sources),
+            effective,
+        };
         Self {
             config,
             file,
-            effective,
+            base,
             lists,
-            current,
         }
     }
 
     /// The first three stages of the pipeline.
     pub fn stages(&self) -> Stages {
-        let seed = self.file.as_ref().and_then(|file| file.in_use.as_ref());
-        stages(seed, &self.effective, &self.current)
+        self.base.stages()
+    }
+
+    /// What the flags, the variables and the seed file say together.
+    pub fn effective(&self) -> &Effective {
+        &self.base.effective
     }
 
     /// The blocklists, for the metrics.
     pub fn blocklists(&self) -> Arc<Blocklists> {
-        Arc::clone(&self.current)
+        Arc::clone(&self.base.lists)
     }
 
     /// Registers the metrics of the seed file, if there is one.
@@ -101,7 +109,7 @@ impl Initial {
     }
 
     /// Begins to refresh the blocklists and to watch the seed file. Both stop when the
-    /// result is dropped.
+    /// result is dropped. The pipeline has to use [`Self::stages`].
     pub fn start(
         mut self,
         pipeline: Arc<Pipeline>,
@@ -111,9 +119,12 @@ impl Initial {
     ) -> Running {
         let fetcher = Arc::new(fetcher);
         self.lists.refresh(&fetcher);
+        let cache = self.base.effective.cache;
+        let runtime = Arc::new(Runtime::new(pipeline, self.base));
         let mut task = JoinSet::new();
         let (Some(file), Some(seed_metrics)) = (self.file, seed_metrics) else {
             return Running {
+                runtime,
                 _lists: Some(self.lists),
                 _task: task,
             };
@@ -121,16 +132,17 @@ impl Initial {
         let reloader = Reloader {
             config: self.config,
             file,
-            started_with: self.effective.cache,
-            effective: self.effective,
+            started_with: cache,
+            cache,
             lists: self.lists,
             fetcher,
-            pipeline,
+            runtime: Arc::clone(&runtime),
             metrics,
             seed_metrics,
         };
         task.spawn(watch(reloader));
         Running {
+            runtime,
             _lists: None,
             _task: task,
         }
@@ -139,8 +151,16 @@ impl Initial {
 
 /// The work in the background.
 pub struct Running {
+    runtime: Arc<Runtime>,
     _lists: Option<LiveLists>,
     _task: JoinSet<()>,
+}
+
+impl Running {
+    /// Where settings can be changed while the server runs.
+    pub fn runtime(&self) -> &Arc<Runtime> {
+        &self.runtime
+    }
 }
 
 impl File {
@@ -205,10 +225,11 @@ struct Reloader {
     file: File,
     /// The settings of the cache that is running.
     started_with: CacheConfig,
-    effective: Effective,
+    /// What the seed file in use makes of them.
+    cache: CacheConfig,
     lists: LiveLists,
     fetcher: Arc<Fetcher>,
-    pipeline: Arc<Pipeline>,
+    runtime: Arc<Runtime>,
     metrics: Arc<Metrics>,
     seed_metrics: SeedMetrics,
 }
@@ -275,15 +296,18 @@ impl Reloader {
     fn apply(&mut self, seed: Seed) {
         let effective = Effective::new(&self.config, Some(&seed));
         let blocklists = self.lists.replace(&effective.sources);
-        self.pipeline
-            .replace(stages(Some(&seed), &effective, &blocklists));
+        self.runtime.rebase(Base {
+            zones: zones(Some(&seed)),
+            effective: effective.clone(),
+            lists: Arc::clone(&blocklists),
+        });
         self.lists.refresh(&self.fetcher);
         self.metrics.watch_blocklists(blocklists);
 
         announce(&seed, self.file.in_use.as_ref());
         effective.log();
         let needs_restart = effective.cache != self.started_with;
-        if needs_restart && effective.cache != self.effective.cache {
+        if needs_restart && effective.cache != self.cache {
             tracing::warn!(
                 "the settings under \"resolver\" have changed; they have an effect after a \
                  restart only"
@@ -291,22 +315,14 @@ impl Reloader {
         }
         self.seed_metrics.needs_restart(needs_restart);
         self.seed_metrics.in_use(&seed);
-        self.effective = effective;
+        self.cache = effective.cache;
         self.file.in_use = Some(seed);
     }
 }
 
-fn stages(seed: Option<&Seed>, effective: &Effective, lists: &Arc<Blocklists>) -> Stages {
-    let zones = seed.map_or_else(Zones::without_seed, Zones::new);
-    let rules = effective.allow.iter().cloned().collect();
-    let exempt = seed.map(Seed::private_answers).unwrap_or_default();
-    let exempt = exempt.iter().map(|allow| allow.rule.clone()).collect();
-    Stages {
-        local_zone: Box::new(LocalZone::new(Arc::new(zones))),
-        allowlist: Box::new(Allowlist::new(rules)),
-        blocklist: Box::new(Blocklist::new(Arc::clone(lists), effective.answer)),
-        private_answers: PrivateAnswers::new(exempt, effective.answer.ttl),
-    }
+/// The local zones of a seed file, or those that exist without one.
+fn zones(seed: Option<&Seed>) -> Arc<Zones> {
+    Arc::new(seed.map_or_else(Zones::without_seed, Zones::new))
 }
 
 /// Logs each problem on a line of its own.
@@ -350,5 +366,102 @@ fn save(saved: Option<&LastGood>, content: &[u8]) {
             "cannot keep a copy of the seed file; if the file is broken at the next start, an \
              older copy will be used, or none"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use hickory_proto::rr::{DNSClass, RData, RecordType};
+
+    use super::*;
+    use crate::{
+        block::testing::{Directory, Names},
+        config::{Invocation, load},
+        dns::{DnssecStatus, QueryFlags, Question},
+        pipeline::{QueryContext, Transport},
+        runtime::{Change, Done},
+    };
+
+    /// The TTL of the refusal of a private address, which is that of blocked answers.
+    async fn ttl_seen(pipeline: &Pipeline) -> u32 {
+        let question = Question {
+            name: "rebind.example.".parse().unwrap(),
+            record_type: RecordType::A,
+            class: DNSClass::IN,
+        };
+        let client = "127.0.0.1".parse().unwrap();
+        let context = QueryContext::new(client, Transport::Udp, question, QueryFlags::default());
+        let (reply, _) = pipeline.run(context).await;
+        match &reply.authorities[0].data {
+            RData::SOA(_) => reply.authorities[0].ttl,
+            other => panic!("expected an SOA record, got {other}"),
+        }
+    }
+
+    /// The whole way: a real file, and the task that watches it.
+    #[tokio::test]
+    async fn an_override_outlives_other_seed_files_and_ends_with_one_that_says_the_same() {
+        let directory = Directory::new();
+        let path = directory.path().join("seed.yaml");
+        let write = |ttl: u32, note: &str| {
+            let new = directory.path().join("new");
+            let text = format!("version: 1\nallow: [{{name: {note}}}]\nblocking: {{ttl: {ttl}}}\n");
+            fs::write(&new, text).unwrap();
+            fs::rename(new, &path).unwrap();
+        };
+        write(10, "first.example");
+        let args = [format!("--seed={}", path.display())];
+        let Ok(Invocation::Run(config)) = load(args, |_| None::<String>) else {
+            panic!("expected a configuration")
+        };
+        let answers = Names::default()
+            .with("rebind.example", DnssecStatus::Insecure, &["10.0.0.1"])
+            .resolver();
+        let fetcher = Fetcher::new(config.blocking.fetch.clone(), answers.clone()).unwrap();
+        let initial = Initial::load(config);
+        let mut metrics = Metrics::new(answers.clone()).with_blocklists(initial.blocklists());
+        let seed_metrics = initial.register(&mut metrics);
+        let pipeline = Arc::new(Pipeline::with_stages(answers, initial.stages()));
+        let running = initial.start(
+            Arc::clone(&pipeline),
+            Arc::new(metrics),
+            seed_metrics,
+            fetcher,
+        );
+        let runtime = running.runtime();
+        let loaded = async |note: &str| {
+            let rule = note.parse().unwrap();
+            for _ in 0..600 {
+                if runtime.effective().allow.contains(&rule) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("the file with {note} was not loaded in 30 seconds");
+        };
+
+        assert_eq!(ttl_seen(&pipeline).await, 10);
+        assert_eq!(
+            runtime.set(Change::BlockTtl(20), "me"),
+            Ok(Done::Overridden)
+        );
+        assert_eq!(ttl_seen(&pipeline).await, 20);
+
+        write(30, "second.example");
+        loaded("second.example").await;
+        assert_eq!(ttl_seen(&pipeline).await, 20);
+        assert_eq!(runtime.overrides().len(), 1);
+
+        write(20, "third.example");
+        loaded("third.example").await;
+        assert_eq!(ttl_seen(&pipeline).await, 20);
+        assert!(runtime.overrides().is_empty());
+
+        // From now on, Git decides again.
+        write(40, "fourth.example");
+        loaded("fourth.example").await;
+        assert_eq!(ttl_seen(&pipeline).await, 40);
     }
 }

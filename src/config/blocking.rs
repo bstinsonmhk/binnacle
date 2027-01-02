@@ -26,7 +26,7 @@ const MAX_BYTES: usize = 1 << 30;
 const MAX_NAMES: usize = 50_000_000;
 
 /// The longest TTL of a blocked answer: a day.
-const MAX_TTL: u32 = 86_400;
+pub const MAX_BLOCK_TTL: u32 = 86_400;
 
 /// What to block, what to allow, and how to fetch lists.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,7 +85,7 @@ impl BlockingConfig {
                     _ => return Err(invalid(flag, &value, "it has to be null or nxdomain")),
                 };
             }
-            "--block-ttl" => self.answer.ttl = number(flag, &value()?, 0, MAX_TTL)?,
+            "--block-ttl" => self.answer.ttl = number(flag, &value()?, 0, MAX_BLOCK_TTL)?,
             "--blocklist-refresh" => {
                 self.refresh.every = duration(flag, &value()?, MAX_REFRESH)?;
             }

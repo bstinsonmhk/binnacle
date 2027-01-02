@@ -33,7 +33,7 @@ use ipnet::IpNet;
 
 use self::cache::CacheSettings;
 pub use self::{
-    blocking::BlockingConfig,
+    blocking::{BlockingConfig, MAX_BLOCK_TTL},
     cache::CacheConfig,
     effective::{Effective, Given, GivenBy},
 };

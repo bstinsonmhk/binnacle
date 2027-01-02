@@ -1,6 +1,6 @@
 //! Blocked names.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, fmt, sync::Arc};
 
 use hickory_proto::{
     op::ResponseCode,
@@ -34,6 +34,16 @@ pub enum BlockedForm {
     NullAddress,
     /// "No such name" for every type.
     NxDomain,
+}
+
+impl fmt::Display for BlockedForm {
+    /// As in the seed file.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NullAddress => "null-address",
+            Self::NxDomain => "nxdomain",
+        })
+    }
 }
 
 /// How to answer a query for a blocked name.
@@ -111,6 +121,8 @@ pub(super) fn no_record(question: &Question, ttl: u32) -> Record {
 pub struct Blocklist {
     /// `None` blocks nothing.
     lists: Option<Arc<Blocklists>>,
+    /// The labels of those that do not count.
+    off: BTreeSet<Arc<str>>,
     answer: BlockedAnswer,
 }
 
@@ -119,8 +131,15 @@ impl Blocklist {
     pub fn new(lists: Arc<Blocklists>, answer: BlockedAnswer) -> Self {
         Self {
             lists: Some(lists),
+            off: BTreeSet::new(),
             answer,
         }
+    }
+
+    /// Ignores the lists with these labels.
+    pub fn without(mut self, off: BTreeSet<Arc<str>>) -> Self {
+        self.off = off;
+        self
     }
 }
 
@@ -140,7 +159,8 @@ impl Filter for Blocklist {
         if is_part_of_the_chain_of_trust(context.question.record_type) {
             return None;
         }
-        let matching = self.lists.as_ref()?.matching(&context.question.name);
+        let mut matching = self.lists.as_ref()?.matching(&context.question.name);
+        matching.retain(|list| !self.off.contains(list));
         if matching.is_empty() {
             return None;
         }

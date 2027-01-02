@@ -1,16 +1,21 @@
 //! What the seed file makes together with the flags and variables.
 //!
 //! For a single setting a flag wins, then a variable, then the file. Lists add up. So a
-//! flag can override the file on one instance without a change in Git.
+//! flag can override the file on one instance without a change in Git. Changes made while
+//! running come on top of all three, see [`crate::runtime`].
 
 use std::{collections::HashSet, fmt, time::Duration};
 
 use super::{CacheConfig, Config};
 use crate::{
     block::{AllowRule, Source},
-    pipeline::{BlockedAnswer, BlockedForm},
+    pipeline::BlockedAnswer,
+    runtime::{Change, Override},
     seed::Seed,
 };
+
+const RESPONSE: &str = "blocking.response";
+const TTL: &str = "blocking.ttl";
 
 /// Where a setting outside the seed file was given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +52,7 @@ pub struct Given {
 /// Where the value in use comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum From {
+    Override,
     Given(GivenBy),
     Seed,
     Default,
@@ -55,6 +61,7 @@ enum From {
 impl fmt::Display for From {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Override => "override",
             Self::Given(GivenBy::Flag) => "flag",
             Self::Given(GivenBy::Variable) => "variable",
             Self::Seed => "seed",
@@ -70,6 +77,8 @@ pub struct Effective {
     pub sources: Vec<Source>,
     /// Names that are never blocked.
     pub allow: Vec<AllowRule>,
+    /// Names whose public answers may have private addresses.
+    pub private_answers: Vec<AllowRule>,
     /// What clients hear about a blocked name.
     pub answer: BlockedAnswer,
     /// The cache. A change has an effect after a restart only.
@@ -114,24 +123,83 @@ impl Effective {
             resolver.serve_stale,
         );
         let prefetch = choose(&mut cache.prefetch, given.prefetch, resolver.prefetch);
-        let shown = match answer.form {
-            BlockedForm::NullAddress => "null-address",
-            BlockedForm::NxDomain => "nxdomain",
-        };
+        let private_answers = seed.map(Seed::private_answers).unwrap_or_default();
+        let private_answers = private_answers.iter().map(|it| it.rule.clone()).collect();
         let origins = [
-            ("blocking.response", shown.to_owned(), form),
-            ("blocking.ttl", answer.ttl.to_string(), ttl),
+            (RESPONSE, answer.form.to_string(), form),
+            (TTL, answer.ttl.to_string(), ttl),
             ("resolver.serve_stale", seconds(cache.serve_stale), stale),
             ("resolver.prefetch", cache.prefetch.to_string(), prefetch),
         ];
         Self {
             sources,
             allow,
+            private_answers,
             answer,
             cache,
             outside,
             origins,
         }
+    }
+
+    /// The settings with these overrides on top.
+    pub(crate) fn with(&self, overrides: &[Override]) -> Self {
+        let mut all = self.clone();
+        for Override { change, .. } in overrides {
+            match change {
+                Change::BlockResponse(form) => {
+                    all.answer.form = *form;
+                    all.set_origin(RESPONSE, form.to_string());
+                }
+                Change::BlockTtl(ttl) => {
+                    all.answer.ttl = *ttl;
+                    all.set_origin(TTL, ttl.to_string());
+                }
+                Change::Allow { rule, on: true } => all.allow.push(rule.clone()),
+                Change::Allow { rule, on: false } => {
+                    remove(&mut all.allow, &mut all.outside.1, |it| it == rule);
+                }
+                Change::PrivateAnswer { rule, on: true } => {
+                    all.private_answers.push(rule.clone());
+                }
+                Change::PrivateAnswer { rule, on: false } => {
+                    all.private_answers.retain(|it| it != rule);
+                }
+                // Those that are configured are on.
+                Change::Blocklist { on: true, .. } => {}
+                Change::Blocklist { list, on: false } => {
+                    remove(&mut all.sources, &mut all.outside.0, |it| {
+                        it.label() == **list
+                    });
+                }
+            }
+        }
+        all
+    }
+
+    fn set_origin(&mut self, setting: &str, shown: String) {
+        for (name, value, from) in &mut self.origins {
+            if *name == setting {
+                value.clone_from(&shown);
+                *from = From::Override;
+            }
+        }
+    }
+
+    /// Whether these settings already are as the change wants them.
+    pub(crate) fn says(&self, change: &Change) -> bool {
+        match change {
+            Change::BlockResponse(form) => self.answer.form == *form,
+            Change::BlockTtl(ttl) => self.answer.ttl == *ttl,
+            Change::Allow { rule, on } => self.allow.contains(rule) == *on,
+            Change::PrivateAnswer { rule, on } => self.private_answers.contains(rule) == *on,
+            Change::Blocklist { list, on } => self.has_list(list) == *on,
+        }
+    }
+
+    /// Whether there is a blocklist with this label.
+    pub(crate) fn has_list(&self, label: &str) -> bool {
+        self.sources.iter().any(|source| source.label() == label)
     }
 
     /// Writes to the log what is in use and where it comes from.
@@ -155,6 +223,13 @@ impl Effective {
             "using allowed names"
         );
     }
+}
+
+/// Removes what matches, and keeps count of the first `outside` entries.
+fn remove<T>(all: &mut Vec<T>, outside: &mut usize, matches: impl Fn(&T) -> bool) {
+    let first = all.iter().take(*outside);
+    *outside -= first.filter(|it| matches(it)).count();
+    all.retain(|it| !matches(it));
 }
 
 /// Takes the value of the seed file, if it has one and nothing else was given.
@@ -181,7 +256,7 @@ mod tests {
         super::{Invocation, load},
         *,
     };
-    use crate::block::Format;
+    use crate::{block::Format, pipeline::BlockedForm};
 
     const SEED: &str = "
 version: 1

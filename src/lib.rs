@@ -28,6 +28,7 @@ pub mod pipeline;
 pub mod querylog;
 pub mod reload;
 pub mod resolve;
+pub mod runtime;
 pub mod seed;
 pub mod server;
 pub mod zone;

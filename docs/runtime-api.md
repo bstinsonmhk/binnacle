@@ -91,10 +91,27 @@ rebuilds the base `Effective`, then **re-applies the active overrides on top** b
 `pipeline.replace`. This is what makes a runtime change win over a later Git change to
 the same setting (the Planned drift decision), rather than being silently overwritten.
 
+**As built in #98** (`src/runtime/`), where it differs from the sketch above:
+
+- `Runtime` keeps the base configuration, the overrides and the blocklists under one mutex,
+  not in an `ArcSwap` each. An override and a seed reload both build all stages under that
+  lock and swap them in once, so neither can undo the other. Queries never take the lock.
+- An override says what the setting is, and who set it when. There are at most 1,000.
+- What can be overridden: the response form and the TTL of blocked names, one allow rule on or
+  off, one `private_answers` rule on or off, one configured blocklist on or off (by its label).
+  A list that is off is still refreshed, so turning it on again has an effect at once. New
+  blocklists cannot be added. Cache settings and shares follow in #100 and #101.
+- **An override ends by itself once flags, variables and the seed file say the same without
+  it** (issue #98), in the same swap that brings that file into use. The log says so. Setting
+  a value that they say already creates no override. So every override is drift.
+- If a flag hides the value in the seed file, the override stays, because the setting would
+  jump back to the flag otherwise.
+- After each new seed file, the log warns about the overrides that still win over it.
+
 ### 1.4 Drift model (recommended)
 
 **Recommendation: an override persists and wins over seed reloads until it is explicitly
-cleared through the API** (not "until the next seed reload"). This matches the Planned
+cleared through the API, or the seed says the same** (not "until the next seed reload"). This matches the Planned
 decision verbatim and avoids the trap where a reconcile loop (Flux) silently reverts an
 operator's live fix within a minute.
 
