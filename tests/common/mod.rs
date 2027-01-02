@@ -141,6 +141,8 @@ pub struct Server {
     unread: Option<ChildStdout>,
     /// Serves DNS on UDP and TCP.
     pub dns: SocketAddr,
+    /// Serves DNS over TLS, if that is on. The first, if there are several.
+    pub dot: Option<SocketAddr>,
     /// Serves `/metrics`.
     pub http: SocketAddr,
 }
@@ -231,6 +233,7 @@ impl Server {
                 match field(&line, "service") {
                     // The first, if there are several.
                     Some("\"dns\"") => dns = dns.or(address),
+                    Some("\"dot\"") => server.dot = server.dot.or(address),
                     Some("\"http\"") => http = address,
                     other => panic!("unknown service {other:?} in {line:?}"),
                 }
@@ -307,6 +310,7 @@ remote-control:
             stdout: Arc::default(),
             unread: None,
             dns,
+            dot: None,
             http,
         };
         // Keeps reading after startup, or the process would block on a full pipe.
@@ -523,13 +527,13 @@ pub fn dnssec_question(name: &str, record_type: RecordType) -> Message {
 }
 
 /// Writes a DNS message to a TCP connection.
-pub fn write_framed(stream: &mut TcpStream, bytes: &[u8]) {
+pub fn write_framed(stream: &mut impl Write, bytes: &[u8]) {
     let length = u16::try_from(bytes.len()).unwrap().to_be_bytes();
     stream.write_all(&[&length, bytes].concat()).unwrap();
 }
 
 /// Reads a DNS message from a TCP connection.
-pub fn read_framed(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+pub fn read_framed(stream: &mut impl Read) -> std::io::Result<Vec<u8>> {
     let mut length = [0; 2];
     stream.read_exact(&mut length)?;
     let mut response = vec![0; u16::from_be_bytes(length).into()];

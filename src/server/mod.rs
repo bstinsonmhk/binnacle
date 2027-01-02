@@ -6,6 +6,7 @@
 //!
 //! - [`Edge`] turns a request into a response, and holds every protocol rule.
 //! - `udp` and `tcp` move bytes to and from it, within the [`limits`].
+//! - [`tls`] has the certificate and the settings for DNS over TLS.
 //! - [`http`] serves metrics and health.
 
 mod access;
@@ -14,6 +15,7 @@ pub mod http;
 pub mod limits;
 mod retry;
 mod tcp;
+pub mod tls;
 mod udp;
 
 use std::{io, net::SocketAddr, sync::Arc, time::Duration};
@@ -25,9 +27,11 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
+use tokio_rustls::TlsAcceptor;
 
 use self::limits::{
-    ClientSlots, TCP_CONNECTIONS, TCP_CONNECTIONS_PER_CLIENT, UDP_QUERIES, UDP_QUERIES_PER_CLIENT,
+    ClientSlots, TCP_CONNECTIONS, TCP_CONNECTIONS_PER_CLIENT, TLS_CONNECTIONS,
+    TLS_CONNECTIONS_PER_CLIENT, UDP_QUERIES, UDP_QUERIES_PER_CLIENT,
 };
 pub use self::{
     access::{AccessList, DEFAULT_ALLOWED},
@@ -141,9 +145,11 @@ impl StopSignal {
 /// The running DNS listeners.
 pub struct DnsServer {
     listeners: JoinSet<io::Result<()>>,
+    edge: Arc<Edge>,
     stop: watch::Sender<bool>,
     udp_queries: Arc<ClientSlots>,
     tcp_connections: Arc<ClientSlots>,
+    tls_connections: Arc<ClientSlots>,
 }
 
 impl DnsServer {
@@ -167,6 +173,7 @@ impl DnsServer {
             }
             listeners.spawn(tcp::serve(
                 tcp,
+                None,
                 Arc::clone(&edge),
                 Arc::clone(&tcp_connections),
                 stopping.clone(),
@@ -174,9 +181,24 @@ impl DnsServer {
         }
         Self {
             listeners,
+            edge,
             stop,
             udp_queries,
             tcp_connections,
+            tls_connections: ClientSlots::new(TLS_CONNECTIONS, TLS_CONNECTIONS_PER_CLIENT),
+        }
+    }
+
+    /// Answers on these as well, inside TLS. See [`tls::acceptor`].
+    pub fn serve_tls(&mut self, listeners: Vec<TcpListener>, tls: &TlsAcceptor) {
+        for listener in listeners {
+            self.listeners.spawn(tcp::serve(
+                listener,
+                Some(tls.clone()),
+                Arc::clone(&self.edge),
+                Arc::clone(&self.tls_connections),
+                StopSignal(self.stop.subscribe()),
+            ));
         }
     }
 
@@ -199,6 +221,7 @@ impl DnsServer {
             while self.listeners.join_next().await.is_some() {}
             self.udp_queries.all_free().await;
             self.tcp_connections.all_free().await;
+            self.tls_connections.all_free().await;
         };
         timeout(within, finished).await.is_ok()
     }

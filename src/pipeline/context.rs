@@ -18,12 +18,12 @@ use crate::{
     zone::Part,
 };
 
-/// How a query arrived. DNS over HTTPS joins these in milestone 5.
+/// How a query arrived, as far as the answer and the log are concerned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Transport {
     /// DNS over UDP.
     Udp,
-    /// DNS over TCP.
+    /// DNS over TCP, with or without TLS.
     Tcp,
 }
 

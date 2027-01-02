@@ -2,12 +2,14 @@
 
 use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
+use rustls::sign::SingleCertAndKey;
 use tokio::{net::TcpListener, runtime::Handle, sync::oneshot, task::JoinSet, time::timeout};
+use tokio_rustls::TlsAcceptor;
 
 use crate::{
     block::Fetcher,
     cache::CachingResolver,
-    config::Config,
+    config::{Config, DotConfig},
     metrics::Metrics,
     pipeline::Pipeline,
     querylog,
@@ -16,6 +18,7 @@ use crate::{
     server::{
         AccessList, DnsServer, DnsSockets, Edge, explain_bind,
         http::{self, LimitedListener, Readiness},
+        tls,
     },
 };
 
@@ -53,6 +56,9 @@ pub enum AppError {
     /// The configuration could not be loaded because of a mistake in this program.
     #[error("internal error while loading the configuration: {0}")]
     Loading(String),
+    /// DNS over TLS is wanted and cannot be served.
+    #[error("cannot serve DNS over TLS: {0}")]
+    Tls(String),
     /// The blocklists cannot be downloaded.
     #[error("cannot start blocking: {0}")]
     Blocking(String),
@@ -93,19 +99,13 @@ pub async fn run(
 
     // Bind everything before serving anything, so that a taken port is a clean
     // startup failure.
-    let mut sockets = Vec::new();
-    for address in config.dns_listen {
-        let bound = DnsSockets::bind(address)
-            .await
-            .map_err(|source| AppError::Bind {
-                service: "dns",
-                address,
-                source,
-            })?;
-        sockets.push(bound);
-    }
+    let sockets = bind_dns(&config.dns_listen).await?;
+    let dot = match &config.dot {
+        Some(dot) => Some(bind_dot(dot).await?),
+        None => None,
+    };
     let (http, http_address) =
-        bind_http(config.http_listen)
+        bind_tcp(config.http_listen)
             .await
             .map_err(|source| AppError::Bind {
                 service: "http",
@@ -114,6 +114,9 @@ pub async fn run(
             })?;
     for socket in &sockets {
         tracing::info!(service = "dns", address = %socket.address(), "{LISTENING}");
+    }
+    for (_, address) in dot.iter().flat_map(|(listeners, _)| listeners) {
+        tracing::info!(service = "dot", %address, "{LISTENING}");
     }
     tracing::info!(service = "http", address = %http_address, "{LISTENING}");
 
@@ -131,6 +134,10 @@ pub async fn run(
     )
     .with_query_sink(logs.sink());
     let mut dns = DnsServer::start(sockets, edge);
+    if let Some((listeners, tls)) = dot {
+        let listeners = listeners.into_iter().map(|(listener, _)| listener);
+        dns.serve_tls(listeners.collect(), &tls);
+    }
     // Stops when this function returns.
     let _updating = initial.start(pipeline, Arc::clone(&metrics), seed_metrics, fetcher);
     let readiness = Arc::new(Readiness::default());
@@ -204,7 +211,44 @@ fn warn_about(config: &Config) {
     }
 }
 
-async fn bind_http(address: SocketAddr) -> std::io::Result<(TcpListener, SocketAddr)> {
+async fn bind_dns(addresses: &[SocketAddr]) -> Result<Vec<DnsSockets>, AppError> {
+    let mut sockets = Vec::new();
+    for &address in addresses {
+        let bound = DnsSockets::bind(address)
+            .await
+            .map_err(|source| AppError::Bind {
+                service: "dns",
+                address,
+                source,
+            })?;
+        sockets.push(bound);
+    }
+    Ok(sockets)
+}
+
+/// Listeners, each with its address, and what makes their connections TLS.
+type DotListeners = (Vec<(TcpListener, SocketAddr)>, TlsAcceptor);
+
+/// Gets everything ready for DNS over TLS. Without a usable certificate, the server
+/// does not start: it would look encrypted from here and be dead for the clients.
+async fn bind_dot(config: &DotConfig) -> Result<DotListeners, AppError> {
+    let certificate = tls::read_certificate(&config.certificate, &config.key)
+        .map_err(|error| AppError::Tls(error.to_string()))?;
+    let certificates = Arc::new(SingleCertAndKey::from(certificate));
+    let acceptor = tls::acceptor(certificates).map_err(|error| AppError::Tls(error.to_string()))?;
+    let mut listeners = Vec::new();
+    for &address in &config.listen {
+        let bound = bind_tcp(address).await.map_err(|source| AppError::Bind {
+            service: "dns over tls",
+            address,
+            source,
+        })?;
+        listeners.push(bound);
+    }
+    Ok((listeners, acceptor))
+}
+
+async fn bind_tcp(address: SocketAddr) -> std::io::Result<(TcpListener, SocketAddr)> {
     let listener = TcpListener::bind(address).await.map_err(explain_bind)?;
     let bound = listener.local_addr()?;
     Ok((listener, bound))

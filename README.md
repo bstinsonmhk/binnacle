@@ -140,6 +140,8 @@ To run it on k3s, use the Helm chart: [docs/install.md](docs/install.md).
 | Variable | Meaning | Default |
 | --- | --- | --- |
 | `BINNACLE_DNS_LISTEN` | Comma-separated `ip:port` list for DNS, on UDP and TCP | `0.0.0.0:53`; the image sets `0.0.0.0:1053` |
+| `BINNACLE_DOT_CERT`, `BINNACLE_DOT_KEY` | Files with a certificate and its private key. Together they turn on [encrypted DNS](#encrypted-dns). | none: off |
+| `BINNACLE_DOT_LISTEN` | Comma-separated `ip:port` list for DNS over TLS | `0.0.0.0:853`, if there is a certificate |
 | `BINNACLE_HTTP_LISTEN` | `ip:port` for metrics and health | `127.0.0.1:8080`; the image sets `0.0.0.0:8080` |
 | `BINNACLE_SEED` | The [seed file](#local-names); `--seed` wins | none |
 | `BINNACLE_BLOCKLISTS` | Blocklists, separated by spaces or commas; added to those from `--blocklist` | none |
@@ -166,6 +168,25 @@ To wait less, start Binnacle with `--cache-max-negative-ttl 60` or set `BINNACLE
 The default DNS address is IPv4 only. For IPv6, list an IPv6 address as well, such as `192.168.1.10:53,[fd00::10]:53`.
 
 **If the machine has several addresses, list each one** instead of using `0.0.0.0`. With `0.0.0.0`, a UDP answer can leave from a different address than the one that was asked, and clients ignore such answers. This affects routers in particular. A pod or container usually has one address, so `0.0.0.0` is fine there.
+
+## Encrypted DNS
+
+Plain DNS can be read by anybody on the same network. With DNS over TLS, your devices can ask Binnacle over an encrypted connection, on port 853. Android calls this "Private DNS".
+
+Give Binnacle a certificate and its private key:
+
+```sh
+BINNACLE_DOT_CERT=tls.crt BINNACLE_DOT_KEY=tls.key binnacle-dns
+dig @192.168.1.10 +tls example.com
+```
+
+- **The certificate has to be for the name that your devices use,** such as `dns.example.com`, and from an authority that they trust.
+- **Answers are the same as on port 53.** Local names, blocking, limits and the query log do not change.
+- **Plain DNS stays on.** A device uses encryption only if you set it up to do so.
+- **A renewed certificate needs a restart** for now.
+- **Only the way from your devices to Binnacle is encrypted.** Binnacle still asks name servers on the internet without encryption.
+
+[docs/reference.md](docs/reference.md#dns-over-tls) has the details. The Helm chart cannot do this yet.
 
 ## Local names
 
@@ -336,7 +357,7 @@ Milestones 1 to 3 exist, and 4 is in progress. Everything below them is a plan a
 | 2 | **Blocking and query log:** blocklists, allowlist, a log of queries | done |
 | 3 | **Caching and performance:** tuned defaults and an enforced speed target | built, but missing the target does not fail a build yet |
 | 4 | **Local zone and deployment:** a configuration file kept in Git ("seed file"), local names, Helm chart for k3s | works, being reviewed |
-| 5 | **Encrypted transport:** DNS over HTTPS for clients, and forwarding to other resolvers over it | not built |
+| 5 | **Encrypted transport:** DNS over TLS and DNS over HTTPS for clients, and forwarding to other resolvers | in progress: DNS over TLS works |
 | 6 | **Runtime layer and JSON API:** allow a blocked name for a time or add a local record on every instance, and export the changes for Git | not built |
 | 7 | **Web interface:** the same in a browser, with the query log | not built |
 | 8 | **MCP server:** lets AI agents read statistics and make limited, attributed changes | not built |

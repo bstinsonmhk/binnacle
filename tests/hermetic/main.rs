@@ -36,6 +36,7 @@ mod blocking;
 mod cache;
 mod canary;
 mod dnssec;
+mod dot;
 mod events;
 mod hostile_lists;
 mod limits;

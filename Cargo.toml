@@ -59,6 +59,8 @@ thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tower-service = "0.3"
+# The server side of DNS over TLS. hyper-rustls already builds it for the lists.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 url = { version = "2.5", default-features = false, features = ["std"] }
 # The certificate authorities to trust, so that no system store is needed.
@@ -69,10 +71,8 @@ webpki-roots = "1"
 proptest = { version = "1", default-features = false, features = ["std"] }
 # The hermetic suite opens the query log the way any other program would.
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
-# Certificates for the HTTPS server that the tests of the blocklists talk to.
+# Certificates for DNS over TLS, and for the HTTPS server of the blocklist tests.
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
-# The other end of the same tests.
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 # A list that arrives as slowly as a test wants.
 http-body = "1"
 # Signs the fake zones in src/resolve/fake.rs; Hickory takes its timestamps.

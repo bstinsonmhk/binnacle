@@ -46,6 +46,12 @@ Usage: binnacle-dns [OPTIONS]
 Environment:
   BINNACLE_DNS_LISTEN    Comma-separated ip:port list for DNS over UDP and TCP
                          [default: 0.0.0.0:53]
+  BINNACLE_DOT_CERT, BINNACLE_DOT_KEY
+                         Files with a certificate and its private key, in PEM
+                         form. With both, clients can use DNS over TLS. A new
+                         certificate needs a restart. [default: none]
+  BINNACLE_DOT_LISTEN    Comma-separated ip:port list for DNS over TLS
+                         [default: 0.0.0.0:853, if there is a certificate]
   BINNACLE_HTTP_LISTEN   ip:port for /metrics, /livez and /readyz, which anybody
                          who can reach it may read [default: 127.0.0.1:8080]
   BINNACLE_INSTANCE_NAME The same as --instance-name, which wins if both are set
@@ -150,6 +156,8 @@ Options, for testing against private DNS servers:
 pub struct Config {
     /// Addresses that serve DNS, each on UDP and TCP. Never empty.
     pub dns_listen: Vec<SocketAddr>,
+    /// DNS over TLS. `None` means that it is off.
+    pub dot: Option<DotConfig>,
     /// Address of the HTTP listener that serves metrics and health.
     pub http_listen: SocketAddr,
     /// Networks whose DNS queries are answered. Never empty.
@@ -175,6 +183,17 @@ pub struct Config {
     pub seed: Option<PathBuf>,
     /// Which of the settings that the seed file can hold were given in another way.
     pub given: Given,
+}
+
+/// Where to serve DNS over TLS, and with what.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DotConfig {
+    /// The addresses. Never empty.
+    pub listen: Vec<SocketAddr>,
+    /// The file of the certificate, followed by those that vouch for it.
+    pub certificate: PathBuf,
+    /// The file of its private key.
+    pub key: PathBuf,
 }
 
 /// The query log, which needs [`Config::state_dir`], and the events on stdout,
@@ -273,6 +292,13 @@ pub enum ConfigError {
         env_name("STATE_DIR")
     )]
     NeedsStateDir,
+    /// Only a part of what DNS over TLS needs.
+    #[error(
+        "DNS over TLS needs a certificate and its key: set both {} and {}",
+        env_name("DOT_CERT"),
+        env_name("DOT_KEY")
+    )]
+    NeedsCertificate,
 }
 
 impl RecursionConfig {
@@ -454,12 +480,10 @@ where
 
     let dns_var = env_name("DNS_LISTEN");
     let dns_listen = match env(&dns_var)? {
-        Some(value) => value
-            .split(',')
-            .map(|address| parse_listen(&dns_var, address))
-            .collect::<Result<_, _>>()?,
+        Some(value) => parse_listen_list(&dns_var, &value)?,
         None => vec![SocketAddr::from((Ipv4Addr::UNSPECIFIED, 53))],
     };
+    let dot = load_dot(env)?;
     let http_var = env_name("HTTP_LISTEN");
     let http_listen = match env(&http_var)? {
         Some(value) => parse_listen(&http_var, &value)?,
@@ -482,6 +506,7 @@ where
 
     Ok(Invocation::Run(Config {
         dns_listen,
+        dot,
         http_listen,
         allow_clients,
         worker_threads,
@@ -510,6 +535,38 @@ fn parse_switch(name: &str, value: Option<&str>) -> Result<bool, ConfigError> {
         Some("true") => Ok(true),
         Some(value) => Err(invalid(name, value, "it has to be true or false")),
     }
+}
+
+/// Reads the settings of DNS over TLS. An empty path counts as none.
+fn load_dot(
+    env: impl Fn(&str) -> Result<Option<String>, ConfigError>,
+) -> Result<Option<DotConfig>, ConfigError> {
+    let file = |name| Ok(env(&env_name(name))?.filter(|path| !path.is_empty()));
+    let listen_var = env_name("DOT_LISTEN");
+    let listen = env(&listen_var)?;
+    let (certificate, key) = match (file("DOT_CERT")?, file("DOT_KEY")?) {
+        (Some(certificate), Some(key)) => (certificate.into(), key.into()),
+        (None, None) if listen.is_none() => return Ok(None),
+        // Not silently off: somebody believes that their queries are encrypted.
+        _ => return Err(ConfigError::NeedsCertificate),
+    };
+    let listen = match listen {
+        Some(value) => parse_listen_list(&listen_var, &value)?,
+        None => vec![SocketAddr::from((Ipv4Addr::UNSPECIFIED, 853))],
+    };
+    Ok(Some(DotConfig {
+        listen,
+        certificate,
+        key,
+    }))
+}
+
+/// Reads addresses to listen on, separated by commas.
+fn parse_listen_list(name: &str, value: &str) -> Result<Vec<SocketAddr>, ConfigError> {
+    let addresses = value.split(',');
+    addresses
+        .map(|address| parse_listen(name, address))
+        .collect()
 }
 
 /// Reads an address to listen on.
@@ -719,6 +776,43 @@ mod tests {
     }
 
     #[test]
+    fn dns_over_tls_needs_a_certificate_and_a_key() {
+        const CERT: (&str, &str) = ("BINNACLE_DOT_CERT", "/tls/tls.crt");
+        const KEY: (&str, &str) = ("BINNACLE_DOT_KEY", "/tls/tls.key");
+        const LISTEN: (&str, &str) = ("BINNACLE_DOT_LISTEN", "127.0.0.1:8853, [::1]:8853");
+        const NO_CERT: (&str, &str) = ("BINNACLE_DOT_CERT", "");
+        const NO_KEY: (&str, &str) = ("BINNACLE_DOT_KEY", "");
+        for env in [&[][..], &[NO_CERT, NO_KEY]] {
+            assert_eq!(config(&[], env).dot, None);
+        }
+        let dot = config(&[], &[CERT, KEY]).dot.unwrap();
+        assert_eq!(dot.listen, ["0.0.0.0:853".parse().unwrap()]);
+        assert_eq!(dot.certificate, PathBuf::from("/tls/tls.crt"));
+        assert_eq!(dot.key, PathBuf::from("/tls/tls.key"));
+        let dot = config(&[], &[CERT, KEY, LISTEN]).dot.unwrap();
+        let expected = ["127.0.0.1:8853", "[::1]:8853"].map(|it| it.parse().unwrap());
+        assert_eq!(dot.listen, expected);
+
+        for env in [
+            &[CERT][..],
+            &[KEY],
+            &[LISTEN],
+            &[CERT, NO_KEY],
+            &[LISTEN, NO_CERT, NO_KEY],
+        ] {
+            let error = load_with(&[], env).unwrap_err();
+            assert_eq!(error, ConfigError::NeedsCertificate, "{env:?}");
+            let error = error.to_string();
+            assert!(
+                error.contains("BINNACLE_DOT_CERT and BINNACLE_DOT_KEY"),
+                "{error}"
+            );
+        }
+        let error = load_with(&[], &[CERT, KEY, ("BINNACLE_DOT_LISTEN", "853")]).unwrap_err();
+        assert!(error.to_string().contains("DOT_LISTEN"), "{error}");
+    }
+
+    #[test]
     fn recursion_overrides_come_from_flags() {
         let config = config(
             &[
@@ -818,6 +912,9 @@ mod tests {
     fn usage_names_the_real_environment_variables() {
         assert!(USAGE.contains(&env_name("DNS_LISTEN")));
         assert!(USAGE.contains(&env_name("HTTP_LISTEN")));
+        assert!(USAGE.contains(&env_name("DOT_LISTEN")));
+        assert!(USAGE.contains(&env_name("DOT_CERT")));
+        assert!(USAGE.contains(&env_name("DOT_KEY")));
         assert!(USAGE.contains(&env_name("BLOCKLISTS")));
         assert!(USAGE.contains(&env_name("ALLOW")));
         assert!(USAGE.contains(&env_name("STATE_DIR")));

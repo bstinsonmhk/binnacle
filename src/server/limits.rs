@@ -34,9 +34,24 @@ pub const TCP_CONNECTIONS: usize = 128;
 /// Open DNS connections over TCP from one client.
 pub const TCP_CONNECTIONS_PER_CLIENT: usize = 16;
 
-/// How long a TCP client may take to send its next query completely, and to
-/// take delivery of a response.
+/// How long a client may take to send its next query completely, and to take
+/// delivery of a response, over TCP with or without TLS.
 pub const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Open connections for DNS over TLS. They are counted apart from
+/// [`TCP_CONNECTIONS`], so that a flood of one kind leaves the other alone.
+pub const TLS_CONNECTIONS: usize = 128;
+
+/// Open connections for DNS over TLS from one client. Fewer than over plain TCP,
+/// because each costs a handshake, and clients keep and share them.
+pub const TLS_CONNECTIONS_PER_CLIENT: usize = 8;
+
+/// How long a TLS handshake may take, from the moment the connection is accepted.
+pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to try to tell a TLS client that the connection ends. It only is a
+/// courtesy, and the server may be waiting for it in order to stop.
+pub const TLS_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Open connections to the HTTP listener.
 pub const HTTP_CONNECTIONS: usize = 64;
