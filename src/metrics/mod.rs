@@ -6,6 +6,7 @@
 //! | `binnacle_query_failures_total` | counter | `reason` |
 //! | `binnacle_requests_rejected_total` | counter | `reason` |
 //! | `binnacle_tcp_connections_rejected_total` | counter | `reason` |
+//! | `binnacle_dot_up` | gauge, only if DNS over TLS is wanted | |
 //! | `binnacle_query_duration_seconds` | histogram | `outcome` |
 //! | `binnacle_upstream_duration_seconds` | histogram | |
 //! | `binnacle_cache_lookups_total` | counter | `result` (`hit`, `stale`, `miss`, `remembered_failure`) |
@@ -399,6 +400,18 @@ impl Metrics {
     /// For parts of the server that register metrics of their own at startup.
     pub fn registry_mut(&mut self) -> &mut Registry {
         &mut self.registry
+    }
+
+    /// Adds the gauge that says whether DNS over TLS is served. Only for a server that
+    /// is meant to, so that 0 always means trouble.
+    pub fn dot_up(&mut self) -> Gauge {
+        let gauge = Gauge::default();
+        self.registry.register(
+            "dot_up",
+            "Whether DNS over TLS is served. 0 means that its certificate cannot be used",
+            gauge.clone(),
+        );
+        gauge
     }
 
     /// Counts one finished query.

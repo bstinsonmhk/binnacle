@@ -65,8 +65,11 @@ Clients can ask over an encrypted connection ([RFC 7858](https://www.rfc-editor.
 
 The two files are what a Kubernetes Secret of the type `kubernetes.io/tls` holds as `tls.crt` and `tls.key`.
 
-- **Both files are needed.** If one is missing or damaged, or if the key does not belong to the certificate, Binnacle does not start, and the log says why. It does not check the name in the certificate or whether it has expired.
-- **The files are read once, at the start.** After you renew the certificate, restart Binnacle.
+- **A certificate that cannot be used turns off DNS over TLS, and nothing else.** That happens if a file is missing or damaged, or if the key does not belong to the certificate. Plain DNS goes on and port 853 stays closed. The log has an error that says why, and the metric `binnacle_dot_up` is 0. Set an alert on that: `/readyz` does not report it, because Kubernetes would then stop sending plain DNS too.
+- **Devices may then use plain DNS without telling you.** Those in an automatic mode do, such as Android's "Automatic" for Private DNS. Those that are set to the name of your server report an error instead.
+- **Wrong settings still stop the start:** only one of the two files is named, or the port is in use.
+- **Binnacle does not check the name in the certificate or whether it has expired.** Clients do.
+- **The files are read once, at the start.** After you renew or correct the certificate, restart Binnacle.
 - **Answers are the same as on port 53.** The same clients are allowed, and names go through the same local zones, lists and cache.
 - **The query log and events show these queries as `tcp`,** with the address of the client. They do not say that the query was encrypted.
 - **TLS 1.2 and 1.3 work.** Older versions are refused.
@@ -402,6 +405,7 @@ Every DNS request that is read is counted once: in `binnacle_queries_total` if i
 | `binnacle_query_failures_total` | counter | `reason` |
 | `binnacle_requests_rejected_total` | counter | `reason` |
 | `binnacle_tcp_connections_rejected_total` | counter | `reason`. Includes DNS over TLS and over HTTPS, where `client_not_allowed` is an address that is not a trusted proxy. |
+| `binnacle_dot_up` | gauge | 1 if [DNS over TLS](#dns-over-tls) is served, 0 if its certificate cannot be used. Missing if it is not set up. |
 | `binnacle_query_duration_seconds` | histogram | `outcome` |
 | `binnacle_upstream_duration_seconds` | histogram | |
 | `binnacle_cache_lookups_total` | counter | `result`: `hit`, `stale`, `miss`, `remembered_failure` |

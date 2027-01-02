@@ -18,7 +18,7 @@ use crate::{
     server::{
         AccessList, DnsServer, DnsSockets, Edge, explain_bind,
         http::{self, LimitedListener, Readiness},
-        tls,
+        tls::{self, CertificateError},
     },
 };
 
@@ -56,9 +56,6 @@ pub enum AppError {
     /// The configuration could not be loaded because of a mistake in this program.
     #[error("internal error while loading the configuration: {0}")]
     Loading(String),
-    /// DNS over TLS is wanted and cannot be served.
-    #[error("cannot serve DNS over TLS: {0}")]
-    Tls(String),
     /// The blocklists cannot be downloaded.
     #[error("cannot start blocking: {0}")]
     Blocking(String),
@@ -99,7 +96,7 @@ pub async fn run(
 
     // Bind everything before serving anything, so that a taken port is a clean
     // startup failure.
-    let listeners = Listeners::bind(&config).await?;
+    let listeners = Listeners::bind(&config, &mut metrics).await?;
 
     let logs = querylog::start(
         config.instance.as_deref(),
@@ -212,17 +209,19 @@ struct Listeners {
 
 impl Listeners {
     /// Binds everything, and says in the log where.
-    ///
-    /// Without a usable certificate for DNS over TLS, the server does not start: it
-    /// would look encrypted from here and be dead for the clients.
-    async fn bind(config: &Config) -> Result<Self, AppError> {
-        let tls = config.dot.as_ref().map(load_tls).transpose()?;
+    async fn bind(config: &Config, metrics: &mut Metrics) -> Result<Self, AppError> {
+        // Without a usable certificate, the port stays closed, so that clients notice at
+        // once, and the rest goes on: a mistake in a certificate should not take the
+        // names from everybody.
+        let dot = config.dot.as_ref();
+        let dot = dot.and_then(|dot| Some((dot, usable_tls(dot, metrics)?)));
+        let (dot, tls) = dot.unzip();
         let mut dns = Vec::new();
         for &address in &config.dns_listen {
             let bound = DnsSockets::bind(address).await;
             dns.push(bound.map_err(bind_error("dns", address))?);
         }
-        let dot = config.dot.as_ref().map(|dot| &*dot.listen);
+        let dot = dot.map(|dot| &*dot.listen);
         let dot = bind_all("dns over tls", dot.unwrap_or_default()).await?;
         let doh = config.doh.as_ref().map(|doh| &*doh.listen);
         let doh = bind_all("dns over https", doh.unwrap_or_default()).await?;
@@ -263,11 +262,29 @@ impl Listeners {
     }
 }
 
-fn load_tls(config: &DotConfig) -> Result<TlsAcceptor, AppError> {
-    let certificate = tls::read_certificate(&config.certificate, &config.key)
-        .map_err(|error| AppError::Tls(error.to_string()))?;
-    tls::acceptor(Arc::new(SingleCertAndKey::from(certificate)))
-        .map_err(|error| AppError::Tls(error.to_string()))
+/// Gets the TLS side of DNS over TLS ready, or says loudly that it is off.
+fn usable_tls(config: &DotConfig, metrics: &mut Metrics) -> Option<TlsAcceptor> {
+    let up = metrics.dot_up();
+    match load_tls(config) {
+        Ok(acceptor) => {
+            up.set(1);
+            Some(acceptor)
+        }
+        Err(error) => {
+            tracing::error!(
+                %error,
+                "DNS over TLS is OFF, because its certificate cannot be used; correct it and \
+                 restart. Plain DNS goes on, and clients may use that instead without saying so"
+            );
+            None
+        }
+    }
+}
+
+fn load_tls(config: &DotConfig) -> Result<TlsAcceptor, CertificateError> {
+    let certificate = tls::read_certificate(&config.certificate, &config.key)?;
+    let certificates = Arc::new(SingleCertAndKey::from(certificate));
+    tls::acceptor(certificates).map_err(CertificateError::Settings)
 }
 
 fn bind_error(
