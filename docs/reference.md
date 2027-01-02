@@ -332,6 +332,32 @@ If nobody reads stdout fast enough, events are dropped and counted. DNS does not
 
 If the client uses EDNS, as most do, failures and most refusals carry a code that says why ([Extended DNS Errors](https://www.rfc-editor.org/rfc/rfc8914)). Recent versions of `dig` show it as `EDE`.
 
+## Token for the API
+
+**Not in use yet.** The JSON API comes in a later version, and nothing in this one reads such a file. These are the rules that it will follow.
+
+Whoever uses the API has to send one secret token with every request, as `Authorization: Bearer TOKEN`. The token permits everything that the API can do, both reading and changing. It comes from a file, usually a mounted Kubernetes Secret, and not from a flag or a variable, which others could see in the list of processes or in the description of the pod.
+
+To make a good one:
+
+```sh
+openssl rand -hex 32
+```
+
+| Rule for the file | Otherwise |
+| --- | --- |
+| It exists, can be read, and is a regular file. Links are followed. | refused |
+| Other users have no access to it, and its group cannot change it: mode `0400`, `0440`, `0600` or `0640` | refused |
+| The token has at least 32 characters. That is enough for 128 random bits in hexadecimal. Length does not help if the token is not random. | refused |
+| The token has at most 1,024 characters | refused |
+| The token consists of letters, digits and signs of ASCII, without spaces and control characters | refused |
+| One line break at the end is allowed, and does not belong to the token | more than one is refused |
+
+- **There is no way to turn the check off.** Without a good token there is no API.
+- **The reason for a refusal never shows any part of the token.**
+- **In Kubernetes, set `defaultMode: 0440` for the Secret's volume, and `fsGroup` for the pod.** By default, every user in the container can read the file, and that is refused. With `0400` and no `fsGroup`, only root can read it, and Binnacle does not run as root.
+- **A request without a token, with a wrong one, or with a header that makes no sense gets the same answer,** so the answer does not help with guessing.
+
 ## Metrics
 
 Every DNS request that is read is counted once: in `binnacle_queries_total` if it was looked up, or in `binnacle_requests_rejected_total` if not.

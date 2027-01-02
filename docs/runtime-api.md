@@ -177,9 +177,13 @@ route declares the scope it needs.
 `StaticBearer` implements `AccessCheck`. The token is read from a file path (a key from a
 mounted Kubernetes Secret, e.g. `/etc/binnacle/api-token/token`), never from an env var
 or a flag (flags/env are visible in the pod spec and process list — same reasoning as the
-existing recursion flags). Comparison is **constant-time** (`subtle::ConstantTimeEq`, or
-`ring::constant_time::verify_slices_are_equal`) after hashing both sides to a fixed length
-so length is not a side channel. A present-but-wrong or absent token → `Unauthenticated`;
+existing recursion flags). Comparison is **constant-time**: `ring::hmac::verify` under a
+random key made at each load, so both sides have a fixed length and length is not a side
+channel. (`ring::constant_time` is deprecated and promises nothing about side channels.)
+The rules for the file are in [reference.md](reference.md#token-for-the-api). Its group may
+read it, because Kubernetes gives a Secret to a user other than root only through `fsGroup`,
+which adds that permission: `defaultMode: 0400` arrives as `0440`. A loader error means that
+the API is not served. A present-but-wrong or absent token → `Unauthenticated`;
 a valid token asked for a scope it lacks → `Forbidden`. In M6 one token grants Read+Write
 (single `Identity` with a stable `subject` like `static-token` for the audit log).
 
