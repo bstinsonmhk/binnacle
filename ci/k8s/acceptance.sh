@@ -22,8 +22,11 @@ namespace=binnacle
 release=binnacle-dns
 # The promise is two minutes from a change to the last pod.
 reload_limit=120
-# Longest silence during an upgrade. Clients ask again after a few seconds.
-gap_limit=2000
+# What an upgrade may cost: one query per protocol, which is a silence of about 1.1 seconds,
+# because the probe waits 1 second for an answer. In 33 runs of CI, one upgrade of 66 did
+# that, and the others lost nothing. A second lost query is a gap.
+gap_limit=1500
+lost_limit=1
 # Longest silence when the node that holds the address fails and another takes over.
 # MetalLB's layer-2 failover is a memberlist timeout plus a gratuitous ARP; by hand it
 # was 6 to 7 seconds. The build fails above this. docs/install.md quotes what CI saw.
@@ -142,16 +145,19 @@ start_probe() {
     /usr/bin/python3 "$here/probe.py" "$DNS_ADDRESS" probe.canary.invalid 0.0.0.0 >"$work/probe" &
     probe=$!
 }
-# stop_probe "what" [LIMIT_MS]: no silence longer than the limit (default gap_limit)
-# since start_probe.
+# stop_probe "when" [LIMIT_MS]: no gap since start_probe. With a limit, queries may be
+# lost, but no silence may be longer than that.
 stop_probe() {
-    local limit=${2:-$gap_limit}
+    local limit=${2:-$gap_limit} lost=$lost_limit
+    local what="at most $lost query per protocol was lost, and no silence above $limit ms, $1"
+    [ $# = 1 ] || { lost=-1 && what="no silence above $limit ms, $1"; }
     kill "$probe"
     wait "$probe" || true
     probe=
     sed 's/^/      /' "$work/probe"
     # shellcheck disable=SC2016 # For awk.
-    is "$1" awk -F= -v limit="$limit" '$NF > limit { bad = 1 } END { exit bad || NR != 2 }' "$work/probe"
+    is "$what" awk -F'[= ]' -v limit="$limit" -v lost="$lost" \
+        '$7 > limit || (lost >= 0 && $5 > lost) { bad = 1 } END { exit bad || NR != 2 }' "$work/probe"
 }
 
 # The node that MetalLB announces the address from: the one whose MAC answers ARP for it.
@@ -182,7 +188,7 @@ measure_failover() { # "with the API ..."
     start_probe
     docker stop --time 1 "$stopped" >/dev/null
     within 30 blocked ask "failover-$SECONDS.canary.invalid" || true
-    stop_probe "nobody had to wait longer than $failover_limit ms for another node, $1" "$failover_limit"
+    stop_probe "until another node answers, $1" "$failover_limit"
     # shellcheck disable=SC2016 # For awk.
     is "the address was silent in between, $1" awk -F'[= ]' \
         '$5 == 0 { bad = 1 } END { exit bad || NR != 2 }' "$work/probe"
@@ -429,7 +435,7 @@ docker tag "$image" "$new_image"
 "$here/cluster.sh" load "$new_image"
 is "the upgrade ends once the image is there" kube rollout status "daemonset/$release" --timeout=180s
 sleep 2
-stop_probe "nobody had to wait longer than $gap_limit ms during the upgrade"
+stop_probe "during the upgrade"
 is "the new pod has the new image" [ \
     "$(kube get pods --output 'jsonpath={.items[*].spec.containers[*].image}')" = "$new_image" ]
 
@@ -439,7 +445,7 @@ within 60 one_pod_on "${NODES[@]}" || bad "there is not one pod on each node"
 start_probe
 deploy upgrade --wait --timeout 3m --set podAnnotations.restart=yes --set queryLog.days=7 || bad "helm upgrade failed"
 kube rollout status "daemonset/$release" --timeout=180s >/dev/null
-stop_probe "nobody had to wait longer than $gap_limit ms during the upgrade"
+stop_probe "during the upgrade"
 within 60 one_pod_on "${NODES[@]}" || bad "there is not one pod on each node"
 is "helm rollback goes back" helm rollback "$release" --namespace "$namespace" --wait --timeout 3m
 within 60 one_pod_on "${NODES[@]}" || bad "there is not one pod on each node after going back"
@@ -471,7 +477,7 @@ sleep 45
 is "every pod answers over UDP" every_pod 0.0.0.0 stopped-udp.canary.invalid
 is "every pod answers over TCP" every_pod 0.0.0.0 +tcp stopped-tcp.canary.invalid
 is "with the local records" every_pod 192.0.2.2 nas.home.arpa
-stop_probe "nobody had to wait longer than $gap_limit ms at the address"
+stop_probe "while the API is stopped"
 read -r node _ _ _ <<<"${pods[0]}"
 container=$(docker exec "$node" crictl ps --quiet --name '^binnacle-dns$')
 docker exec "$node" crictl stop --timeout 20 "$container" >/dev/null

@@ -190,7 +190,7 @@ git pull
 helm upgrade binnacle-dns charts/binnacle-dns --namespace binnacle --values my-values.yaml
 ```
 
-On each node in turn, the new pod starts and has to work before the old one stops. In our tests no query was lost, also on a cluster with one node. If the new image cannot be fetched, the old pod goes on answering. For some seconds, two pods run on the node and use up to twice the memory.
+On each node in turn, the new pod starts and has to work before the old one stops. The test asks ten times a second during that, also on a cluster with one node, and allows one lost query per protocol. In 66 upgrades in CI, one lost a query, with 1.1 seconds of silence, and the others lost none. If the new image cannot be fetched, the old pod goes on answering. For some seconds, two pods run on the node and use up to twice the memory.
 
 A pod that is deleted, or a node that restarts, does leave a gap. On a cluster with one node, DNS is off for that time.
 
