@@ -110,7 +110,7 @@ docker run -d --name binnacle \
   -p 192.168.1.10:53:1053/udp -p 192.168.1.10:53:1053/tcp \
   -p 127.0.0.1:8080:8080 \
   -v binnacle-state:/state \
-  ghcr.io/bstinsonmhk/binnacle-dns:0.3.0 \
+  ghcr.io/bstinsonmhk/binnacle-dns:0.4.0 \
   --state-dir /state \
   --blocklist https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts \
   --query-log
