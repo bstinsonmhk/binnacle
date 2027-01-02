@@ -84,9 +84,14 @@ pub(super) const MAX_REPLY_BYTES: usize = 256 * 1024;
 ///
 /// Hickory's caches count entries, whatever their size, and there is no way to take
 /// something out. So there are two recursors: one with room for many small replies,
-/// and one with room for a few large ones. The referral to `com`, with the addresses
-/// of 13 servers, takes about 10,000 bytes.
-pub(super) const SMALL_REPLY_BYTES: usize = 16 * 1024;
+/// and one with room for a few large ones.
+///
+/// The referrals that every lookup goes through have to fit in here, as the other
+/// recursor asks for them again each time. The one to `root-servers.net`, with two
+/// addresses for each of 13 servers and the proof that it is not signed, takes about
+/// 16,700 bytes. With less room than that, the root's own name servers cost more
+/// queries than a lookup may send.
+pub(super) const SMALL_REPLY_BYTES: usize = 20 * 1024;
 
 /// How long one server may take to accept a connection, and again to answer.
 pub(super) const SERVER_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -212,13 +217,12 @@ impl Memory {
     fn learn(&self, zone: &Name, response: &DnsResponse) {
         let is_referral = !response.authoritative
             && count(response) <= MAX_REFERRAL_RECORDS
-            && size(response) <= SMALL_REPLY_BYTES
             && (response.authorities.iter()).any(|record| is_ns_of(record, zone));
         if !is_referral {
             return;
         }
         let mut response = response.clone();
-        if limit_servers(zone, &mut response) > MAX_SERVERS {
+        if limit_servers(zone, &mut response) > MAX_SERVERS || size(&response) > SMALL_REPLY_BYTES {
             return;
         }
         let mut referrals = locked(&self.referrals);
@@ -235,7 +239,9 @@ impl Memory {
     }
 
     fn remember_keys(&self, question: &Query, response: &DnsResponse) {
-        if size(response) > SMALL_REPLY_BYTES {
+        // What does not fit into UDP is asked for again over TCP, and this must not
+        // be the answer to that.
+        if response.truncation || size(response) > SMALL_REPLY_BYTES {
             return;
         }
         let mut keys = locked(&self.keys);
@@ -441,6 +447,11 @@ fn limit_servers(zone: &Name, response: &mut DnsResponse) -> usize {
     addresses.retain(|record| is_address(record) && servers.contains(&record.name.to_lowercase()));
     addresses.truncate(MAX_GLUE);
     message.additionals = addresses;
+    // A copy has room for what is left and no more, and so has its encoded form. Both
+    // are measured and kept. If this fails, the reply counts with its former size.
+    if let Ok(shorter) = DnsResponse::from_message(message.clone()) {
+        *response = shorter;
+    }
     servers.len()
 }
 
@@ -805,8 +816,7 @@ impl Usage {
         if count(&response) > MAX_REPLY_RECORDS {
             return Err(self.exceed("records per reply").await);
         }
-        let size = size(&response);
-        if size > MAX_REPLY_BYTES {
+        if size(&response) > MAX_REPLY_BYTES {
             return Err(self.exceed("bytes per reply").await);
         }
         let kind = question.query_type();
@@ -820,7 +830,9 @@ impl Usage {
             // For the lookup, this name server has no address.
             return Err(NetError::Message("a name server has too many addresses"));
         }
-        if size > room || (is_crowded && room < MAX_REPLY_BYTES) {
+        // Not before: servers add signatures to the addresses of name servers, which
+        // can take more room than all the rest, and those are gone now.
+        if size(&response) > room || (is_crowded && room < MAX_REPLY_BYTES) {
             memory.remember_large(question.name());
             *locked(&self.kept) = Some((question.clone(), response));
             self.outgrow();

@@ -41,6 +41,18 @@ case "$fault" in
         annotate error "Fault not noticed" "$fault: exit code $code instead of $INCONCLUSIVE"
         exit 1
         ;;
+    keep-servicelb)
+        # The switch to MetalLB without the step that turns ServiceLB off.
+        code=0
+        GITHUB_ACTIONS='' KEEP_SERVICELB=yes "$here/handover.sh" "$directory" 2>&1 |
+            tee "$work/log" || code=$?
+        if [ "$code" = 1 ] && grep -q "^FAIL  ServiceLB's svclb DaemonSet is gone" "$work/log"; then
+            echo "noticed: $fault"
+            exit 0
+        fi
+        annotate error "Fault not noticed" "$fault: exit code $code, or another check failed"
+        exit 1
+        ;;
     cluster-policy)
         change service.yaml 'externalTrafficPolicy: Local' 'externalTrafficPolicy: Cluster'
         wanted="with the real address of this client"
@@ -72,6 +84,17 @@ case "$fault" in
     api-token)
         change daemonset.yaml 'automountServiceAccountToken: false' 'automountServiceAccountToken: true'
         wanted="has a token for the Kubernetes API"
+        ;;
+    metrics-open)
+        # No "from": the metrics port is then open to every pod, allowed or not.
+        change networkpolicy.yaml $'      from:\n        {{- toYaml . | nindent 8 }}\n' ''
+        wanted="a pod that metricsFrom does not allow cannot"
+        ;;
+    edir-init)
+        # The init container runs as root, which 'restricted' forbids, even for emptyDir.
+        change daemonset.yaml $'{{- if eq .Values.state.type "hostPath" }}\n      initContainers:' \
+            $'{{- if true }}\n      initContainers:'
+        wanted="the pods start under 'restricted' with emptyDir"
         ;;
     *) echo "unknown fault: $fault" >&2 && exit 2 ;;
 esac

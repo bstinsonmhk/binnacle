@@ -76,6 +76,10 @@ up() {
     directory=$(cd "$directory" && pwd)
     # Query logs of an earlier cluster would answer for this one.
     [ -z "$(ls -A "$directory")" ] || { echo "$directory is not empty" >&2 && exit 2; }
+    # acceptance.sh starts a throwaway pod from this image (busybox wget is in it) to ask
+    # the metrics port from inside the cluster, where a NetworkPolicy can be felt. By its
+    # tag, which "load" imports into the nodes below, so the pod needs no registry.
+    printf '%s\n' "${K3S%@*}" >"$directory/k3s-image"
     for image in "$K3S" "${SYSTEM_IMAGES[@]}"; do
         # Fetched here and not by the nodes, so that a slow registry shows now.
         docker image inspect "$image" >/dev/null 2>&1 ||
@@ -118,7 +122,7 @@ up() {
     (umask 077 && docker exec "$SERVER" cat /etc/rancher/k3s/k3s.yaml |
         sed "s/127\.0\.0\.1/$address/" >"$KUBECONFIG")
     within 120 kubectl get node "${NODES[@]}" || broken "The nodes did not register"
-    load "${SYSTEM_IMAGES[@]%@*}" "$@" || broken "Cannot load the images into the nodes"
+    load "${SYSTEM_IMAGES[@]%@*}" "${K3S%@*}" "$@" || broken "Cannot load the images into the nodes"
     kubectl wait --for=condition=Ready node --all --timeout=120s || broken "The nodes are not ready"
 
     kubectl apply --filename "$work/metallb.yaml" >/dev/null || broken "Cannot install MetalLB"
@@ -147,12 +151,16 @@ down() {
     docker network rm "$NETWORK" >/dev/null 2>&1 || true
 }
 
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-command=${1:-}
-shift || true
-case "$command" in
-    up | load) "$command" "$@" ;;
-    down) down ;;
-    *) echo "usage: $0 up DIRECTORY IMAGE... | load IMAGE... | down" >&2 && exit 2 ;;
-esac
+# Sourced by handover.sh for the pinned images and the helpers above; run directly it
+# dispatches. "work" holds the saved images and the manifests.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    command=${1:-}
+    shift || true
+    case "$command" in
+        up | load) "$command" "$@" ;;
+        down) down ;;
+        *) echo "usage: $0 up DIRECTORY IMAGE... | load IMAGE... | down" >&2 && exit 2 ;;
+    esac
+fi
