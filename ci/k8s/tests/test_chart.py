@@ -117,6 +117,39 @@ class Chart(unittest.TestCase):
         self.assertEqual(env["BINNACLE_DNS_LISTEN"], "[::]:1053")
         self.assertEqual(env["BINNACLE_HTTP_LISTEN"], "[::]:8080")
 
+    def test_values_for_ipv6_have_to_agree(self):
+        both = r"service.address=192.0.2.53\,2001:db8::53"
+        require = "service.ipFamilyPolicy=RequireDualStack"
+        prefer = "service.ipFamilyPolicy=PreferDualStack"
+        families = "service.ipFamilies={IPv4,IPv6}"
+        listen = "listenAddress=[::]"
+        for settings, named in (
+            ((both, require), "listenAddress"),
+            ((prefer,), "listenAddress"),
+            (("service.address=2001:db8::53",), "listenAddress"),
+            (("service.ipFamilies={IPv6}",), "listenAddress"),
+            ((both, listen), "ipFamilyPolicy"),
+            ((families, listen), "ipFamilyPolicy"),
+            (("service.address=192.0.2.53", require, listen), "service.address"),
+            ((r"service.address=192.0.2.53\,192.0.2.54", require, listen), "two IPv4"),
+            (("service.address=2001:db8::53", "service.ipFamilies={IPv4}", listen), "IPv6"),
+        ):
+            with self.subTest(settings):
+                result = helm(*settings)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(named, result.stderr)
+        for settings in (
+            (both, require, listen),
+            (both, prefer, families, listen),
+            (require, listen),
+            # On a cluster with one family, this is a Service with one address.
+            ("service.address=192.0.2.53", prefer, listen),
+            ("service.address=2001:db8::53", "service.ipFamilies={IPv6}", listen),
+            (listen,),
+        ):
+            with self.subTest(settings):
+                render(*settings)
+
     def test_the_seed_is_mounted_as_a_whole(self):
         [mount] = [m for m in self.container["volumeMounts"] if m["name"] == "seed"]
         self.assertEqual(

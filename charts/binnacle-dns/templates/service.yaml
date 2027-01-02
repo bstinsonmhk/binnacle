@@ -1,3 +1,4 @@
+{{- include "binnacle.checkFamilies" . -}}
 # The one address for DNS.
 apiVersion: v1
 kind: Service
