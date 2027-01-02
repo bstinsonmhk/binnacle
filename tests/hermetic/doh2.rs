@@ -156,7 +156,7 @@ fn p10_answers_and_records_are_those_of_port_53() {
     let server = &house.lab.server;
     let mut proxy = Proxy::new(server);
     let mut post_next = false;
-    house.check(CLIENT, |request| {
+    house.check(CLIENT, "doh", |request| {
         post_next = !post_next;
         if post_next {
             return proxy.ask(CLIENT, request);

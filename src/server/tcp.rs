@@ -88,7 +88,7 @@ async fn connection(
     // Responses are written in one piece, so there is nothing to wait for.
     let _ = stream.set_nodelay(true);
     let Some(tls) = tls else {
-        return converse(&mut stream, peer, &edge, &mut stop).await;
+        return converse(&mut stream, peer, Transport::Tcp, &edge, &mut stop).await;
     };
     let handshake = tokio::select! {
         biased;
@@ -106,7 +106,7 @@ async fn connection(
             return;
         }
     };
-    converse(&mut stream, peer, &edge, &mut stop).await;
+    converse(&mut stream, peer, Transport::Dot, &edge, &mut stop).await;
     // Tells the client that nobody cut the connection.
     let _ = timeout(TLS_CLOSE_TIMEOUT, stream.shutdown()).await;
 }
@@ -115,6 +115,7 @@ async fn connection(
 async fn converse(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     peer: SocketAddr,
+    transport: Transport,
     edge: &Edge,
     stop: &mut StopSignal,
 ) {
@@ -128,7 +129,7 @@ async fn converse(
         };
         let Ok(Ok(request)) = request else { return };
         // Nothing to answer means that this is not a DNS client.
-        let Some(response) = edge.respond(&request, peer, Transport::Tcp).await else {
+        let Some(response) = edge.respond(&request, peer, transport).await else {
             return;
         };
         let sent = timeout(TCP_IDLE_TIMEOUT, write_message(stream, &response)).await;

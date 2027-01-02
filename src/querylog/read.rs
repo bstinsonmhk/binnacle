@@ -453,7 +453,7 @@ fn entry(row: &Row) -> rusqlite::Result<LogEntry> {
         instance: row.get(12)?,
         time: time_of(id),
         client: client.0,
-        transport: decode(row, 5, &[Transport::Udp, Transport::Tcp], transport_code)?,
+        transport: decode(row, 5, &TRANSPORTS, transport_code)?,
         name: row.get(14)?,
         record_type: row.get::<_, u16>(2)?.into(),
         response_code: row.get::<_, u16>(3)?.into(),
@@ -478,6 +478,13 @@ const OUTCOMES: [Outcome; 5] = [
     Outcome::Allowed,
     Outcome::Cached,
     Outcome::Failed,
+];
+
+const TRANSPORTS: [Transport; 4] = [
+    Transport::Udp,
+    Transport::Tcp,
+    Transport::Dot,
+    Transport::Doh,
 ];
 
 const LOOKUPS: [CacheLookup; 4] = [

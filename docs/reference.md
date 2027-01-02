@@ -71,7 +71,7 @@ The two files are what a Kubernetes Secret of the type `kubernetes.io/tls` holds
 - **Binnacle does not check the name in the certificate or whether it has expired.** Clients do.
 - **The files are read once, at the start.** After you renew or correct the certificate, restart Binnacle.
 - **Answers are the same as on port 53.** The same clients are allowed, and names go through the same local zones, lists and cache.
-- **The query log and events show these queries as `tcp`,** with the address of the client. They do not say that the query was encrypted.
+- **The query log and events show these queries as `dot`,** with the address of the client.
 - **TLS 1.2 and 1.3 work.** Older versions are refused.
 - **A client that comes back can skip most of the handshake.** It gets a ticket for that, which is good for at most 12 hours and ends when Binnacle restarts. Queries are accepted only after the handshake, so nobody can record one and send it again.
 - A client may say that it speaks `dot` (ALPN), or say nothing. One that only offers something else is refused.
@@ -94,7 +94,7 @@ Binnacle answers DNS over HTTPS ([RFC 8484](https://www.rfc-editor.org/rfc/rfc84
 - **The proxy has to see the real address of the client.** A Kubernetes Service with `externalTrafficPolicy: Cluster` can replace it with the address of a node. Use `Local` for the Service of the proxy.
 - **If there is a second proxy in front of yours,** all clients look like that one, because only the last address counts.
 - **This port has nothing but `/dns-query`.** Metrics and health stay on their own port.
-- **The query log and events show these queries as `tcp`.**
+- **The query log and events show these queries as `doh`.**
 
 **The proxy can use HTTP/1.1, or HTTP/2 without TLS ("h2c"), on the same port.** What the clients use does not depend on it. HTTP/1.1 needs no setting. But each query then occupies a connection until it is answered, and there can be 256. If you have many clients, choose h2c: with it, one connection carries up to 100 queries at once. For Traefik, that is the scheme `h2c` instead of `http`:
 
@@ -329,7 +329,7 @@ sqlite3 -readonly query-log.sqlite3 \
 | `id` | Sorts by time of arrival. Only unique within this file. |
 | `event_id`, `instance` | The id is unique among all instances, and the same as `event.id` in the JSON events |
 | `time` | Arrival, in UTC, to the millisecond |
-| `client`, `protocol` | Address; `udp` or `tcp`. DNS over TLS and over HTTPS are `tcp`. |
+| `client`, `protocol` | Address; `udp`, `tcp`, `dot` (DNS over TLS) or `doh` (DNS over HTTPS) |
 | `name`, `type` | What was asked. Odd bytes in names are escaped as `\DDD`. If that makes a name longer than 255 characters, its first labels are left out and it begins with `(cut)`. No host name is that long. |
 | `rcode` | `NOERROR`, `NXDOMAIN`, `SERVFAIL`, ... |
 | `outcome` | `answered`, `blocked` (by a blocklist; or, if `cache` is not NULL, because of a [private address](#private-addresses-in-public-answers)), `allowed` (an allow rule matched, then answered; `cache` says from where), `cached`, `failed` |
@@ -357,8 +357,10 @@ Requests that are refused without a lookup are not in the log, only in `binnacle
 | --- | --- |
 | The directory cannot be written, or the disk is full | One error in the log, `binnacle_query_log_up` is 0, and it is tried again, at least every 30 seconds |
 | The file is damaged | It is renamed to `query-log.sqlite3.corrupt`, replacing an earlier one, and a new log starts. The renamed file is deleted after the retention time, or earlier if both together exceed the size limit. |
-| The file is from a newer version, or not a query log | It is left alone, and there is no log until you move it away |
+| The file is from a newer version, or not a query log | One error in the log. It is left alone, and there is no log until you move it away. |
 | The file is deleted while the server runs | A new one starts within about 10 seconds. If the `-wal` or `-shm` file beside it is deleted, other programs may miss queries, or fail to open the log, for about as long. Then everything is there again, but a program that had the log open all the time has to open it again. |
+
+**Going back to an older version.** Version 0.5.0 changed the format, to tell `dot` and `doh` from `tcp`. It converts an older log at its first start and keeps everything in it. Versions up to 0.4.0 cannot read the log after that. They answer DNS as usual, but keep no log until you move `query-log.sqlite3` and the files beside it that begin with the same name away. Then they start a new one. If you may want to go back with your log, copy it before the update.
 
 The directory must be on a local file system: SQLite's write-ahead log does not work over NFS or SMB. `--anonymise-clients` applies to new queries. It does not change what is already stored. If you turn the log off, the file stays as it is until you delete it.
 
@@ -376,10 +378,11 @@ With `--query-events`, stdout gets one line of JSON per query. Messages about th
 | `event.duration` | Time to answer, in nanoseconds |
 | `service.name`, `service.node.name` | `binnacle`, and the instance name |
 | `client.ip` | |
-| `network.protocol`, `network.transport` | `dns`; `udp` or `tcp`. DNS over TLS and over HTTPS are `tcp`. |
+| `network.protocol`, `network.transport` | Always `dns`; `udp` or `tcp`. DNS over TLS and over HTTPS are `tcp` here, because the schema means the transport layer. |
 | `dns.type` | Always `answer` |
 | `dns.question.name`, `dns.question.type`, `dns.question.class` | Odd bytes in names are escaped as `\DDD` |
 | `dns.response_code` | |
+| `binnacle.protocol` | `udp`, `tcp`, `dot` or `doh`, as in the query log |
 | `binnacle.outcome`, `binnacle.dnssec` | As in the query log |
 | `binnacle.list`, `binnacle.allow`, `binnacle.cache`, `binnacle.failure` | As in the query log. Left out if they do not apply. |
 | `binnacle.upstream_duration` | Time spent resolving, in nanoseconds. Left out if nothing was resolved. |

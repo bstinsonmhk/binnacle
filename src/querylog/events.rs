@@ -107,6 +107,8 @@ fn json(event: &Event, anonymise: bool, run: &Run) -> Value {
     let record = &event.record;
     let mut ours = json!({
         "outcome": text::outcome(record.outcome),
+        // ECS wants the transport layer in its own field, and has none for this.
+        "protocol": text::transport(record.transport),
         "dnssec": text::dnssec(record.dnssec),
     });
     // Fields that do not apply are left out.
@@ -143,7 +145,10 @@ fn json(event: &Event, anonymise: bool, run: &Run) -> Value {
             "node": { "name": run.instance },
         },
         "client": { "ip": text::client(record.client, anonymise).to_string() },
-        "network": { "protocol": "dns", "transport": text::transport(record.transport) },
+        "network": {
+            "protocol": "dns",
+            "transport": text::transport_layer(record.transport),
+        },
         "dns": {
             "type": "answer",
             "question": {

@@ -189,8 +189,7 @@ async fn answer(
     let edge = Arc::clone(&service.edge);
     let answered = tokio::spawn(async move {
         let _slot = slot;
-        // As long as it needs to be, so the same as over TCP.
-        edge.respond_to(&message, client, proxy, Transport::Tcp)
+        edge.respond_to(&message, client, proxy, Transport::Doh)
             .await
     });
     match answered.await {

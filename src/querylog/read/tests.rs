@@ -124,7 +124,7 @@ fn an_entry_holds_what_was_recorded() {
         allow: Some("x.test".into()),
         cache: Some(CacheLookup::Miss),
         upstream: Some(Duration::from_micros(17)),
-        transport: Transport::Tcp,
+        transport: Transport::Doh,
         client: "fd00::1".parse().unwrap(),
         ..record("x.test.", at(3))
     };
@@ -138,7 +138,7 @@ fn an_entry_holds_what_was_recorded() {
         instance: "node-1".to_owned(),
         time: at(3),
         client: "fd00::1".parse().unwrap(),
-        transport: Transport::Tcp,
+        transport: Transport::Doh,
         name: "x.test".to_owned(),
         record_type: RecordType::A,
         response_code: ResponseCode::NoError,

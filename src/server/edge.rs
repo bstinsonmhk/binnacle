@@ -327,7 +327,7 @@ fn write(
         edns
     });
     let limit = match (transport, &request.edns) {
-        (Transport::Tcp, _) => u16::MAX,
+        (Transport::Tcp | Transport::Dot | Transport::Doh, _) => u16::MAX,
         (Transport::Udp, None) => MIN_UDP_PAYLOAD,
         (Transport::Udp, Some(edns)) => edns.max_payload().clamp(MIN_UDP_PAYLOAD, MAX_UDP_PAYLOAD),
     };

@@ -55,6 +55,7 @@ fn an_event_has_the_documented_fields() {
         },
         "binnacle": {
             "outcome": "allowed",
+            "protocol": "udp",
             "list": "ads",
             "allow": "*.example.com",
             "cache": "miss",
@@ -81,7 +82,9 @@ fn blocked_and_failed_queries_are_easy_to_tell() {
     assert_eq!(blocked["event"]["outcome"], "success");
     assert_eq!(blocked["client"]["ip"], "192.168.1.0");
     // What does not apply is absent, not null.
-    let ours = json!({ "outcome": "blocked", "list": "ads", "dnssec": "unchecked" });
+    let ours = json!({
+        "outcome": "blocked", "protocol": "udp", "list": "ads", "dnssec": "unchecked",
+    });
     assert_eq!(blocked["binnacle"], ours);
 
     let failed = json_of(
@@ -89,7 +92,7 @@ fn blocked_and_failed_queries_are_easy_to_tell() {
             outcome: Outcome::Failed,
             response_code: ResponseCode::ServFail,
             error: Some(ResolveError::Bogus.into()),
-            transport: Transport::Tcp,
+            transport: Transport::Dot,
             ..record("bogus.test.", at(0))
         },
         false,
@@ -97,7 +100,9 @@ fn blocked_and_failed_queries_are_easy_to_tell() {
     assert_eq!(failed["event"]["outcome"], "failure");
     assert_eq!(failed["binnacle"]["failure"], "dnssec_bogus");
     assert_eq!(failed["dns"]["response_code"], "SERVFAIL");
+    // The transport layer, as ECS says, and ours for what it cannot tell.
     assert_eq!(failed["network"]["transport"], "tcp");
+    assert_eq!(failed["binnacle"]["protocol"], "dot");
 }
 
 #[test]

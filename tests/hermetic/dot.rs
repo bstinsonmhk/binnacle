@@ -173,7 +173,9 @@ fn t01_answers_and_records_are_those_of_port_53() {
     };
     let client = Arc::new(identity.client(&[&TLS13]));
     let mut tls = handshake(dial(&house.lab.server, OTHER), &client).unwrap();
-    house.check(&OTHER.to_string(), |request| exchange(&mut tls, request));
+    house.check(&OTHER.to_string(), "dot", |request| {
+        exchange(&mut tls, request)
+    });
 }
 
 /// A query over TLS fills the cache, and the limits per client know who asks.

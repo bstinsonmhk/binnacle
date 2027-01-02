@@ -369,10 +369,13 @@ pub fn event(line: &str) -> Result<Row, String> {
     // Nanoseconds, as the schema says.
     let duration = |name| find(name).and_then(|value| value.as_f64()).map(|t| t / 1e9);
     required("@timestamp")?;
+    let protocol = required("binnacle.protocol")?;
+    let transport = if protocol == "udp" { "udp" } else { "tcp" };
+    assert_eq!(required("network.transport")?, transport, "{line}");
     Ok(Row {
         time: 0.0,
         client: required("client.ip")?,
-        protocol: required("network.transport")?,
+        protocol,
         name: required("dns.question.name")?,
         kind: required("dns.question.type")?,
         rcode: required("dns.response_code")?,

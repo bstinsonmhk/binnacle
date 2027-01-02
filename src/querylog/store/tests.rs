@@ -129,7 +129,12 @@ fn the_view_agrees_with_the_words_used_elsewhere() {
         let expected = text::outcome(outcome);
         assert_eq!(word("outcome", outcome_code(outcome)), expected);
     }
-    for transport in [Transport::Udp, Transport::Tcp] {
+    for transport in [
+        Transport::Udp,
+        Transport::Tcp,
+        Transport::Dot,
+        Transport::Doh,
+    ] {
         let expected = text::transport(transport);
         assert_eq!(word("protocol", transport_code(transport)), expected);
     }

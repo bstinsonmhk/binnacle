@@ -80,9 +80,9 @@ impl House {
     }
 
     /// Asks for each of the names over plain TCP and with `ask`, which the server has
-    /// to take for `client`, and compares all there is to compare.
+    /// to take for `client` and call `protocol`, and compares all there is to compare.
     #[track_caller]
-    pub fn check(&self, client: &str, mut ask: impl FnMut(&Message) -> Message) {
+    pub fn check(&self, client: &str, protocol: &str, mut ask: impl FnMut(&Message) -> Message) {
         let server = &self.lab.server;
         for (name, kind, code, _) in CASES {
             let request = common::dnssec_question(name, kind);
@@ -93,11 +93,11 @@ impl House {
             assert_eq!(other.metadata.response_code, code, "{other}");
             assert_eq!(content(&other), content(&plain));
         }
-        eventually("rows", || compare(client, &self.log()?));
+        eventually("rows", || compare(client, protocol, &self.log()?));
         eventually("events", || {
             let lines = server.stdout();
             let events: Result<Vec<_>, _> = lines.iter().map(|line| event(line)).collect();
-            compare(client, &events?)
+            compare(client, protocol, &events?)
         });
     }
 }
@@ -111,14 +111,14 @@ fn content(reply: &Message) -> String {
     text
 }
 
-/// Whether each name has one row of this client, like that of plain TCP.
-fn compare(client: &str, all: &[Row]) -> Result<(), String> {
+/// Whether each name has one row of this client and protocol, like that of plain TCP.
+fn compare(client: &str, protocol: &str, all: &[Row]) -> Result<(), String> {
     for (name, kind, _, outcome) in CASES {
-        let of = |client: &str| {
+        let of = |client: &str, protocol: &str| {
             let (name, kind) = (name.trim_end_matches('.'), kind.to_string().to_lowercase());
             let found = all.iter().filter(|row| {
                 (&*row.client, &*row.name, &*row.kind) == (client, name, &*kind)
-                    && row.protocol == "tcp"
+                    && row.protocol == protocol
             });
             // All that may differ between two queries from different clients.
             let found: Vec<_> = found
@@ -127,6 +127,7 @@ fn compare(client: &str, all: &[Row]) -> Result<(), String> {
                     total: 0.0,
                     id: None,
                     client: String::new(),
+                    protocol: String::new(),
                     ..row.clone()
                 })
                 .collect();
@@ -136,7 +137,10 @@ fn compare(client: &str, all: &[Row]) -> Result<(), String> {
                 more => panic!("{name} {kind} of {client}: {more:#?}"),
             }
         };
-        let (ours, plain) = (of(client)?, of(&Ipv4Addr::LOCALHOST.to_string())?);
+        let (ours, plain) = (
+            of(client, protocol)?,
+            of(&Ipv4Addr::LOCALHOST.to_string(), "tcp")?,
+        );
         assert_eq!(ours.outcome, outcome, "{ours:?}");
         assert_eq!(ours, plain);
     }

@@ -50,7 +50,7 @@ const APPLICATION_ID: i32 = 0x424e_434c;
 /// Never edit a step that has been released. Add one instead, and a test that
 /// brings the previous version up to date. Steps run on the log's own thread, so a
 /// slow one delays the log, not DNS.
-const MIGRATIONS: &[&str] = &[include_str!("schema_v1.sql")];
+const MIGRATIONS: &[&str] = &[include_str!("schema_v1.sql"), include_str!("schema_v2.sql")];
 
 /// How much the write-ahead log keeps of the disk after it was moved into the
 /// database. Keeping it means that a full disk does not stop the log at once.
@@ -282,7 +282,7 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600, "{}", file.display());
         }
         let number = |name| log.pragma_query_value(None, name, |row| row.get::<_, i64>(0));
-        assert_eq!(number("user_version").unwrap(), 1);
+        assert_eq!(number("user_version").unwrap(), 2);
         assert_eq!(number("auto_vacuum").unwrap(), 2, "incremental");
         assert_eq!(number("synchronous").unwrap(), 1, "normal");
         assert_eq!(number("secure_delete").unwrap(), 1, "on, not fast");
@@ -299,7 +299,8 @@ mod tests {
     #[test]
     fn an_older_log_is_brought_up_to_date_with_its_contents() {
         let directory = Directory::new();
-        let mut log = open(&directory.log()).unwrap();
+        let mut log = Connection::open(directory.log()).unwrap();
+        migrate(&mut log, 0, &MIGRATIONS[..1]).unwrap();
         log.execute(
             "INSERT INTO names (name, reversed) VALUES ('a.b', 'b.a')",
             (),
@@ -325,13 +326,74 @@ mod tests {
         assert_eq!(version(&log, 3).unwrap(), 2);
         assert!(log.prepare("SELECT x FROM half").is_err());
 
-        // And the first version of the program refuses what it does not know.
+        // And a program that only knows the first version refuses it.
+        let error = version(&log, 1).unwrap_err();
+        assert!(matches!(error, StoreError::Newer { found: 2, known: 1 }));
+    }
+
+    #[test]
+    fn a_log_from_a_newer_version_is_left_alone() {
+        let directory = Directory::new();
+        let newer = MIGRATIONS.len() + 1;
+        let log = open(&directory.log()).unwrap();
+        log.pragma_update(None, "user_version", i64::try_from(newer).unwrap())
+            .unwrap();
         drop(log);
         let before = fs::read(directory.log()).unwrap();
-        let error = open(&directory.log()).unwrap_err();
-        assert!(matches!(error, StoreError::Newer { found: 2, known: 1 }));
-        assert!(!error.is_corrupt());
+        for error in [
+            open(&directory.log()).unwrap_err(),
+            open_read_only(&directory.log()).unwrap_err(),
+        ] {
+            assert!(matches!(error, StoreError::Newer { found, .. } if found == newer));
+            assert!(!error.is_corrupt());
+        }
         assert_eq!(fs::read(directory.log()).unwrap(), before);
+    }
+
+    /// From version 1, which 0.2.0 to 0.4.0 write, to 2. Also while such a program still
+    /// has the log open, as during an upgrade in Kubernetes.
+    #[test]
+    fn logs_of_version_1_learn_about_dot_and_doh() {
+        let directory = Directory::new();
+        let mut old = Connection::open(directory.log()).unwrap();
+        old.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))
+            .unwrap();
+        migrate(&mut old, 0, &MIGRATIONS[..1]).unwrap();
+        old.execute_batch(
+            "INSERT INTO runs VALUES (1, 'aa', 'node-1');
+             INSERT INTO clients VALUES (1, '192.168.1.7');
+             INSERT INTO names VALUES (1, 'a.test', 'test.a');",
+        )
+        .unwrap();
+        let add = |log: &Connection, number: i64, protocol: i64| {
+            log.execute(
+                "INSERT INTO queries (id, run, sequence, client, name, outcome, protocol, type,
+                     rcode, dnssec, total) VALUES (?1, 1, ?1, 1, 1, 0, ?2, 1, 0, 1, 42)",
+                (number, protocol),
+            )
+            .unwrap();
+        };
+        let all = |log: &Connection| -> Vec<String> {
+            log.prepare("SELECT event_id || ' ' || name || ' ' || protocol FROM query_log")
+                .unwrap()
+                .query_map((), |row| row.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        add(&old, 1, 0);
+        add(&old, 2, 1);
+        let before = all(&old);
+        assert_eq!(before, ["aa-1 a.test udp", "aa-2 a.test tcp"]);
+
+        let new = open(&directory.log()).unwrap();
+        assert_eq!(version(&new, 2).unwrap(), 2);
+        assert_eq!(all(&new), before);
+        add(&old, 3, 0);
+        add(&new, 4, 2);
+        add(&new, 5, 3);
+        let added = ["aa-3 a.test udp", "aa-4 a.test dot", "aa-5 a.test doh"];
+        assert_eq!(all(&new)[2..], added);
     }
 
     #[test]

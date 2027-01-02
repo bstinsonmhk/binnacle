@@ -109,6 +109,8 @@ pub fn transport_code(transport: Transport) -> i64 {
     match transport {
         Transport::Udp => 0,
         Transport::Tcp => 1,
+        Transport::Dot => 2,
+        Transport::Doh => 3,
     }
 }
 

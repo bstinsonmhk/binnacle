@@ -203,7 +203,7 @@ helm rollback binnacle-dns --namespace binnacle        # to the version before
 
 In one CI run, a single UDP query right after going back got no answer within 2 seconds. The cause is not known. Devices ask again by themselves.
 
-If a newer version has changed the format of the query log, an older one leaves the file alone and keeps no log until you move the file away.
+If a newer version has changed the format of the query log, an older one leaves the file alone and keeps no log until you move the file away. Version 0.5.0 is the first that did: [going back from it](reference.md#query-log) means a new log.
 
 To remove Binnacle, first put another DNS server into your router's DHCP settings and wait for the lease time. Then *(by hand)*:
 

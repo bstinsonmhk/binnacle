@@ -169,7 +169,7 @@ fn p01_answers_and_records_are_those_of_port_53() {
         return;
     };
     let server = &house.lab.server;
-    house.check(CLIENT, |request| ask(server, CLIENT, request));
+    house.check(CLIENT, "doh", |request| ask(server, CLIENT, request));
 }
 
 /// The same for GET.
@@ -179,7 +179,7 @@ fn p01_get_is_as_good_as_post() {
         return;
     };
     let server = &house.lab.server;
-    house.check(OTHER, |request| {
+    house.check(OTHER, "doh", |request| {
         let message = BASE64URL_NOPAD.encode(&request.to_vec().unwrap());
         let target = format!("/dns-query?dns={message}");
         dns(request, &send(server, &get(OTHER, &target)))

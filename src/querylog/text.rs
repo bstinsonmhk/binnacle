@@ -153,11 +153,21 @@ pub fn response_code(code: ResponseCode) -> String {
     .to_owned()
 }
 
-/// `udp` or `tcp`.
+/// What the client speaks: `udp`, `tcp`, `dot` or `doh`.
 pub fn transport(transport: Transport) -> &'static str {
     match transport {
         Transport::Udp => "udp",
         Transport::Tcp => "tcp",
+        Transport::Dot => "dot",
+        Transport::Doh => "doh",
+    }
+}
+
+/// What carries that: `udp` or `tcp`.
+pub fn transport_layer(transport: Transport) -> &'static str {
+    match transport {
+        Transport::Udp => "udp",
+        Transport::Tcp | Transport::Dot | Transport::Doh => "tcp",
     }
 }
 

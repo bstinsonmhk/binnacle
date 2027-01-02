@@ -23,8 +23,12 @@ use crate::{
 pub enum Transport {
     /// DNS over UDP.
     Udp,
-    /// DNS over TCP, with or without TLS, and over HTTPS.
+    /// DNS over TCP.
     Tcp,
+    /// DNS over TLS.
+    Dot,
+    /// DNS over HTTPS.
+    Doh,
 }
 
 /// The stages that can answer a query, in the order it meets them. The allowlist,

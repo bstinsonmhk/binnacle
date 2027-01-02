@@ -15,6 +15,7 @@ use std::{
 };
 
 use hickory_proto::{op::ResponseCode, rr::RecordType};
+use rusqlite::Connection;
 
 use crate::{
     common::{self, Server},
@@ -554,6 +555,73 @@ fn q09_dns_works_with_a_damaged_log() {
     burst(&lab.server, 2_000, |n| format!("n{}.plain.test.", n % 50));
     assert_complains(&lab);
     assert!(lab.server.is_running());
+}
+
+/// A log from before DNS over TLS and HTTPS (format 1, up to version 0.4.0) is taken
+/// over with everything in it. Such a version then refuses the file, as this one does
+/// with what comes after it.
+#[test]
+fn q17_logs_of_other_versions() {
+    let files = Files::new();
+    let state = files.directory("state");
+    let settings = Settings::new().state(&state);
+    let Some(mut lab) = start(settings.clone().launch()) else {
+        return;
+    };
+    // Starts again with a file as an older version leaves it.
+    assert!(lab.server.stop().success());
+    let file = log_file(&state).unwrap();
+    fs::remove_file(&file).unwrap();
+    let log = Connection::open(&file).unwrap();
+    log.execute_batch(include_str!("../../src/querylog/schema_v1.sql"))
+        .unwrap();
+    log.execute_batch(&format!(
+        "PRAGMA application_id = 0x424e434c; PRAGMA user_version = 1; PRAGMA journal_mode = WAL;
+         INSERT INTO runs VALUES (1, 'aa', 'old');
+         INSERT INTO clients VALUES (1, '192.168.1.7');
+         INSERT INTO names VALUES (1, 'old.test', 'test.old');
+         INSERT INTO queries (id, run, sequence, client, name, outcome, protocol, type, rcode,
+             dnssec, total) VALUES ({0} << 20, 1, 0, 1, 1, 0, 0, 1, 0, 1, 9),
+             (({0} << 20) + 1, 1, 1, 1, 1, 0, 1, 1, 0, 1, 9);",
+        Duration::from_secs_f64(now() - 60.0).as_millis()
+    ))
+    .unwrap();
+    drop(log);
+
+    let run = || {
+        let started = lab.try_another(settings.clone().launch());
+        started.unwrap_or_else(|(status, log)| panic!("{status}: {}", log.join("\n")))
+    };
+    let mut server = run();
+    check_resolves(&server, "www.plain.test.", "192.0.2.6");
+    wait_rows(&state, 1, |row| row.name == "www.plain.test");
+    let old = wait_rows(&state, 2, |row| row.name == "old.test");
+    let told: Vec<_> = old.iter().map(|row| (&*row.protocol, &row.id)).collect();
+    let id = |number: u8| Some(format!("aa-{number}"));
+    assert_eq!(told, [("udp", &id(0)), ("tcp", &id(1))]);
+    assert!(server.stop().success());
+
+    let log = open_log(&state).unwrap();
+    let version: i64 = log
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+    log.pragma_update(None, "user_version", version + 1)
+        .unwrap();
+    drop(log);
+    let before = fs::read(&file).unwrap();
+    let mut server = run();
+    check_resolves(&server, "www.plain.test.", "192.0.2.6");
+    eventually("a complaint", || {
+        let log = server.log();
+        let found = log
+            .iter()
+            .any(|line| line.contains("the file has format 3"));
+        found.then_some(()).ok_or(log.join("\n"))
+    });
+    assert_eq!(read_metric(&server, "binnacle_query_log_up", ""), Some(0.0));
+    assert!(server.stop().success());
+    assert_eq!(fs::read(&file).unwrap(), before);
 }
 
 /// A device chooses these names, and any byte is allowed.
