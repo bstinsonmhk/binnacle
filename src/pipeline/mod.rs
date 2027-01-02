@@ -667,12 +667,21 @@ mod tests {
         }
 
         fn using(&self, stage: &'static str) {
+            let pipeline = self.pipeline.upgrade().unwrap();
+            if stage == "zone" {
+                // Nothing is replaced before this, so two readings up to here are of the
+                // same stages. But who reads holds on to them: besides the pipeline and
+                // this line, only one may. Not noticed are a reading with `load`, which
+                // does not count, and one that was let go of already.
+                let stages = pipeline.stages.load_full();
+                assert_eq!(Arc::strong_count(&stages), 3, "read more than once");
+            }
             self.used.lock().unwrap().push((self.generation, stage));
             let next = Self {
                 generation: self.generation + 1,
                 ..self.clone()
             };
-            self.pipeline.upgrade().unwrap().replace(next.stages());
+            pipeline.replace(next.stages());
         }
     }
 
@@ -715,6 +724,8 @@ mod tests {
             ("alias.example.com.", Stage::PrivateAnswers, &all[..1]),
             ("partly.example.com.", Stage::PrivateAnswers, all),
             ("example.com.", Stage::PrivateAnswers, all),
+            // Outside every local zone, as nearly all names are.
+            ("public.test.", Stage::PrivateAnswers, all),
         ] {
             let private = Reply {
                 answers: vec![Record::from_rdata(
