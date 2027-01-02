@@ -94,8 +94,8 @@ extraArgs:
 | `service.address` | none | The address for all your devices. Set it: without it, MetalLB picks one. |
 | `queryLog.enabled` | `false` | Records who looks up what. Read [Logs and privacy](../README.md#logs-and-privacy) first. |
 | `queryLog.days`, `queryLog.maxMiB` | 30, 1024 | How much to keep, on each node |
-| `state.type` | `hostPath` | `emptyDir` writes nothing outside the pod, and loses the log with it. The test runs it under a `restricted` namespace. |
-| `state.hostPath` | `/var/lib/binnacle-dns/...` | Directory on each node for the log and copies of blocklists |
+| `state.type` | `hostPath` | `emptyDir` writes nothing outside the pod. A new pod, as after an upgrade, starts without the log, the copies of blocklists and the last good seed file. The test runs it under a `restricted` namespace. |
+| `state.hostPath` | `/var/lib/binnacle-dns/...` | Directory on each node for the log and for copies of blocklists and the seed file |
 | `seed.content`, `seed.existingConfigMap` | empty seed | The [seed file](#the-seed-file) |
 | `extraArgs` | none | Any other flag from the [reference](reference.md#flags) |
 | `resources.limits.memory` | `512Mi` | Allow more above about two million blocked names |
@@ -149,7 +149,7 @@ generatorOptions:
 
 **Which version does each pod have?** The metric `binnacle_seed_info` has the hash of the file in use, and `binnacle_seed_last_load_success` is 0 if the newest file was refused. All pods should have the same hash two minutes after a change.
 
-**A broken file** changes nothing: pods go on with the last good one, and the log says what is wrong and in which line. Correct the file and deliver it again. A few settings, under `resolver`, take effect only after a restart; `binnacle_seed_restart_needed` is then 1 *(command not tried)*:
+**A broken file** changes nothing: pods go on with the last good one, and the log says what is wrong and in which line. Correct the file and deliver it again. With the default `state.type: hostPath`, this is also true for a pod that starts while the file is broken, because a copy of the last good file is on the node. **With `emptyDir` it is not:** a new pod has no copy. It starts without your local names and the blocklists in the file, still counts as ready, and can get the address. So correct the file before you upgrade. A few settings, under `resolver`, take effect only after a restart; `binnacle_seed_restart_needed` is then 1 *(command not tried)*:
 
 ```sh
 kubectl -n binnacle rollout restart daemonset/binnacle-dns
