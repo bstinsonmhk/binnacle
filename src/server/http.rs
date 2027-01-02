@@ -7,7 +7,7 @@
 use std::{
     io,
     net::SocketAddr,
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -17,14 +17,22 @@ use std::{
 };
 
 use axum::{Router, extract::State, http::StatusCode, routing::get, serve::Listener};
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo},
+    server::conn::auto,
+    service::TowerToHyperService,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
+    sync::watch,
+    task::JoinSet,
     time::{Instant, Sleep, sleep},
 };
 
-use super::limits::{
-    ClientSlots, HTTP_CONNECTIONS, HTTP_CONNECTIONS_PER_CLIENT, HTTP_IDLE_TIMEOUT, Slot,
+use super::{
+    StopSignal,
+    limits::{ClientSlots, HTTP_CONNECTIONS, HTTP_CONNECTIONS_PER_CLIENT, HTTP_IDLE_TIMEOUT, Slot},
 };
 use crate::metrics::{self, Metrics};
 
@@ -62,6 +70,62 @@ async fn ready_status(State(readiness): State<Arc<Readiness>>) -> (StatusCode, &
     } else {
         (StatusCode::OK, "ok\n")
     }
+}
+
+/// What a server needs to know about HTTP.
+pub type Builder = auto::Builder<TokioExecutor>;
+
+/// The settings for the HTTP listener. HTTP/1.1 is enough there, and HTTP/2 would let
+/// each connection ask for hundreds of things at once.
+pub fn settings() -> Builder {
+    Builder::new(TokioExecutor::new()).http1_only()
+}
+
+/// Serves until `stop`, and then until every connection has ended, which happens once
+/// its requests are answered. Each connection gets the routes that `routes` makes for
+/// the address at its other end.
+///
+/// `axum::serve` does the same, but cannot be told any settings.
+pub async fn serve<L>(
+    mut listener: L,
+    settings: Builder,
+    routes: impl Fn(SocketAddr) -> Router,
+    stop: impl Future<Output = ()>,
+) where
+    L: Listener<Io = LimitedStream, Addr = SocketAddr>,
+{
+    let (stopping, stopped) = watch::channel(false);
+    let stopped = StopSignal(stopped);
+    let mut connections = JoinSet::new();
+    let mut stop = pin!(stop);
+    loop {
+        let (stream, peer) = tokio::select! {
+            () = &mut stop => break,
+            accepted = listener.accept() => accepted,
+            // Forgets those that have ended.
+            Some(_) = connections.join_next() => continue,
+        };
+        let service = TowerToHyperService::new(routes(peer));
+        let (settings, mut stopped) = (settings.clone(), stopped.clone());
+        connections.spawn(async move {
+            let connection = settings.serve_connection(TokioIo::new(stream), service);
+            let mut connection = pin!(connection);
+            let result = tokio::select! {
+                result = &mut connection => result,
+                () = stopped.stopped() => {
+                    connection.as_mut().graceful_shutdown();
+                    connection.await
+                }
+            };
+            if let Err(error) = result {
+                tracing::debug!(%peer, %error, "HTTP connection failed");
+            }
+        });
+    }
+    // Closes the port.
+    drop(listener);
+    stopping.send_replace(true);
+    while connections.join_next().await.is_some() {}
 }
 
 /// A listener that closes connections over the limit and idle ones.

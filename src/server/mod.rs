@@ -32,9 +32,9 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 
 use self::limits::{
-    ClientSlots, DOH_CLOSE_TIMEOUT, DOH_CONNECTIONS, DOH_QUERIES_PER_CLIENT, TCP_CONNECTIONS,
-    TCP_CONNECTIONS_PER_CLIENT, TLS_CONNECTIONS, TLS_CONNECTIONS_PER_CLIENT, UDP_QUERIES,
-    UDP_QUERIES_PER_CLIENT,
+    ClientSlots, DOH_CLOSE_TIMEOUT, DOH_CONNECTIONS, DOH_QUERIES, DOH_QUERIES_PER_CLIENT,
+    TCP_CONNECTIONS, TCP_CONNECTIONS_PER_CLIENT, TLS_CONNECTIONS, TLS_CONNECTIONS_PER_CLIENT,
+    UDP_QUERIES, UDP_QUERIES_PER_CLIENT,
 };
 pub use self::{
     access::{AccessList, DEFAULT_ALLOWED},
@@ -194,7 +194,7 @@ impl DnsServer {
             udp_queries,
             tcp_connections,
             tls_connections: ClientSlots::new(TLS_CONNECTIONS, TLS_CONNECTIONS_PER_CLIENT),
-            doh_queries: ClientSlots::new(DOH_CONNECTIONS, DOH_QUERIES_PER_CLIENT),
+            doh_queries: ClientSlots::new(DOH_QUERIES, DOH_QUERIES_PER_CLIENT),
         }
     }
 

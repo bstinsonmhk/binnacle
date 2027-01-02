@@ -15,22 +15,26 @@ use std::{
 };
 
 use axum::{
-    Router,
+    Extension, Router,
     body::{Body, Bytes},
-    extract::{ConnectInfo, State, connect_info::Connected},
+    extract::State,
     http::{HeaderMap, Method, Request, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
-    serve::{IncomingStream, Listener},
+    serve::Listener,
 };
 use data_encoding::BASE64URL_NOPAD;
 use http_body_util::{BodyExt, LengthLimitError, Limited};
+use hyper_util::rt::TokioExecutor;
 use tokio::{net::TcpListener, time::timeout};
 
 use super::{
     AccessList, Edge, StopSignal,
-    http::LimitedStream,
-    limits::{ClientSlots, DOH_IDLE_TIMEOUT, TCP_IDLE_TIMEOUT},
+    http::{self, LimitedStream},
+    limits::{
+        ClientSlots, DOH_CONNECTION_WINDOW, DOH_IDLE_TIMEOUT, DOH_STREAM_WINDOW, DOH_STREAMS,
+        TCP_IDLE_TIMEOUT,
+    },
 };
 use crate::{
     metrics::{Rejection, TcpRejection},
@@ -62,6 +66,19 @@ pub struct Service {
     pub stop: StopSignal,
 }
 
+/// How proxies may talk to us: in HTTP/1.1 or, if they know in advance that we can, in
+/// HTTP/2. Hyper itself ends connections that flood us with streams and take them back.
+fn settings() -> http::Builder {
+    let mut settings = http::Builder::new(TokioExecutor::new());
+    settings
+        .http2()
+        .max_concurrent_streams(DOH_STREAMS)
+        // What somebody can make us keep without having sent a whole message.
+        .initial_stream_window_size(DOH_STREAM_WINDOW)
+        .initial_connection_window_size(DOH_CONNECTION_WINDOW);
+    settings
+}
+
 /// Serves until told to stop, and then until every connection has ended.
 pub async fn serve(listener: TcpListener, service: Service) -> io::Result<()> {
     let mut stop = service.stop.clone();
@@ -75,12 +92,9 @@ pub async fn serve(listener: TcpListener, service: Service) -> io::Result<()> {
     let router = Router::new()
         .route(PATH, get(answer).post(answer))
         .with_state(service);
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<Proxy>(),
-    )
-    .with_graceful_shutdown(async move { stop.stopped().await })
-    .await
+    let routes = |peer: SocketAddr| router.clone().layer(Extension(Proxy(peer.ip())));
+    http::serve(listener, settings(), routes, stop.stopped()).await;
+    Ok(())
 }
 
 /// A listener that lets in only the proxies.
@@ -132,18 +146,12 @@ impl Listener for ProxyListener {
 #[derive(Clone, Copy)]
 struct Proxy(IpAddr);
 
-impl Connected<IncomingStream<'_, ProxyListener>> for Proxy {
-    fn connect_info(stream: IncomingStream<'_, ProxyListener>) -> Self {
-        Self(stream.remote_addr().ip())
-    }
-}
-
 /// Why a request gets no DNS message back.
 type Refusal = (StatusCode, &'static str);
 
 async fn answer(
     State(mut service): State<Service>,
-    ConnectInfo(Proxy(proxy)): ConnectInfo<Proxy>,
+    Extension(Proxy(proxy)): Extension<Proxy>,
     request: Request<Body>,
 ) -> Response {
     let reject = |rejection, refusal: Refusal| {

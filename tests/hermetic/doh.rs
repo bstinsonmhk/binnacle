@@ -31,22 +31,22 @@ const A: RecordType = RecordType::A;
 const TXT: RecordType = RecordType::TXT;
 
 /// The only trusted proxy.
-const PROXY: Ipv4Addr = Ipv4Addr::LOCALHOST;
+pub const PROXY: Ipv4Addr = Ipv4Addr::LOCALHOST;
 /// On the list of clients, and not a proxy.
 const OUTSIDER: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 9);
 
 /// Clients behind the proxy. The last is not on the list of clients.
-const CLIENT: &str = "192.168.1.50";
-const OTHER: &str = "192.168.1.51";
-const STRANGER: &str = "8.8.8.8";
+pub const CLIENT: &str = "192.168.1.50";
+pub const OTHER: &str = "192.168.1.51";
+pub const STRANGER: &str = "8.8.8.8";
 
 /// The limits in `docs/reference.md`.
-const MESSAGE_TIME: Duration = Duration::from_secs(10);
-const QUERIES_PER_CLIENT: usize = 64;
+pub const MESSAGE_TIME: Duration = Duration::from_secs(10);
+pub const QUERIES_PER_CLIENT: usize = 64;
 
 const REJECTED: &str = "binnacle_tcp_connections_rejected_total";
 
-fn on(settings: Settings) -> Settings {
+pub fn on(settings: Settings) -> Settings {
     settings
         .env("BINNACLE_DOH_LISTEN", "127.0.0.1:0")
         .env("BINNACLE_DOH_TRUSTED_PROXIES", &PROXY.to_string())
@@ -54,14 +54,14 @@ fn on(settings: Settings) -> Settings {
 
 /// The standard world, with DNS over HTTPS turned on.
 #[track_caller]
-fn proxied(build: impl FnOnce(&mut net::Plan)) -> Option<Lab> {
+pub fn proxied(build: impl FnOnce(&mut net::Plan)) -> Option<Lab> {
     if common::not_for_unbound("this is about our listener") {
         return None;
     }
     lab_with(on(Settings::new()).launch(), build)
 }
 
-fn dial(server: &Server, from: Ipv4Addr) -> TcpStream {
+pub fn dial(server: &Server, from: Ipv4Addr) -> TcpStream {
     let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
     socket.bind(&SocketAddr::from((from, 0)).into()).unwrap();
     let to = server.doh.expect("DNS over HTTPS is off");
@@ -73,7 +73,7 @@ fn dial(server: &Server, from: Ipv4Addr) -> TcpStream {
 }
 
 /// A POST request with the lines that say who the client is.
-fn post(forwarded: &[&str], message: &[u8]) -> Vec<u8> {
+pub fn post(forwarded: &[&str], message: &[u8]) -> Vec<u8> {
     let mut head = "POST /dns-query HTTP/1.1\r\nHost: dns.test\r\n".to_owned();
     for line in forwarded {
         write!(head, "X-Forwarded-For: {line}\r\n").unwrap();
@@ -94,13 +94,13 @@ fn get(client: &str, target: &str) -> Vec<u8> {
 
 /// What came back: the status, the headers in lower case, and the body.
 #[derive(Debug)]
-struct Reply {
-    status: u16,
-    headers: HashMap<String, String>,
-    body: Vec<u8>,
+pub struct Reply {
+    pub status: u16,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
 }
 
-fn read_reply(stream: &mut TcpStream) -> std::io::Result<Reply> {
+pub fn read_reply(stream: &mut TcpStream) -> std::io::Result<Reply> {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         let mut byte = [0];
@@ -147,7 +147,7 @@ fn ask(server: &Server, client: &str, request: &Message) -> Message {
 }
 
 #[track_caller]
-fn assert_healthy(server: &Server) {
+pub fn assert_healthy(server: &Server) {
     let started = Instant::now();
     let request = common::question("www.plain.test.", A);
     assert_eq!(ask(server, OTHER, &request).answers.len(), 1);
@@ -157,7 +157,7 @@ fn assert_healthy(server: &Server) {
 }
 
 /// Everything that was looked up so far, by the metrics.
-fn queries(server: &Server) -> f64 {
+pub fn queries(server: &Server) -> f64 {
     read_metric(server, "binnacle_queries_total", "").unwrap_or_default()
 }
 
@@ -356,59 +356,42 @@ fn p05_slow_messages_end() {
 /// The limits are for the client and not for the proxy, which speaks for everybody.
 #[test]
 fn p06_one_client_cannot_take_every_place() {
-    let Some(lab) = proxied(|plan| {
-        plan.zone(
-            "dead.test.",
-            &[ip(20)],
-            Denial::Unsigned,
-            "www A 192.0.2.20",
-        );
-    }) else {
-        return;
-    };
+    let Some(lab) = proxied(|_| {}) else { return };
     let server = &lab.server;
-    ask(server, OTHER, &common::question("www.plain.test.", A));
-    lab.net.behave(ip(20), net::silent());
-    let question = |index: usize| {
-        let name = format!("n{index}.dead.test.");
-        common::question(&name, A).to_vec().unwrap()
-    };
-    let mut held: Vec<_> = (0..QUERIES_PER_CLIENT)
-        .map(|index| {
+    let message = common::question("www.plain.test.", A).to_vec().unwrap();
+    let request = post(&[CLIENT], &message);
+    let (start, rest) = request.split_at(request.len() - 1);
+    // One more than allowed. Which of them is too many depends on the server.
+    let mut held: Vec<_> = (0..=QUERIES_PER_CLIENT)
+        .map(|_| {
             let mut stream = dial(server, PROXY);
-            stream
-                .write_all(&post(&[CLIENT], &question(index)))
-                .unwrap();
+            stream.write_all(start).unwrap();
             stream
         })
         .collect();
-    // All have to be there before the next one counts as too many.
-    let overloaded = || {
-        let reason = r#"reason="overloaded""#;
-        read_metric(server, "binnacle_requests_rejected_total", reason).unwrap()
-    };
-    assert!(
-        overloaded() < 1.0,
-        "fewer are allowed than the reference says"
-    );
-    eventually("the limit", || {
-        let reply = send(
-            server,
-            &post(
-                &[CLIENT],
-                &common::question("localhost.", A).to_vec().unwrap(),
-            ),
-        );
-        let status = reply.status;
-        (status == 429).then_some(()).ok_or(format!("{status}"))
-    });
-    assert!(overloaded() >= 1.0);
+    eventually("the limit", || one_overloaded(server));
     assert_healthy(server);
     // Each of those that were let in gets an answer, and then there is room again.
+    let mut refused = 0;
     for stream in &mut held {
-        assert_eq!(read_reply(stream).unwrap().status, 200);
+        let _ = stream.write_all(rest);
+        match read_reply(stream).unwrap().status {
+            200 => {}
+            429 => refused += 1,
+            status => panic!("{status}"),
+        }
     }
+    assert_eq!(refused, 1);
     ask(server, CLIENT, &common::question("www.plain.test.", A));
+}
+
+/// Whether the server has refused one request because of too many.
+pub fn one_overloaded(server: &Server) -> Result<(), String> {
+    let reason = r#"reason="overloaded""#;
+    let refused = read_metric(server, "binnacle_requests_rejected_total", reason);
+    (refused == Some(1.0))
+        .then_some(())
+        .ok_or(format!("{refused:?}"))
 }
 
 /// Hanging up does not hide a query.

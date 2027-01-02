@@ -38,6 +38,7 @@ mod cache;
 mod canary;
 mod dnssec;
 mod doh;
+mod doh2;
 mod dot;
 mod events;
 mod hostile_lists;

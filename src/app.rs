@@ -115,20 +115,19 @@ pub async fn run(
     // Stops when this function returns.
     let _updating = initial.start(pipeline, Arc::clone(&metrics), seed_metrics, fetcher);
     let readiness = Arc::new(Readiness::default());
+    let router = http::router(metrics, readiness.clone());
     let (stop_http, http_stopping) = oneshot::channel::<()>();
     // A set of one, because it aborts its task when this function returns.
     let mut http_task = JoinSet::new();
-    http_task.spawn(
-        axum::serve(
-            LimitedListener::new(http),
-            http::router(metrics, readiness.clone()),
-        )
-        .with_graceful_shutdown(async {
+    http_task.spawn(http::serve(
+        LimitedListener::new(http),
+        http::settings(),
+        move |_| router.clone(),
+        async {
             // An error means the sender is gone, which is also a reason to stop.
             let _ = http_stopping.await;
-        })
-        .into_future(),
-    );
+        },
+    ));
 
     tokio::select! {
         () = shutdown => {}
@@ -138,8 +137,7 @@ pub async fn run(
         }
         Some(result) = http_task.join_next() => {
             let reason = match result {
-                Ok(Ok(())) => "no error reported".to_owned(),
-                Ok(Err(error)) => error.to_string(),
+                Ok(()) => "no error reported".to_owned(),
                 Err(error) => error.to_string(),
             };
             logs.stop(LOG_SHUTDOWN_TIMEOUT).await;

@@ -94,8 +94,12 @@ Binnacle answers DNS over HTTPS ([RFC 8484](https://www.rfc-editor.org/rfc/rfc84
 - **The proxy has to see the real address of the client.** A Kubernetes Service with `externalTrafficPolicy: Cluster` can replace it with the address of a node. Use `Local` for the Service of the proxy.
 - **If there is a second proxy in front of yours,** all clients look like that one, because only the last address counts.
 - **This port has nothing but `/dns-query`.** Metrics and health stay on their own port.
-- The connection from the proxy uses HTTP/1.1. Clients can use HTTP/2 or 3 if the proxy offers it.
 - **The query log and events show these queries as `tcp`.**
+
+**The proxy can use HTTP/1.1, or HTTP/2 without TLS ("h2c"), on the same port.** What the clients use does not depend on it. HTTP/1.1 needs no setting. But each query then occupies a connection until it is answered, and there can be 256. If you have many clients, choose h2c: with it, one connection carries up to 100 queries at once. For Traefik, that is the scheme `h2c` instead of `http`:
+
+- In a configuration file, in the address of the server: `url: h2c://10.42.0.9:8053`. Tried with Traefik 3.6.7 on a single machine.
+- In Kubernetes, as an annotation on the Service of Binnacle: `traefik.ingress.kubernetes.io/service.serversscheme: h2c`. This is from Traefik's documentation. **Not tried.**
 
 Clients send the message with POST, or with GET in the parameter `dns`. An answer from DNS always has the status 200, also if it is an error such as REFUSED for a client that is not allowed. It has `Cache-Control: no-store`, so that the query log sees every query. The other answers of HTTP:
 
@@ -105,7 +109,7 @@ Clients send the message with POST, or with GET in the parameter `dns`. An answe
 | 404, 405 | Another path, or a method other than GET, HEAD and POST |
 | 408 | The message did not arrive within 10 seconds |
 | 413, 415 | Longer than 65,535 bytes, or a content type other than `application/dns-message` |
-| 429 | Too many queries of this client at once |
+| 429 | Too many queries at once, of this client or of all |
 | 503 | Binnacle is shutting down |
 
 ## Blocking
@@ -231,7 +235,8 @@ They are constants in the code. None of these can be configured yet. "One client
 | Connections for DNS over TLS, counted apart from those | 128, and 8 for one client | closed |
 | Time for a TLS handshake | 5 seconds | closed |
 | Connections from proxies for DNS over HTTPS | 256 | closed |
-| Queries over HTTPS being answered for one client | 64 | status 429 |
+| Queries at once on one of those, in HTTP/2 | 100 | refused; the proxy opens another connection or waits |
+| Queries over HTTPS being answered | 1,024, and 64 for one client | status 429 |
 | Time for a message over HTTPS to arrive | 10 seconds | status 408 |
 | Time without a byte on a connection from a proxy | 120 seconds | closed |
 | Time to send the next query, or to take an answer, over TCP or TLS | 10 seconds | closed |

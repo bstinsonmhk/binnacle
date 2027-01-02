@@ -39,7 +39,8 @@ hickory-resolver = { version = "=0.26.4", default-features = false, features = [
 # because the defaults bring in aws-lc-rs as a second cryptography library.
 http-body-util = "0.1"
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12"] }
-hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
+# The server side speaks HTTP/1.1, and HTTP/2 to proxies for DNS over HTTPS.
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "http2", "server-auto", "service", "tokio"] }
 ipnet = "2.11"
 # The answer cache. hickory-resolver already builds it with the same feature.
 moka = { version = "0.12", default-features = false, features = ["sync"] }
@@ -73,6 +74,10 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 # Certificates for DNS over TLS, and for the HTTPS server of the blocklist tests.
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+# A proxy that speaks HTTP/2. The server has it in the tree anyway.
+bytes = "1"
+h2 = "0.4"
+http = "1"
 # A list that arrives as slowly as a test wants.
 http-body = "1"
 # Signs the fake zones in src/resolve/fake.rs; Hickory takes its timestamps.

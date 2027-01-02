@@ -54,12 +54,26 @@ pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const TLS_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Open connections from proxies for DNS over HTTPS. There is no limit for each
-/// proxy, because one usually speaks for everybody. Each connection carries one query
+/// proxy, because one usually speaks for everybody. In HTTP/1.1, each carries one query
 /// at a time.
 pub const DOH_CONNECTIONS: usize = 256;
 
+/// Queries at once on one connection in HTTP/2. The least that RFC 9113 section 6.5.2
+/// recommends. A proxy that needs more opens another connection.
+pub const DOH_STREAMS: u32 = 100;
+
+/// How much of a body may be on its way before we have read it: a DNS message.
+pub const DOH_STREAM_WINDOW: u32 = 64 * 1024;
+
+/// The same for all queries on a connection together. Most are far below 1 KB.
+pub const DOH_CONNECTION_WINDOW: u32 = 256 * 1024;
+
+/// Queries over HTTPS being answered at once. More than connections, because of
+/// HTTP/2, and fewer than over UDP, because each can be 64 KB long.
+pub const DOH_QUERIES: usize = 1024;
+
 /// Queries over HTTPS being answered at once for one client, so that a single device
-/// cannot use up [`DOH_CONNECTIONS`]. As many as it may have lookups in progress.
+/// cannot use up the other limits. As many as it may have lookups in progress.
 pub const DOH_QUERIES_PER_CLIENT: usize = 64;
 
 /// How long a connection from a proxy may go without moving a byte. Longer than the
