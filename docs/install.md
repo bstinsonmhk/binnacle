@@ -104,7 +104,7 @@ extraArgs:
 
 [values.yaml](../charts/binnacle-dns/values.yaml) lists all of them. A misspelled value is an error.
 
-**The directory on the node** is created where it is missing, and belongs to user 65532 and nobody else. A short step that runs as root does that before Binnacle starts. If the directory cannot be used, DNS works all the same, but there is no query log and `binnacle_query_log_up` is 0. Two things to know:
+**The directory on the node** is created where it is missing. Each time a pod starts, a short step that runs as root then gives the directory to user 65532 and closes it to everybody else (`chown 65532:65532` and `chmod 0700`). It does not touch what is inside. **So never set `state.hostPath` to a directory that something else uses.** The chart refuses directories that belong to the system, such as `/etc/...`, `/usr/...` and `/var/lib` itself, but it cannot know all of them. If the directory cannot be used, DNS works all the same, but there is no query log and `binnacle_query_log_up` is 0. Two things to know:
 
 - A cluster that enforces the Pod Security Standards has to allow `privileged` in this namespace, because `baseline` forbids directories of the node. With `state.type: emptyDir`, `restricted` is enough: the test installs it in a namespace that enforces `restricted` and the pods start and answer. k3s enforces nothing by default.
 - With SELinux, containers may not write there until you label it *(not tried)*: `sudo semanage fcontext -a -t container_file_t '/var/lib/binnacle-dns(/.*)?'`, then `sudo restorecon -R /var/lib/binnacle-dns`.

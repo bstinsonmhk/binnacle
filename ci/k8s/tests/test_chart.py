@@ -228,6 +228,28 @@ class Chart(unittest.TestCase):
         rules = objects["NetworkPolicy", "binnacle-dns"]["spec"]["ingress"]
         self.assertEqual([len(rule["ports"]) for rule in rules], [2, 1])
 
+    def test_directories_of_the_system_are_refused(self):
+        # As root, the first step takes the directory away from everybody else.
+        refused = """/ /etc /var /usr /home /etc/rancher /usr/bin /usr/local/binnacle /run/binnacle
+            /root/binnacle /var/lib /var/log /var/run/binnacle /home/alex /var/lib/rancher
+            /var/lib/rancher/k3s /var/lib/kubelet/pods /var/lib/. /srv/../etc /var/lib/"""
+        for path in refused.split():
+            with self.subTest(path):
+                result = helm(f"state.hostPath={path}")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("hostPath", result.stderr)
+        for path in (
+            "/var/lib/binnacle-dns",
+            "/var/lib/binnacle-dns/a/b",
+            "/srv/binnacle",
+            "/mnt/disk/binnacle",
+            "/home/alex/binnacle",
+            "/opt/.binnacle",
+        ):
+            with self.subTest(path):
+                volumes = pod_of(render(f"state.hostPath={path}"))["volumes"]
+                self.assertIn(path, [v.get("hostPath", {}).get("path") for v in volumes])
+
     def test_wrong_values_are_refused(self):
         for setting in (
             "service.adress=192.168.1.53",
